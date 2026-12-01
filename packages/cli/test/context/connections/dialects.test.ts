@@ -199,7 +199,7 @@ const fixtures: DialectFixture[] = [
     randomFilter: 'RAND() < 0.25',
     tableSampleClause: 'TABLESAMPLE SYSTEM (25 PERCENT)',
     sampleQuery: 'SELECT `id`, `status` FROM `analytics-project`.`warehouse`.`orders` ORDER BY RAND() LIMIT 5',
-    columnSampleContains: 'TRIM(CAST(`status` AS STRING)) != \'\'',
+    columnSampleContains: 'TRIM(`status`) != \'\'',
     nullCountExpression: 'COUNTIF(`status` IS NULL)',
     distinctCountExpression: 'APPROX_COUNT_DISTINCT(`status`)',
     textLengthExpression: 'LENGTH(CAST(`status` AS STRING))',
@@ -264,21 +264,21 @@ describe('getDialectForDriver', () => {
     expect(dialect.getRandomSampleFilter(0.25)).toBe(fixture.randomFilter);
     expect(dialect.getTableSampleClause(0.25)).toBe(fixture.tableSampleClause);
     expect(dialect.generateSampleQuery(fixture.formattedTable, 5, ['id', 'status'])).toBe(fixture.sampleQuery);
-    expect(dialect.generateColumnSampleQuery(fixture.formattedTable, 'status', 10)).toContain(
+    expect(dialect.generateColumnSampleQuery(fixture.formattedTable, 'status', 10, 'STRING')).toContain(
       fixture.columnSampleContains,
     );
     expect(dialect.getNullCountExpression(column)).toBe(fixture.nullCountExpression);
     expect(dialect.getDistinctCountExpression(column)).toBe(fixture.distinctCountExpression);
-    expect(dialect.textLengthExpression(column)).toBe(fixture.textLengthExpression);
-    expect(dialect.castToText(column)).toBe(fixture.castToText);
-    expect(dialect.getSampleValueAggregation(innerSampleSql)).toBe(fixture.sampleValueAggregation);
+    expect(dialect.textLengthExpression(column, 'STRING')).toBe(fixture.textLengthExpression);
+    expect(dialect.castToText(column, 'STRING')).toBe(fixture.castToText);
+    expect(dialect.getSampleValueAggregation(innerSampleSql, 'STRING')).toBe(fixture.sampleValueAggregation);
     expect(dialect.generateCardinalitySampleQuery(fixture.formattedTable, column, 100)).toContain(
       fixture.cardinalityContains,
     );
     expect(dialect.generateRandomizedCardinalitySampleQuery(fixture.formattedTable, column, 100)).toContain(
       fixture.randomizedCardinalityContains,
     );
-    expect(dialect.generateDistinctValuesQuery(fixture.formattedTable, column, 20)).toContain(
+    expect(dialect.generateDistinctValuesQuery(fixture.formattedTable, column, 20, 'STRING')).toContain(
       fixture.distinctValuesContains,
     );
     const statistics = dialect.generateColumnStatisticsQuery(fixture.table.db ?? '', fixture.table.name);

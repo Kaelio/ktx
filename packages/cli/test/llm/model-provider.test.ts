@@ -1,6 +1,10 @@
+import { createAnthropic as createAnthropicSdk } from '@ai-sdk/anthropic';
 import { devToolsMiddleware as defaultDevToolsMiddleware } from '@ai-sdk/devtools';
-import { wrapLanguageModel as defaultWrapLanguageModel, type LanguageModel } from 'ai';
+import { createVertexAnthropic } from '@ai-sdk/google-vertex/anthropic';
+import { generateText, wrapLanguageModel as defaultWrapLanguageModel, type LanguageModel } from 'ai';
 import { describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { AiSdkKtxLlmRuntime } from '../../src/context/llm/ai-sdk-runtime.js';
 import { createKtxLlmProvider, type KtxLlmProviderFactoryDeps } from '../../src/llm/model-provider.js';
 
 const languageModel = (modelId: string, provider = 'test'): LanguageModel => ({ modelId, provider }) as LanguageModel;
@@ -134,7 +138,7 @@ describe('createKtxLlmProvider', () => {
     }
   });
 
-  it('uses direct Anthropic with both beta headers', () => {
+  it('uses the configured direct Anthropic credentials and endpoint', () => {
     const anthropicModel = languageModel('claude-sonnet-4-6', 'anthropic');
     const anthropic = vi.fn(() => anthropicModel);
     const createAnthropic = vi.fn(() => anthropic);
@@ -153,31 +157,74 @@ describe('createKtxLlmProvider', () => {
     expect(createAnthropic).toHaveBeenCalledWith({
       apiKey: 'test-anthropic-key', // pragma: allowlist secret
       baseURL: 'https://anthropic.test',
-      headers: {
-        'anthropic-beta': 'interleaved-thinking-2025-05-14,extended-cache-ttl-2025-04-11',
-      },
     });
     expect(anthropic).toHaveBeenCalledWith('claude-sonnet-4-6');
   });
 
-  it('uses Vertex Anthropic without the direct-Anthropic beta header', () => {
-    const vertexModel = languageModel('claude-sonnet-4-6', 'vertex');
-    const vertex = vi.fn(() => vertexModel);
-    const createVertexAnthropic = vi.fn(() => vertex);
+  it('uses a native schema and supported parameters for direct Sonnet 5.5 extraction', async () => {
+    const model = 'claude-sonnet-5-5';
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({
+      type: 'message', role: 'assistant', id: 'msg_1', model,
+      content: [{ type: 'text', text: '{"table":"orders"}' }],
+      stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 4, output_tokens: 5 },
+    }));
+    const llmProvider = createKtxLlmProvider({
+      backend: 'anthropic', anthropic: { apiKey: 'test-key' }, modelSlots: { default: model }, // pragma: allowlist secret
+    }, {
+      createAnthropic: (settings) => createAnthropicSdk({ ...settings, fetch }),
+      devtoolsEnabled: false,
+    });
+    const result = await new AiSdkKtxLlmRuntime({ llmProvider }).generateObject({
+      role: 'candidateExtraction', prompt: 'Extract the table name from SELECT * FROM orders',
+      schema: z.object({ table: z.string() }),
+    });
+    expect(result).toEqual({ table: 'orders' });
+    const [, init] = fetch.mock.calls[0];
+    const request = JSON.parse(String(init?.body));
+    expect(request.output_config?.format).toMatchObject({ type: 'json_schema' });
+    expect(request).not.toHaveProperty('temperature');
+    expect(new Headers(init?.headers).get('anthropic-beta') ?? '').not.toContain('interleaved-thinking-2025-05-14');
+  });
 
+  it.each([
+    { location: 'eu', host: 'aiplatform.eu.rep.googleapis.com', model: 'claude-haiku-5-5', expectedTemperature: undefined },
+    { location: 'us', host: 'aiplatform.us.rep.googleapis.com', model: 'claude-opus-5-5', expectedTemperature: undefined },
+    { location: 'europe-west1', host: 'europe-west1-aiplatform.googleapis.com', model: 'claude-opus-4-6', expectedTemperature: 0 },
+    { location: 'global', host: 'aiplatform.googleapis.com', model: 'claude-sonnet-4-6', expectedTemperature: 0 },
+  ])('sends a compatible $model request to the $location Vertex endpoint', async ({ location, host, model, expectedTemperature }) => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+      Response.json({
+        type: 'message',
+        role: 'assistant',
+        id: 'msg_1',
+        model,
+        content: [{ type: 'text', text: 'ok' }],
+        stop_reason: 'end_turn',
+        stop_sequence: null,
+        usage: { input_tokens: 1, output_tokens: 1 },
+      }),
+    );
     const provider = createKtxLlmProvider(
       {
         backend: 'vertex',
-        vertex: { project: 'ktx-test', location: 'us-east5' },
-        modelSlots: { default: 'claude-sonnet-4-6' },
-        promptCaching: { enabled: false },
+        vertex: { project: 'ktx-test', location },
+        modelSlots: { default: model },
       },
-      { createVertexAnthropic, devtoolsEnabled: false },
+      {
+        createVertexAnthropic: (settings) =>
+          createVertexAnthropic({ ...settings, fetch, generateAuthToken: async () => 'test' }),
+        devtoolsEnabled: false,
+      },
     );
 
-    expect(provider.getModel('default')).toBe(vertexModel);
-    expect(createVertexAnthropic).toHaveBeenCalledWith({ project: 'ktx-test', location: 'us-east5' });
-    expect(vertex).toHaveBeenCalledWith('claude-sonnet-4-6');
+    await generateText({ model: provider.getModel('default'), prompt: 'Hello', temperature: 0, maxRetries: 0 });
+
+    const [url, init] = fetch.mock.calls[0];
+    expect(String(url)).toBe(
+      `https://${host}/v1/projects/ktx-test/locations/${location}/publishers/anthropic/models/${model}:rawPredict`,
+    );
+    expect(JSON.parse(String(init?.body)).temperature).toBe(expectedTemperature);
+    expect(new Headers(init?.headers).get('anthropic-beta')).toBeNull();
   });
 
   it('uses Gateway and supports role fallback to default', () => {

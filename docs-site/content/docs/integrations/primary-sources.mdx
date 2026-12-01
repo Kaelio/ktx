@@ -305,6 +305,9 @@ staged artifact shape as Postgres and Snowflake.
 
 - Parameter binding uses named `@param` syntax
 - Arrays flattened to comma-separated strings in results
+- Relationship profiling records scalar `BYTES` samples as hex and measures
+  their length in bytes. It compares binary keys directly and skips repeated
+  fields when looking for keys.
 - Location specified at query execution time
 - Supports the `max_bytes_billed` limit from `ktx.yaml`; the shared `query_timeout_ms` field maps to the query job's `jobTimeoutMs`
 

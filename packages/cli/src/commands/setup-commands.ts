@@ -101,6 +101,7 @@ function shouldShowSetupEntryMenu(
     anthropicApiKeyFile?: string;
     vertexProject?: string;
     vertexLocation?: string;
+    vertexModel?: string;
     skipLlm?: boolean;
     embeddingBackend?: string;
     embeddingApiKeyEnv?: string;
@@ -175,6 +176,7 @@ function shouldShowSetupEntryMenu(
     'anthropicApiKeyFile',
     'vertexProject',
     'vertexLocation',
+    'vertexModel',
     'skipLlm',
     'embeddingBackend',
     'embeddingApiKeyEnv',
@@ -244,6 +246,7 @@ export function registerSetupCommands(program: Command, context: KtxCliCommandCo
     )
     .addOption(new Option('--vertex-project <project>', 'Google Vertex AI project ID, env:NAME, or file:/path').hideHelp())
     .addOption(new Option('--vertex-location <location>', 'Google Vertex AI location, env:NAME, or file:/path').hideHelp())
+    .addOption(new Option('--vertex-model <id>', 'Claude model ID enabled in Vertex AI Model Garden').hideHelp())
     .addOption(new Option('--skip-llm', 'Leave LLM setup incomplete for now').hideHelp().default(false))
     .addOption(new Option('--embedding-backend <backend>', 'Embedding backend').argParser(embeddingBackend).hideHelp())
     .addOption(
@@ -376,7 +379,7 @@ export function registerSetupCommands(program: Command, context: KtxCliCommandCo
       context.setExitCode(1);
       return;
     }
-    if (options.llmBackend && options.llmBackend !== 'vertex' && (options.vertexProject || options.vertexLocation)) {
+    if (options.llmBackend && options.llmBackend !== 'vertex' && (options.vertexProject || options.vertexLocation || options.vertexModel !== undefined)) {
       context.io.stderr.write('Vertex AI flags are only valid with --llm-backend vertex.\n');
       context.setExitCode(1);
       return;
@@ -454,6 +457,7 @@ export function registerSetupCommands(program: Command, context: KtxCliCommandCo
       ...(options.anthropicApiKeyFile ? { anthropicApiKeyFile: options.anthropicApiKeyFile } : {}),
       ...(options.vertexProject ? { vertexProject: options.vertexProject } : {}),
       ...(options.vertexLocation ? { vertexLocation: options.vertexLocation } : {}),
+      ...(options.vertexModel !== undefined ? { vertexModel: options.vertexModel } : {}),
       skipLlm: options.skipLlm === true,
       ...(options.embeddingBackend ? { embeddingBackend: options.embeddingBackend } : {}),
       ...(options.embeddingApiKeyEnv ? { embeddingApiKeyEnv: options.embeddingApiKeyEnv } : {}),

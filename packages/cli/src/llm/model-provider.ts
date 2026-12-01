@@ -157,9 +157,6 @@ class DefaultKtxLlmProvider implements KtxLlmProvider {
       const anthropic = (deps.createAnthropic ?? createAnthropic)({
         ...(config.anthropic?.apiKey ? { apiKey: config.anthropic.apiKey } : {}),
         ...(config.anthropic?.baseURL ? { baseURL: config.anthropic.baseURL } : {}),
-        headers: {
-          'anthropic-beta': ANTHROPIC_BETA_HEADER,
-        },
       });
       return (modelId) => anthropic(modelId);
     }

@@ -1,4 +1,5 @@
 import type { KtxSqlDialect } from '../../context/connections/dialects.js';
+import { bigQueryBaseType, isBigQueryArray } from '../../context/connections/bigquery-types.js';
 import {
   columnDisplayPartCount,
   formatDialectDisplayRef,
@@ -52,7 +53,7 @@ export class KtxBigQueryDialect implements KtxSqlDialect {
   }
 
   mapDataType(nativeType: string): string {
-    const fieldType = nativeType.toUpperCase().trim();
+    const fieldType = bigQueryBaseType(nativeType);
     if (fieldType === 'RECORD' || fieldType === 'STRUCT') {
       return 'JSON';
     }
@@ -81,7 +82,7 @@ export class KtxBigQueryDialect implements KtxSqlDialect {
     if (!nativeType) {
       return 'string';
     }
-    const normalizedType = nativeType.toUpperCase().trim();
+    const normalizedType = bigQueryBaseType(nativeType);
     if (this.typeMappings[normalizedType]) {
       return this.typeMappings[normalizedType];
     }
@@ -103,9 +104,18 @@ export class KtxBigQueryDialect implements KtxSqlDialect {
     return `SELECT ${columnList} FROM ${tableName} ORDER BY RAND() LIMIT ${limit}`;
   }
 
-  generateColumnSampleQuery(tableName: string, columnName: string, limit: number): string {
+  generateColumnSampleQuery(tableName: string, columnName: string, limit: number, nativeType?: string): string {
     const quotedColumn = this.quoteIdentifier(columnName);
-    return `SELECT ${quotedColumn} FROM ${tableName} WHERE ${quotedColumn} IS NOT NULL AND TRIM(CAST(${quotedColumn} AS STRING)) != '' ORDER BY RAND() LIMIT ${limit}`;
+    const type = bigQueryBaseType(nativeType);
+    const filters = [`${quotedColumn} IS NOT NULL`];
+    if (type === 'STRING') {
+      filters.push(`TRIM(${quotedColumn}) != ''`);
+    } else if (type === 'BYTES') {
+      filters.push(`BYTE_LENGTH(${quotedColumn}) > 0`);
+    } else if (isBigQueryArray(this.type, type)) {
+      filters.push(`ARRAY_LENGTH(${quotedColumn}) > 0`);
+    }
+    return `SELECT ${quotedColumn} FROM ${tableName} WHERE ${filters.join(' AND ')} ORDER BY RAND() LIMIT ${limit}`;
   }
 
   getRandomSampleFilter(samplePct: number): string {
@@ -138,16 +148,17 @@ export class KtxBigQueryDialect implements KtxSqlDialect {
     return `APPROX_COUNT_DISTINCT(${column})`;
   }
 
-  textLengthExpression(columnSql: string): string {
-    return `LENGTH(CAST(${columnSql} AS STRING))`;
+  textLengthExpression(columnSql: string, nativeType: string): string {
+    return bigQueryBaseType(nativeType) === 'BYTES' ? `BYTE_LENGTH(${columnSql})` : `LENGTH(${this.castToText(columnSql, nativeType)})`;
   }
 
-  castToText(columnSql: string): string {
-    return `CAST(${columnSql} AS STRING)`;
+  castToText(columnSql: string, nativeType?: string): string {
+    // Sample-overlap scoring lowercases text, so a binary encoding must be case-stable.
+    return bigQueryBaseType(nativeType) === 'BYTES' ? `TO_HEX(${columnSql})` : `CAST(${columnSql} AS STRING)`;
   }
 
-  getSampleValueAggregation(innerSql: string): string {
-    return `(SELECT STRING_AGG(CAST(value AS STRING), '\\u001F') FROM (${innerSql}) AS relationship_profile_values)`;
+  getSampleValueAggregation(innerSql: string, nativeType: string): string {
+    return `(SELECT STRING_AGG(${this.castToText('value', nativeType)}, '\\u001F') FROM (${innerSql}) AS relationship_profile_values)`;
   }
 
   generateCardinalitySampleQuery(tableName: string, columnName: string, sampleSize: number): string {
@@ -163,9 +174,9 @@ export class KtxBigQueryDialect implements KtxSqlDialect {
     `;
   }
 
-  generateDistinctValuesQuery(tableName: string, columnName: string, limit: number): string {
+  generateDistinctValuesQuery(tableName: string, columnName: string, limit: number, nativeType?: string): string {
     return `
-      SELECT DISTINCT CAST(${columnName} AS STRING) AS val
+      SELECT DISTINCT ${this.castToText(columnName, nativeType)} AS val
       FROM ${tableName}
       WHERE ${columnName} IS NOT NULL
       ORDER BY val

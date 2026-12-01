@@ -40,16 +40,16 @@ export interface KtxSqlDialect extends KtxDialect {
   getRandomSampleFilter(samplePct: number): string;
   getTableSampleClause(samplePct: number): string;
   generateSampleQuery(tableName: string, limit: number, columns?: string[]): string;
-  generateColumnSampleQuery(tableName: string, columnName: string, limit: number): string;
-  getSampleValueAggregation(innerSql: string): string;
+  generateColumnSampleQuery(tableName: string, columnName: string, limit: number, nativeType?: string): string;
+  getSampleValueAggregation(innerSql: string, nativeType: string): string;
   generateCardinalitySampleQuery(tableName: string, columnName: string, sampleSize: number): string;
   generateRandomizedCardinalitySampleQuery(tableName: string, columnName: string, sampleSize: number): string;
-  generateDistinctValuesQuery(tableName: string, columnName: string, limit: number): string;
+  generateDistinctValuesQuery(tableName: string, columnName: string, limit: number, nativeType?: string): string;
   generateColumnStatisticsQuery(schemaName: string, tableName: string): string | null;
   getNullCountExpression(column: string): string;
   getDistinctCountExpression(column: string): string;
-  textLengthExpression(columnSql: string): string;
-  castToText(columnSql: string): string;
+  textLengthExpression(columnSql: string, nativeType: string): string;
+  castToText(columnSql: string, nativeType: string): string;
 }
 
 type KtxSqlDriver = Exclude<KtxConnectionDriver, 'mongodb'>;

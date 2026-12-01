@@ -1,4 +1,5 @@
 import type { KtxSqlDialect } from '../connections/dialects.js';
+import { incompatibleBigQueryKeyTypes } from '../connections/bigquery-types.js';
 import type { KtxEnrichedColumn, KtxEnrichedSchema, KtxEnrichedTable, KtxRelationshipType } from './enrichment-types.js';
 import type { KtxRelationshipDetectionBudget } from './relationship-detection-budget.js';
 import {
@@ -417,13 +418,21 @@ function columnsByName(table: KtxEnrichedTable): Map<string, KtxEnrichedColumn> 
   return new Map(table.columns.map((column) => [column.name, column]));
 }
 
-function compatibleTuple(sourceColumns: readonly KtxEnrichedColumn[], targetColumns: readonly KtxEnrichedColumn[]): boolean {
+function compatibleTuple(
+  dialect: KtxSqlDialect,
+  sourceColumns: readonly KtxEnrichedColumn[],
+  targetColumns: readonly KtxEnrichedColumn[],
+): boolean {
   if (sourceColumns.length !== targetColumns.length) {
     return false;
   }
   return sourceColumns.every((source, index) => {
     const target = targetColumns[index];
-    return Boolean(target) && source.dimensionType === target.dimensionType;
+    return (
+      target !== undefined &&
+      source.dimensionType === target.dimensionType &&
+      !incompatibleBigQueryKeyTypes(dialect.type, source.nativeType, target.nativeType)
+    );
   });
 }
 
@@ -591,7 +600,7 @@ export async function discoverKtxCompositeRelationships(
         const column = sourceColumnByName.get(columnName);
         return column ? [column] : [];
       });
-      if (sourceColumns.length !== targetKey.columns.length || !compatibleTuple(sourceColumns, targetColumns)) {
+      if (!compatibleTuple(input.dialect, sourceColumns, targetColumns)) {
         continue;
       }
 

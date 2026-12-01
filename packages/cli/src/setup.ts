@@ -31,6 +31,7 @@ import {
   type KtxSetupLlmBackend,
   type KtxSetupModelDeps,
   isKtxSetupLlmConfigReady,
+  requestedSetupLlmBackend,
   runKtxSetupAnthropicModelStep,
 } from './setup-models.js';
 import { type KtxSetupProjectDeps, runKtxSetupProjectStep } from './setup-project.js';
@@ -91,6 +92,7 @@ export type KtxSetupArgs =
       anthropicApiKeyFile?: string;
       vertexProject?: string;
       vertexLocation?: string;
+      vertexModel?: string;
       skipLlm: boolean;
       embeddingBackend?: 'openai' | 'sentence-transformers';
       embeddingApiKeyEnv?: string;
@@ -715,7 +717,7 @@ async function runKtxSetupInner(args: KtxSetupArgs, io: KtxCliIo, deps: KtxSetup
     const currentStatus = await readKtxSetupStatus(projectResult.projectDir, { cliVersion: args.cliVersion });
     let readyAction: string | undefined;
 
-    if (args.inputMode !== 'disabled' && !agentsRequested) {
+    if (args.inputMode !== 'disabled' && !agentsRequested && !requestedSetupLlmBackend(args)) {
       const completion = classifyKtxSetupCompletion(currentStatus);
       if (completion === 'ready') {
         setupUi.note(formatNextStepLines().join('\n'), 'ktx is ready', io);
@@ -791,6 +793,7 @@ async function runKtxSetupInner(args: KtxSetupArgs, io: KtxCliIo, deps: KtxSetup
             ...(args.anthropicApiKeyFile ? { anthropicApiKeyFile: args.anthropicApiKeyFile } : {}),
             ...(args.vertexProject ? { vertexProject: args.vertexProject } : {}),
             ...(args.vertexLocation ? { vertexLocation: args.vertexLocation } : {}),
+            ...(args.vertexModel !== undefined ? { vertexModel: args.vertexModel } : {}),
             forcePrompt: forcePromptSteps.has('models') || runOnly === 'models',
             showPromptInstructions,
             skipLlm: args.skipLlm || !shouldRunModels,

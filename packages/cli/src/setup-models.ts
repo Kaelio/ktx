@@ -11,6 +11,7 @@ import { type KtxProjectConfig, type KtxProjectLlmConfig, serializeKtxProjectCon
 import { loadKtxProject } from './context/project/project.js';
 import { markKtxSetupStateStepComplete } from './context/project/setup-config.js';
 import { type KtxModelRole, KTX_MODEL_ROLES, type KtxLlmConfig } from './llm/types.js';
+import { directAnthropicModels, vertexAnthropicModels } from './llm/anthropic-models.js';
 import { type KtxLlmHealthCheckResult, runKtxLlmHealthCheck } from './llm/model-health.js';
 import {
   formatClaudeCodePromptCachingWarning,
@@ -39,6 +40,7 @@ export interface KtxSetupModelArgs {
   anthropicApiKeyFile?: string;
   vertexProject?: string;
   vertexLocation?: string;
+  vertexModel?: string;
   forcePrompt?: boolean;
   showPromptInstructions?: boolean;
   skipLlm: boolean;
@@ -111,16 +113,8 @@ const VERTEX_PROJECT_PROMPT_CONTEXT =
   'access. Project visibility depends on the signed-in Google account and organization permissions.';
 const DEFAULT_VERTEX_LOCATION = 'us-east5';
 
-type KtxSetupModelPreset = Record<KtxModelRole, string>;
-
-const ANTHROPIC_PRESET = {
-  default: 'claude-sonnet-4-6',
-  triage: 'claude-haiku-4-5',
-  candidateExtraction: 'claude-sonnet-4-6',
-  curator: 'claude-opus-4-7',
-  reconcile: 'claude-opus-4-7',
-  repair: 'claude-haiku-4-5',
-} satisfies KtxSetupModelPreset;
+type KtxSetupModels = KtxLlmConfig['modelSlots'];
+type KtxSetupModelPreset = Required<KtxSetupModels>;
 
 const CLAUDE_CODE_PRESET = {
   default: 'sonnet',
@@ -141,14 +135,20 @@ const CODEX_PRESET = {
 } satisfies KtxSetupModelPreset;
 
 const MODEL_PRESETS = {
-  anthropic: ANTHROPIC_PRESET,
-  vertex: ANTHROPIC_PRESET,
+  anthropic: directAnthropicModels,
+  vertex: vertexAnthropicModels,
   'claude-code': CLAUDE_CODE_PRESET,
   codex: CODEX_PRESET,
 } satisfies Record<KtxSetupLlmBackend, KtxSetupModelPreset>;
 
 function presetForBackend(backend: KtxSetupLlmBackend): KtxSetupModelPreset {
   return MODEL_PRESETS[backend];
+}
+
+function savedModels(config: KtxProjectLlmConfig, backend: KtxSetupLlmBackend): KtxSetupModels | undefined {
+  return config.provider.backend === backend && config.models.default
+    ? { ...config.models, default: config.models.default }
+    : undefined;
 }
 
 const execFileAsync = promisify(execFile);
@@ -168,13 +168,8 @@ const MISSING_LLM_BACKEND_MESSAGE =
   'claude-code and codex use local CLI authentication; anthropic also needs --anthropic-api-key-env or ' +
   '--anthropic-api-key-file, and vertex also needs --vertex-project.';
 
-type VertexConfigChoice =
-  | {
-      status: 'ready';
-      refs: { project?: string; location: string };
-      values: { project?: string; location: string };
-    }
-  | { status: 'back' | 'missing-input' };
+type ResolvedVertexField = { status: 'ready'; ref: string; value: string };
+type VertexFieldChoice = ResolvedVertexField | { status: 'back' | 'missing-input' };
 
 interface GcloudProjectChoice {
   projectId: string;
@@ -256,7 +251,7 @@ function buildProjectLlmConfig(
     | { backend: 'vertex'; vertex: { project?: string; location: string } }
     | { backend: 'claude-code' }
     | { backend: 'codex' },
-  models: KtxSetupModelPreset,
+  models: KtxSetupModels,
 ): KtxProjectLlmConfig {
   if (provider.backend === 'claude-code') {
     return {
@@ -358,7 +353,10 @@ async function validateModelWithProgress(
 
 function formatVertexHealthFailure(message: string, vertex: { project?: string; location: string }): string {
   const trimmed = message.trim() || 'unknown error';
-  if (!/(forbidden|permission|permission_denied|403)/i.test(trimmed)) {
+  if (/\binvalid_rapt\b/.test(trimmed)) {
+    return 'Google requires reauthentication (invalid_rapt). Run `gcloud auth application-default login` and retry.';
+  }
+  if (!/^(?:HTTP )?(?:403(?: Forbidden)?|Forbidden|Permission[ _]Denied)\.?$/i.test(trimmed)) {
     return trimmed;
   }
 
@@ -450,11 +448,11 @@ async function chooseCredentialRef(
   }
 }
 
-function requestedBackend(args: KtxSetupModelArgs): KtxSetupLlmBackend | undefined {
+export function requestedSetupLlmBackend(args: KtxSetupModelArgs): KtxSetupLlmBackend | undefined {
   if (args.llmBackend) {
     return args.llmBackend;
   }
-  if (args.vertexProject || args.vertexLocation) {
+  if (args.vertexProject || args.vertexLocation || args.vertexModel !== undefined) {
     return 'vertex';
   }
   if (args.anthropicApiKeyEnv || args.anthropicApiKeyFile) {
@@ -468,7 +466,7 @@ async function chooseBackend(
   io: KtxCliIo,
   deps: KtxSetupModelDeps,
 ): Promise<ChooseBackendResult> {
-  const explicit = requestedBackend(args);
+  const explicit = requestedSetupLlmBackend(args);
   if (explicit) {
     return { status: 'ready', backend: explicit, prompted: false };
   }
@@ -526,7 +524,7 @@ function normalizeGcloudProjectId(projectId: string | undefined): string | undef
   return trimmed ? trimmed : undefined;
 }
 
-function orderGcloudProjects(projects: GcloudProjectChoice[], currentProject: string | undefined): GcloudProjectChoice[] {
+function orderGcloudProjects(projects: GcloudProjectChoice[], ...preferredIds: Array<string | undefined>): GcloudProjectChoice[] {
   const ordered: GcloudProjectChoice[] = [];
   const seen = new Set<string>();
   const addProject = (project: GcloudProjectChoice) => {
@@ -542,8 +540,8 @@ function orderGcloudProjects(projects: GcloudProjectChoice[], currentProject: st
     });
   };
 
-  if (currentProject) {
-    addProject(projects.find((project) => project.projectId.trim() === currentProject) ?? { projectId: currentProject });
+  for (const id of preferredIds) {
+    if (id) addProject(projects.find((project) => project.projectId.trim() === id) ?? { projectId: id });
   }
   for (const project of projects) {
     addProject(project);
@@ -574,9 +572,10 @@ function formatGcloudProjectListFailure(error: unknown): string {
 
 async function chooseInteractiveVertexProject(
   currentProject: string | undefined,
+  savedProject: ResolvedVertexField | undefined,
   io: KtxCliIo,
   deps: KtxSetupModelDeps,
-): Promise<{ status: 'ready'; ref: string; value: string } | { status: 'back' | 'missing-input' }> {
+): Promise<VertexFieldChoice> {
   const prompts = deps.prompts ?? createPromptAdapter();
   while (true) {
     let projects: GcloudProjectChoice[] = [];
@@ -589,7 +588,7 @@ async function chooseInteractiveVertexProject(
       listFailureMessage = formatGcloudProjectListFailure(error);
     }
 
-    const orderedProjects = orderGcloudProjects(projects, currentProject);
+    const orderedProjects = orderGcloudProjects(projects, savedProject?.value, currentProject);
     if (orderedProjects.length === 0 && !listFailed) {
       io.stdout.write('│  gcloud did not return any visible Google Cloud projects. Enter a project ID manually or choose Back.\n');
     }
@@ -621,7 +620,7 @@ async function chooseInteractiveVertexProject(
     if (choice === 'manual') {
       const manual = await prompts.text({
         message: withTextInputNavigation('Google Cloud project ID'),
-        placeholder: currentProject ?? orderedProjects[0]?.projectId,
+        placeholder: orderedProjects[0]?.projectId,
       });
       if (manual === undefined) {
         return { status: 'back' };
@@ -630,87 +629,48 @@ async function chooseInteractiveVertexProject(
       return project ? { status: 'ready', ref: project, value: project } : { status: 'missing-input' };
     }
 
-    return { status: 'ready', ref: choice, value: choice };
+    return choice === savedProject?.value ? savedProject : { status: 'ready', ref: choice, value: choice };
   }
 }
 
-async function chooseVertexConfig(
-  args: KtxSetupModelArgs,
+async function chooseVertexProject(
+  projectRef: string | undefined,
+  prompt: boolean,
   io: KtxCliIo,
   deps: KtxSetupModelDeps,
-): Promise<VertexConfigChoice> {
+): Promise<VertexFieldChoice> {
+  const saved = projectRef ? resolveProvidedVertexRef('project', projectRef, deps.env ?? process.env, io) : undefined;
+  if (saved && !prompt) return saved;
+  const project = normalizeGcloudProjectId(await (deps.readGcloudProject ?? defaultReadGcloudProject)());
+  if (prompt) {
+    return chooseInteractiveVertexProject(project, saved?.status === 'ready' ? saved : undefined, io, deps);
+  }
+  if (project) {
+    return { status: 'ready', ref: project, value: project };
+  }
+  io.stderr.write(
+    'Missing Vertex AI project: run `gcloud config set project PROJECT_ID`, pass --vertex-project, or set GOOGLE_VERTEX_PROJECT.\n',
+  );
+  return { status: 'missing-input' };
+}
+
+async function chooseVertexLocation(
+  locationRef: string,
+  prompt: boolean,
+  io: KtxCliIo,
+  deps: KtxSetupModelDeps,
+): Promise<VertexFieldChoice> {
   const env = deps.env ?? process.env;
-  let projectRef: string | undefined;
-  let projectValue: string | undefined;
-  let gcloudProject: string | undefined;
+  const current = resolveProvidedVertexRef('location', locationRef, env, io);
+  if (!prompt) return current;
 
-  if (args.vertexProject) {
-    const project = resolveProvidedVertexRef('project', args.vertexProject, env, io);
-    if (project.status !== 'ready') {
-      return { status: project.status };
-    }
-    projectRef = project.ref;
-    projectValue = project.value;
-  } else if (env.GOOGLE_VERTEX_PROJECT?.trim()) {
-    projectRef = envCredentialReference('GOOGLE_VERTEX_PROJECT');
-    projectValue = env.GOOGLE_VERTEX_PROJECT.trim();
-  } else {
-    gcloudProject = normalizeGcloudProjectId(await (deps.readGcloudProject ?? defaultReadGcloudProject)());
-    if (args.inputMode === 'disabled') {
-      if (gcloudProject) {
-        projectRef = gcloudProject;
-        projectValue = gcloudProject;
-      }
-    } else {
-      const project = await chooseInteractiveVertexProject(gcloudProject, io, deps);
-      if (project.status !== 'ready') {
-        return { status: project.status };
-      }
-      projectRef = project.ref;
-      projectValue = project.value;
-    }
-  }
-
-  let locationRef: string | undefined;
-  let locationValue: string | undefined;
-  if (args.vertexLocation) {
-    const location = resolveProvidedVertexRef('location', args.vertexLocation, env, io);
-    if (location.status !== 'ready') {
-      return { status: location.status };
-    }
-    locationRef = location.ref;
-    locationValue = location.value;
-  } else if (env.GOOGLE_VERTEX_LOCATION?.trim()) {
-    locationRef = envCredentialReference('GOOGLE_VERTEX_LOCATION');
-    locationValue = env.GOOGLE_VERTEX_LOCATION.trim();
-  } else {
-    locationRef = DEFAULT_VERTEX_LOCATION;
-    locationValue = DEFAULT_VERTEX_LOCATION;
-  }
-
-  if (!projectRef || !projectValue) {
-    io.stderr.write(
-      'Missing Vertex AI project: run `gcloud config set project PROJECT_ID`, pass --vertex-project, or set GOOGLE_VERTEX_PROJECT.\n',
-    );
-    return { status: 'missing-input' };
-  }
-
-  if (!locationRef || !locationValue) {
-    io.stderr.write('Missing Vertex AI location: pass --vertex-location.\n');
-    return { status: 'missing-input' };
-  }
-
-  return {
-    status: 'ready',
-    refs: {
-      ...(projectRef ? { project: projectRef } : {}),
-      location: locationRef,
-    },
-    values: {
-      ...(projectValue ? { project: projectValue } : {}),
-      location: locationValue,
-    },
-  };
+  const prompts = deps.prompts ?? createPromptAdapter();
+  const input = await prompts.text({
+    message: withTextInputNavigation('Vertex AI location for your Claude model (e.g. eu, global, or us-east5)'),
+    placeholder: current.status === 'ready' ? current.value : locationRef,
+  });
+  if (input === undefined) return { status: 'back' };
+  return input.trim() ? resolveProvidedVertexRef('location', input.trim(), env, io) : current;
 }
 
 async function persistLlmConfig(
@@ -720,7 +680,7 @@ async function persistLlmConfig(
     | { backend: 'vertex'; vertex: { project?: string; location: string } }
     | { backend: 'claude-code' }
     | { backend: 'codex' },
-  models: KtxSetupModelPreset,
+  models: KtxSetupModels,
 ): Promise<void> {
   const project = await loadKtxProject({ projectDir });
   const config = {
@@ -750,20 +710,24 @@ function buildInteractiveRetryArgs(args: KtxSetupModelArgs, backend?: KtxSetupLl
 
 type PresetModelValidationResult = { ok: true } | { ok: false; message: string };
 
-function distinctPresetModels(preset: KtxSetupModelPreset): string[] {
-  const models: string[] = [];
-  const seen = new Set<string>();
-  for (const role of KTX_MODEL_ROLES) {
-    const model = preset[role];
-    if (!seen.has(model)) {
-      seen.add(model);
-      models.push(model);
-    }
+async function validateApiModel(
+  ref: string,
+  provider: LlmCheckProvider,
+  deps: KtxSetupModelDeps,
+  configForModel: (model: string) => KtxLlmConfig,
+): Promise<PresetModelValidationResult> {
+  let model: string | undefined;
+  try {
+    model = resolveKtxConfigReference(ref, deps.env ?? process.env);
+  } catch {
+    return { ok: false, message: `Could not read model reference ${ref}` };
   }
-  return models;
+  if (!model) return { ok: false, message: `Could not resolve model ${ref}` };
+  const config = configForModel(model);
+  return validateModelWithProgress(provider, model, deps, () => (deps.healthCheck ?? runKtxLlmHealthCheck)(config));
 }
 
-function rolesUsingModel(preset: KtxSetupModelPreset, model: string): KtxModelRole[] {
+function rolesUsingModel(preset: KtxSetupModels, model: string): KtxModelRole[] {
   return KTX_MODEL_ROLES.filter((role) => preset[role] === model);
 }
 
@@ -771,27 +735,22 @@ function formatPresetFallbackWarning(roles: KtxModelRole[], unavailableModel: st
   return `LLM model ${unavailableModel} is unavailable for ${roles.join(', ')}; using ${anchorModel} for those roles.`;
 }
 
-async function validatePresetModels(
-  preset: KtxSetupModelPreset,
+async function validateSetupModels(
+  slots: KtxSetupModels,
   validateModel: (model: string) => Promise<PresetModelValidationResult>,
   io: KtxCliIo,
-): Promise<{ status: 'ready'; models: KtxSetupModelPreset } | { status: 'failed'; message: string }> {
-  const anchorModel = preset.default;
-  const degraded = { ...preset };
-  const models = distinctPresetModels(preset);
-
-  const anchorResult = await validateModel(anchorModel);
-  if (!anchorResult.ok) {
-    return { status: 'failed', message: anchorResult.message };
-  }
-
+  unavailableRole: 'use-default' | 'fail' = 'use-default',
+): Promise<{ status: 'ready'; models: KtxSetupModels } | { status: 'failed'; model: string; message: string }> {
+  const anchorModel = slots.default;
+  const degraded = { ...slots };
+  const models = new Set([anchorModel, ...Object.values(slots)]);
   for (const model of models) {
-    if (model === anchorModel) {
-      continue;
-    }
     const result = await validateModel(model);
     if (result.ok) {
       continue;
+    }
+    if (model === anchorModel || unavailableRole === 'fail') {
+      return { status: 'failed', model, message: result.message };
     }
     const affectedRoles = rolesUsingModel(degraded, model);
     for (const role of affectedRoles) {
@@ -801,6 +760,110 @@ async function validatePresetModels(
   }
 
   return { status: 'ready', models: degraded };
+}
+
+async function chooseVertexModels(
+  selection: string | undefined,
+  configured: KtxSetupModels | undefined,
+  vertex: { project: string; location: string },
+  interactive: boolean,
+  io: KtxCliIo,
+  deps: KtxSetupModelDeps,
+): Promise<{ status: 'ready'; models: KtxSetupModels } | { status: 'back' | 'failed' | 'missing-input' }> {
+  const defaults = configured ?? presetForBackend('vertex');
+  let previousSelection: string | undefined;
+  while (true) {
+    if (selection === undefined && interactive) {
+      const prompts = deps.prompts ?? createPromptAdapter();
+      const defaultHint = configured ? 'Press Enter to keep your configured models.' : 'Press Enter to use the preset models.';
+      const input = await prompts.text({
+        message: withTextInputNavigation(
+          'Claude model ID enabled in Model Garden for this location\n\n' +
+          'Enter an ID to use one model for all roles. ' +
+          (previousSelection ? 'Press Enter to retry the same model.' : defaultHint),
+        ),
+        placeholder: previousSelection ?? defaults.default,
+      });
+      if (input === undefined) return { status: 'back' };
+      selection = input.trim() || previousSelection;
+    }
+    if (selection !== undefined && !selection.trim()) {
+      io.stderr.write('--vertex-model requires a Claude model ID from Model Garden.\n');
+      return { status: 'missing-input' };
+    }
+
+    const models = selection === undefined ? defaults : { default: selection.trim() };
+    const validation = await validateSetupModels(
+      models,
+      (ref) => validateApiModel(ref, 'Vertex AI', deps, (model) => buildVertexHealthConfig(vertex, model)),
+      io,
+      configured ? 'fail' : 'use-default',
+    );
+    if (validation.status === 'ready') return validation;
+
+    io.stderr.write(
+      `Vertex AI could not run ${validation.model} in ${vertex.location} (project ${vertex.project}). ${formatVertexHealthFailure(validation.message, vertex)}\n`,
+    );
+    if (!interactive) {
+      if (!selection && !configured) {
+        io.stderr.write('Pass --vertex-model with a Claude model ID enabled in Model Garden for your project and location.\n');
+      }
+      return { status: 'failed' };
+    }
+    io.stderr.write('Check access and retry, enter another model ID, or press Escape to go back.\n');
+    previousSelection = selection;
+    selection = undefined;
+  }
+}
+
+async function configureVertexModels(
+  args: KtxSetupModelArgs,
+  io: KtxCliIo,
+  deps: KtxSetupModelDeps,
+  existing: KtxProjectLlmConfig,
+): Promise<KtxSetupModelResult> {
+  const env = deps.env ?? process.env;
+  const interactive = args.inputMode !== 'disabled' && (io.stdout.isTTY === true || deps.prompts !== undefined);
+  const configured = existing.provider.backend === 'vertex' ? existing : undefined;
+  const savedProject = configured?.provider.vertex?.project;
+  const projectRef = args.vertexProject ?? savedProject ??
+    (env.GOOGLE_VERTEX_PROJECT?.trim() ? envCredentialReference('GOOGLE_VERTEX_PROJECT') : undefined);
+  const promptProject = interactive && (!projectRef || (savedProject !== undefined && !requestedSetupLlmBackend(args)));
+  const locationRef = args.vertexLocation ?? configured?.provider.vertex?.location ??
+    (env.GOOGLE_VERTEX_LOCATION?.trim() ? envCredentialReference('GOOGLE_VERTEX_LOCATION') : DEFAULT_VERTEX_LOCATION);
+  const configuredModels = savedModels(existing, 'vertex');
+  const promptLocation = interactive && !args.vertexLocation;
+  let project: VertexFieldChoice | undefined;
+
+  while (true) {
+    project ??= await chooseVertexProject(projectRef, promptProject, io, deps);
+    if (project.status !== 'ready') return { status: project.status, projectDir: args.projectDir };
+
+    const location = await chooseVertexLocation(locationRef, promptLocation, io, deps);
+    if (location.status === 'missing-input') return { status: location.status, projectDir: args.projectDir };
+    if (location.status === 'ready') {
+      const result = await chooseVertexModels(
+        args.vertexModel,
+        configuredModels,
+        { project: project.value, location: location.value },
+        interactive,
+        io,
+        deps,
+      );
+      if (result.status === 'ready') {
+        await persistLlmConfig(args.projectDir, {
+          backend: 'vertex',
+          vertex: { project: project.ref, location: location.ref },
+        }, result.models);
+        io.stdout.write(`│  LLM ready: yes (${result.models.default})\n`);
+        return { status: 'ready', projectDir: args.projectDir };
+      }
+      if (result.status !== 'back') return { status: result.status, projectDir: args.projectDir };
+      if (promptLocation) continue;
+    }
+    if (!promptProject) return { status: 'back', projectDir: args.projectDir };
+    project = undefined;
+  }
 }
 
 export async function runKtxSetupAnthropicModelStep(
@@ -817,17 +880,12 @@ export async function runKtxSetupAnthropicModelStep(
   if (
     args.forcePrompt !== true &&
     hasUsableConfiguredLlm(project.config) &&
-    !args.llmBackend &&
-    !args.anthropicApiKeyEnv &&
-    !args.anthropicApiKeyFile &&
-    !args.vertexProject &&
-    !args.vertexLocation
+    !requestedSetupLlmBackend(args)
   ) {
     io.stdout.write(`│  LLM ready: yes (${project.config.llm.models.default})\n`);
     return { status: 'ready', projectDir: args.projectDir };
   }
 
-  const healthCheck = deps.healthCheck ?? ((config: KtxLlmConfig) => runKtxLlmHealthCheck(config));
   let attemptArgs = args;
 
   while (true) {
@@ -841,43 +899,18 @@ export async function runKtxSetupAnthropicModelStep(
       : attemptArgs;
 
     if (backendChoice.backend === 'vertex') {
-      const vertex = await chooseVertexConfig(backendArgs, io, deps);
-      if (vertex.status === 'back' && backendChoice.prompted) {
+      const result = await configureVertexModels(attemptArgs, io, deps, project.config.llm);
+      if (result.status === 'back' && backendChoice.prompted) {
         attemptArgs = buildInteractiveRetryArgs(args);
         continue;
       }
-      if (vertex.status !== 'ready') {
-        return { status: vertex.status, projectDir: args.projectDir };
-      }
-
-      const preset = presetForBackend('vertex');
-      const validation = await validatePresetModels(
-        preset,
-        (model) =>
-          validateModelWithProgress('Vertex AI', model, deps, () => healthCheck(buildVertexHealthConfig(vertex.values, model))),
-        io,
-      );
-      if (validation.status !== 'ready') {
-        io.stderr.write(
-          `Vertex AI Anthropic model health check failed: ${formatVertexHealthFailure(validation.message, vertex.values)}\n`,
-        );
-        if (args.inputMode === 'disabled') {
-          return { status: 'failed', projectDir: args.projectDir };
-        }
-        io.stderr.write('Choose a different Vertex AI project or location, or Back.\n');
-        attemptArgs = buildInteractiveRetryArgs(args, backendChoice.backend);
-        continue;
-      }
-
-      await persistLlmConfig(args.projectDir, { backend: 'vertex', vertex: vertex.refs }, validation.models);
-      io.stdout.write(`│  LLM ready: yes (${validation.models.default})\n`);
-      return { status: 'ready', projectDir: args.projectDir };
+      return result;
     }
 
     if (backendChoice.backend === 'claude-code') {
       const preset = presetForBackend('claude-code');
       const probe = deps.claudeCodeAuthProbe ?? runClaudeCodeAuthProbe;
-      const validation = await validatePresetModels(
+      const validation = await validateSetupModels(
         preset,
         (model) =>
           validateModelWithProgress('Claude subscription', model, deps, () =>
@@ -905,7 +938,7 @@ export async function runKtxSetupAnthropicModelStep(
     if (backendChoice.backend === 'codex') {
       const preset = presetForBackend('codex');
       const probe = deps.codexAuthProbe ?? runCodexAuthProbe;
-      const validation = await validatePresetModels(
+      const validation = await validateSetupModels(
         preset,
         (model) => validateModelWithProgress('Codex', model, deps, () => probe({ projectDir: args.projectDir, model })),
         io,
@@ -931,14 +964,12 @@ export async function runKtxSetupAnthropicModelStep(
       return { status: credential.status, projectDir: args.projectDir };
     }
 
-    const preset = presetForBackend('anthropic');
-    const validation = await validatePresetModels(
-      preset,
-      (model) =>
-        validateModelWithProgress('Anthropic API', model, deps, () =>
-          healthCheck(buildAnthropicHealthConfig(credential.value, model)),
-        ),
+    const configuredModels = savedModels(project.config.llm, 'anthropic');
+    const validation = await validateSetupModels(
+      configuredModels ?? presetForBackend('anthropic'),
+      (ref) => validateApiModel(ref, 'Anthropic API', deps, (model) => buildAnthropicHealthConfig(credential.value, model)),
       io,
+      configuredModels ? 'fail' : 'use-default',
     );
     if (validation.status !== 'ready') {
       io.stderr.write(`Anthropic model health check failed: ${validation.message}\n`);

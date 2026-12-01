@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { getKtxCliPackageInfo, type KtxCliIo } from './cli-runtime.js';
+import { directAnthropicModels } from './llm/anthropic-models.js';
 
 interface DemoProjectResult {
   projectDir: string;
@@ -73,7 +74,7 @@ function demoConfig(databasePath: string): string {
     '    anthropic:',
     '      api_key: env:ANTHROPIC_API_KEY',
     '  models:',
-    '    default: claude-sonnet-4-6',
+    `    default: ${directAnthropicModels.default}`,
     'ingest:',
     '  adapters:',
     `    - ${DEMO_ADAPTER}`,

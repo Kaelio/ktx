@@ -18,6 +18,33 @@ Set `llm.provider.backend` to one of these values:
   SDK. **ktx** strips provider-routing environment variables from child processes.
 - `codex`: Use your local Codex authentication through the Codex SDK.
 
+New direct Anthropic projects use `claude-sonnet-5-5` for the default and
+`candidateExtraction` roles. Changing the API key preserves your saved model IDs.
+
+## Vertex AI
+
+Choose **Vertex AI** in `ktx setup` and enter a Claude model ID enabled in
+Model Garden for your project and location. Use a single region such as
+`europe-west1`, or `eu` or `us` for a model available in that multi-region.
+The same location applies to all model roles. On a new project, accepting the
+Vertex preset tests `claude-sonnet-4-6` as the default. If a check fails, setup
+shows the project, location, model, and the error returned by Google.
+
+For an existing project with Google Cloud credentials and
+`GOOGLE_CLOUD_PROJECT` set, this example configures Opus 4.6 in Belgium.
+
+```bash
+ktx setup --no-input --llm-backend vertex \
+  --vertex-project env:GOOGLE_CLOUD_PROJECT --vertex-location europe-west1 \
+  --vertex-model claude-opus-4-6
+```
+
+Setup tests the selected model and saves its ID as `llm.models.default`.
+You can later assign another enabled model to an individual role in
+`ktx.yaml`. For structured extraction with Opus 5.5, your Google Cloud
+organization policy must allow the `structured_outputs` feature.
+[Google Cloud's structured output setup](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/structured-outputs#control-access)
+
 ## Claude Code
 
 Use aliases or full Claude model IDs in `llm.models`:

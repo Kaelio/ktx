@@ -158,6 +158,7 @@ function createReleaseConfig(env = process.env) {
         {
           prepareCmd: [
             `node scripts/update-public-release-version.mjs "\${nextRelease.version}" "${tag}"`,
+            'uv lock',
             'pnpm run artifacts:check',
             'pnpm run release:readiness',
           ].join(' && '),
@@ -172,6 +173,7 @@ function createReleaseConfig(env = process.env) {
             'packages/cli/package.json',
             'python/ktx-daemon/pyproject.toml',
             'python/ktx-sl/pyproject.toml',
+            'uv.lock',
           ],
           message: 'chore(release): ${nextRelease.version} [skip ci]\n\n${nextRelease.notes}',
         },

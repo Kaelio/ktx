@@ -205,6 +205,7 @@ export interface KtxColumnSampleInput {
   connectionId: string;
   table: KtxTableRef;
   column: string;
+  nativeType?: string;
   limit: number;
 }
 

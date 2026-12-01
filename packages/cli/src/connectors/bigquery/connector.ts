@@ -106,6 +106,7 @@ export interface KtxBigQueryTableRef {
 
 /** @internal */
 export interface KtxBigQueryDataset {
+  table(tableId: string): KtxBigQueryTableRef;
   get(): Promise<unknown>;
   getTables(): Promise<[KtxBigQueryTableRef[], ...unknown[]]>;
 }
@@ -143,6 +144,7 @@ class DefaultBigQueryClientFactory implements KtxBigQueryClientFactory {
       dataset: (datasetId, projectId) => {
         const dataset = client.dataset(datasetId, { projectId });
         return {
+          table: (tableId) => dataset.table(tableId) as KtxBigQueryTableRef,
           get: () => dataset.get() as Promise<unknown>,
           getTables: () => dataset.getTables() as Promise<[KtxBigQueryTableRef[], ...unknown[]]>,
         };
@@ -267,12 +269,21 @@ function isDeniedError(error: unknown): boolean {
   );
 }
 
+function fieldNativeType(field: TableField): string {
+  const type = String(field.type || 'STRING').toUpperCase();
+  const elementType = field.maxLength ? `${type}(${field.maxLength})` : type;
+  return field.mode === 'REPEATED' ? `ARRAY<${elementType}>` : elementType;
+}
+
 function normalizeValue(value: unknown): unknown {
   if (value === null || value === undefined) {
     return null;
   }
+  if (Buffer.isBuffer(value)) {
+    return value.toString('hex');
+  }
   if (Array.isArray(value)) {
-    return value.map((item) => String(item)).join(', ');
+    return value.map((item) => Buffer.isBuffer(item) ? item.toString('hex') : String(item)).join(', ');
   }
   if (typeof value === 'object') {
     if ('toNumber' in value && typeof value.toNumber === 'function' && 'toFixed' in value && typeof value.toFixed === 'function') {
@@ -420,8 +431,10 @@ export class KtxBigQueryScanConnector implements KtxScanConnector {
 
   async sampleColumn(input: KtxColumnSampleInput, _ctx: KtxScanContext): Promise<KtxColumnSampleResult> {
     this.assertConnection(input.connectionId);
+    const tableSql = this.qTableName(input.table);
+    const nativeType = input.nativeType ?? (await this.columnNativeType(input.table, input.column));
     const result = await this.query(
-      this.dialect.generateColumnSampleQuery(this.qTableName(input.table), input.column, input.limit),
+      this.dialect.generateColumnSampleQuery(tableSql, input.column, input.limit, nativeType),
     );
     return { values: result.rows.filter((row) => row.length > 0 && row[0] !== null).map((row) => row[0]), nullCount: null, distinctCount: null };
   }
@@ -445,10 +458,10 @@ export class KtxBigQueryScanConnector implements KtxScanConnector {
   ): Promise<KtxBigQueryColumnDistinctValuesResult | null> {
     const tableName = this.qTableName(table);
     const quotedColumn = this.dialect.quoteIdentifier(columnName);
-    const cardinality = await this.singleNumber(
+    const [stats] = await this.queryRaw<{ cardinality: unknown }>(
       this.dialect.generateCardinalitySampleQuery(tableName, quotedColumn, options.sampleSize ?? 10000),
-      'cardinality',
     );
+    const cardinality = firstNumber(stats?.cardinality);
     if (cardinality === null) {
       return null;
     }
@@ -458,8 +471,9 @@ export class KtxBigQueryScanConnector implements KtxScanConnector {
     if (cardinality > options.maxCardinality) {
       return { values: null, cardinality };
     }
+    const nativeType = await this.columnNativeType(table, columnName);
     const valueRows = await this.queryRaw<{ val: unknown }>(
-      this.dialect.generateDistinctValuesQuery(tableName, quotedColumn, options.limit),
+      this.dialect.generateDistinctValuesQuery(tableName, quotedColumn, options.limit, nativeType),
     );
     return { values: valueRows.filter((row) => row.val !== null).map((row) => String(row.val)), cardinality };
   }
@@ -598,9 +612,17 @@ export class KtxBigQueryScanConnector implements KtxScanConnector {
     return result.rows.map((row) => Object.fromEntries(result.headers.map((header, index) => [header, row[index]])) as T);
   }
 
-  private async singleNumber(sql: string, header: string): Promise<number | null> {
-    const rows = await this.queryRaw<Record<string, unknown>>(sql);
-    return firstNumber(rows[0]?.[header]);
+  private async columnNativeType(table: KtxTableRef, name: string): Promise<string> {
+    if (!table.db) {
+      throw new Error(`BigQuery requires a dataset for table ${table.name}`);
+    }
+    const dataset = this.getClient().dataset(table.db, table.catalog ?? this.resolved.projectId);
+    const [resource] = await dataset.table(table.name).get();
+    const field = resource.metadata.schema?.fields?.find((item) => item.name?.toLowerCase() === name.toLowerCase());
+    if (!field?.type) {
+      throw new Error(`BigQuery did not report a type for ${this.qTableName(table)}.${name}`);
+    }
+    return fieldNativeType(field);
   }
 
   private async introspectDataset(
@@ -683,7 +705,7 @@ export class KtxBigQueryScanConnector implements KtxScanConnector {
   }
 
   private toSchemaColumn(tableName: string, field: TableField, primaryKeys: Map<string, Set<string>>): KtxSchemaColumn {
-    const nativeType = String(field.type || 'STRING').toUpperCase();
+    const nativeType = fieldNativeType(field);
     return {
       name: field.name || '',
       nativeType,
