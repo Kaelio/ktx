@@ -11,7 +11,7 @@ import { type KtxProjectConfig, type KtxProjectLlmConfig, serializeKtxProjectCon
 import { loadKtxProject } from './context/project/project.js';
 import { markKtxSetupStateStepComplete } from './context/project/setup-config.js';
 import { type KtxModelRole, KTX_MODEL_ROLES, type KtxLlmConfig } from './llm/types.js';
-import { directAnthropicModels, vertexAnthropicModels } from './llm/anthropic-models.js';
+import { bedrockAnthropicModels, directAnthropicModels, vertexAnthropicModels } from './llm/anthropic-models.js';
 import { type KtxLlmHealthCheckResult, runKtxLlmHealthCheck } from './llm/model-health.js';
 import {
   formatClaudeCodePromptCachingWarning,
@@ -41,6 +41,8 @@ export interface KtxSetupModelArgs {
   vertexProject?: string;
   vertexLocation?: string;
   vertexModel?: string;
+  bedrockRegion?: string;
+  bedrockModel?: string;
   forcePrompt?: boolean;
   showPromptInstructions?: boolean;
   skipLlm: boolean;
@@ -57,7 +59,7 @@ export type KtxSetupModelResult =
 // The CLI arg parser, the interactive prompt, and the missing-backend error all
 // derive from this list, so adding a backend is one edit. Order is the prompt's
 // preference order (subscription backends first).
-const KTX_SETUP_LLM_BACKENDS = ['claude-code', 'codex', 'anthropic', 'vertex'] as const;
+const KTX_SETUP_LLM_BACKENDS = ['claude-code', 'codex', 'anthropic', 'vertex', 'bedrock'] as const;
 export type KtxSetupLlmBackend = (typeof KTX_SETUP_LLM_BACKENDS)[number];
 
 /** Validates a raw CLI or prompt value against the setup-selectable LLM backends. */
@@ -73,6 +75,7 @@ const KTX_SETUP_LLM_BACKEND_LABELS: Record<KtxSetupLlmBackend, string> = {
   codex: 'Codex subscription',
   anthropic: 'Anthropic API key',
   vertex: 'Google Vertex AI for Anthropic Claude',
+  bedrock: 'Amazon Bedrock for Anthropic Claude',
 };
 
 /** @internal */
@@ -112,6 +115,7 @@ const VERTEX_PROJECT_PROMPT_CONTEXT =
   'ktx stores the selected Google Cloud project ID in ktx.yaml and uses Application Default Credentials for ' +
   'access. Project visibility depends on the signed-in Google account and organization permissions.';
 const DEFAULT_VERTEX_LOCATION = 'us-east5';
+const DEFAULT_BEDROCK_REGION = 'us-east-1';
 
 type KtxSetupModels = KtxLlmConfig['modelSlots'];
 type KtxSetupModelPreset = Required<KtxSetupModels>;
@@ -137,6 +141,7 @@ const CODEX_PRESET = {
 const MODEL_PRESETS = {
   anthropic: directAnthropicModels,
   vertex: vertexAnthropicModels,
+  bedrock: bedrockAnthropicModels,
   'claude-code': CLAUDE_CODE_PRESET,
   codex: CODEX_PRESET,
 } satisfies Record<KtxSetupLlmBackend, KtxSetupModelPreset>;
@@ -166,10 +171,10 @@ type ChooseBackendResult =
 const MISSING_LLM_BACKEND_MESSAGE =
   `Missing LLM backend: pass --llm-backend with one of ${KTX_SETUP_LLM_BACKENDS.join(', ')}. ` +
   'claude-code and codex use local CLI authentication; anthropic also needs --anthropic-api-key-env or ' +
-  '--anthropic-api-key-file, and vertex also needs --vertex-project.';
+  '--anthropic-api-key-file, vertex also needs --vertex-project, and bedrock also needs --bedrock-region.';
 
-type ResolvedVertexField = { status: 'ready'; ref: string; value: string };
-type VertexFieldChoice = ResolvedVertexField | { status: 'back' | 'missing-input' };
+type ResolvedProviderField = { status: 'ready'; ref: string; value: string };
+type ProviderFieldChoice = ResolvedProviderField | { status: 'back' | 'missing-input' };
 
 interface GcloudProjectChoice {
   projectId: string;
@@ -232,6 +237,10 @@ export function isKtxSetupLlmConfigReady(config: KtxProjectLlmConfig): boolean {
     return typeof resolved.vertex?.location === 'string' && resolved.vertex.location.trim().length > 0;
   }
 
+  if (resolved.backend === 'bedrock') {
+    return typeof resolved.bedrock?.region === 'string' && resolved.bedrock.region.trim().length > 0;
+  }
+
   return (
     resolved.backend === 'anthropic' ||
     resolved.backend === 'gateway' ||
@@ -249,6 +258,7 @@ function buildProjectLlmConfig(
   provider:
     | { backend: 'anthropic'; credentialRef: string }
     | { backend: 'vertex'; vertex: { project?: string; location: string } }
+    | { backend: 'bedrock'; bedrock: { region: string } }
     | { backend: 'claude-code' }
     | { backend: 'codex' },
   models: KtxSetupModels,
@@ -280,6 +290,17 @@ function buildProjectLlmConfig(
     };
   }
 
+  if (provider.backend === 'bedrock') {
+    return {
+      provider: {
+        backend: 'bedrock',
+        bedrock: provider.bedrock,
+      },
+      models,
+      promptCaching: { ...(existing.promptCaching ?? {}), enabled: true },
+    };
+  }
+
   return {
     provider: {
       backend: 'anthropic',
@@ -308,7 +329,16 @@ function buildVertexHealthConfig(vertex: { project?: string; location: string },
   };
 }
 
-type LlmCheckProvider = 'Anthropic API' | 'Vertex AI' | 'Claude subscription' | 'Codex';
+function buildBedrockHealthConfig(bedrock: { region: string }, model: string): KtxLlmConfig {
+  return {
+    backend: 'bedrock',
+    bedrock,
+    modelSlots: { default: model },
+    promptCaching: { enabled: true },
+  };
+}
+
+type LlmCheckProvider = 'Anthropic API' | 'Vertex AI' | 'Amazon Bedrock' | 'Claude subscription' | 'Codex';
 
 function llmCheckStartText(provider: LlmCheckProvider, model: string): string {
   return `Checking ${provider} LLM (${model}).`;
@@ -455,6 +485,9 @@ export function requestedSetupLlmBackend(args: KtxSetupModelArgs): KtxSetupLlmBa
   if (args.vertexProject || args.vertexLocation || args.vertexModel !== undefined) {
     return 'vertex';
   }
+  if (args.bedrockRegion || args.bedrockModel !== undefined) {
+    return 'bedrock';
+  }
   if (args.anthropicApiKeyEnv || args.anthropicApiKeyFile) {
     return 'anthropic';
   }
@@ -500,12 +533,13 @@ async function chooseBackend(
   return { status: 'back' };
 }
 
-function resolveProvidedVertexRef(
-  label: 'project' | 'location',
+function resolveProvidedRef(
+  provider: 'Vertex AI' | 'Amazon Bedrock',
+  label: string,
   ref: string,
   env: NodeJS.ProcessEnv,
   io: KtxCliIo,
-): { status: 'ready'; ref: string; value: string } | { status: 'missing-input' } {
+): ResolvedProviderField | { status: 'missing-input' } {
   let value: string | undefined;
   try {
     value = resolveKtxConfigReference(ref, env);
@@ -513,7 +547,7 @@ function resolveProvidedVertexRef(
     value = undefined;
   }
   if (!value) {
-    io.stderr.write(`Missing Vertex AI ${label}: ${ref} could not be resolved.\n`);
+    io.stderr.write(`Missing ${provider} ${label}: ${ref} could not be resolved.\n`);
     return { status: 'missing-input' };
   }
   return { status: 'ready', ref, value };
@@ -572,10 +606,10 @@ function formatGcloudProjectListFailure(error: unknown): string {
 
 async function chooseInteractiveVertexProject(
   currentProject: string | undefined,
-  savedProject: ResolvedVertexField | undefined,
+  savedProject: ResolvedProviderField | undefined,
   io: KtxCliIo,
   deps: KtxSetupModelDeps,
-): Promise<VertexFieldChoice> {
+): Promise<ProviderFieldChoice> {
   const prompts = deps.prompts ?? createPromptAdapter();
   while (true) {
     let projects: GcloudProjectChoice[] = [];
@@ -638,8 +672,8 @@ async function chooseVertexProject(
   prompt: boolean,
   io: KtxCliIo,
   deps: KtxSetupModelDeps,
-): Promise<VertexFieldChoice> {
-  const saved = projectRef ? resolveProvidedVertexRef('project', projectRef, deps.env ?? process.env, io) : undefined;
+): Promise<ProviderFieldChoice> {
+  const saved = projectRef ? resolveProvidedRef('Vertex AI', 'project', projectRef, deps.env ?? process.env, io) : undefined;
   if (saved && !prompt) return saved;
   const project = normalizeGcloudProjectId(await (deps.readGcloudProject ?? defaultReadGcloudProject)());
   if (prompt) {
@@ -659,9 +693,9 @@ async function chooseVertexLocation(
   prompt: boolean,
   io: KtxCliIo,
   deps: KtxSetupModelDeps,
-): Promise<VertexFieldChoice> {
+): Promise<ProviderFieldChoice> {
   const env = deps.env ?? process.env;
-  const current = resolveProvidedVertexRef('location', locationRef, env, io);
+  const current = resolveProvidedRef('Vertex AI', 'location', locationRef, env, io);
   if (!prompt) return current;
 
   const prompts = deps.prompts ?? createPromptAdapter();
@@ -670,7 +704,26 @@ async function chooseVertexLocation(
     placeholder: current.status === 'ready' ? current.value : locationRef,
   });
   if (input === undefined) return { status: 'back' };
-  return input.trim() ? resolveProvidedVertexRef('location', input.trim(), env, io) : current;
+  return input.trim() ? resolveProvidedRef('Vertex AI', 'location', input.trim(), env, io) : current;
+}
+
+async function chooseBedrockRegion(
+  regionRef: string,
+  prompt: boolean,
+  io: KtxCliIo,
+  deps: KtxSetupModelDeps,
+): Promise<ProviderFieldChoice> {
+  const env = deps.env ?? process.env;
+  const current = resolveProvidedRef('Amazon Bedrock', 'region', regionRef, env, io);
+  if (!prompt) return current;
+
+  const prompts = deps.prompts ?? createPromptAdapter();
+  const input = await prompts.text({
+    message: withTextInputNavigation('AWS region for Amazon Bedrock (e.g. us-east-1 or us-west-2)'),
+    placeholder: current.status === 'ready' ? current.value : regionRef,
+  });
+  if (input === undefined) return { status: 'back' };
+  return input.trim() ? resolveProvidedRef('Amazon Bedrock', 'region', input.trim(), env, io) : current;
 }
 
 async function persistLlmConfig(
@@ -678,6 +731,7 @@ async function persistLlmConfig(
   provider:
     | { backend: 'anthropic'; credentialRef: string }
     | { backend: 'vertex'; vertex: { project?: string; location: string } }
+    | { backend: 'bedrock'; bedrock: { region: string } }
     | { backend: 'claude-code' }
     | { backend: 'codex' },
   models: KtxSetupModels,
@@ -762,23 +816,33 @@ async function validateSetupModels(
   return { status: 'ready', models: degraded };
 }
 
-async function chooseVertexModels(
+interface CloudModelChoice {
+  provider: LlmCheckProvider;
+  preset: KtxSetupModels;
+  interactive: boolean;
+  promptTitle: string;
+  modelRequiredMessage: string;
+  missingModelFlagMessage: string;
+  failureMessage: (model: string, message: string) => string;
+  configForModel: (model: string) => KtxLlmConfig;
+}
+
+async function chooseCloudModels(
   selection: string | undefined,
   configured: KtxSetupModels | undefined,
-  vertex: { project: string; location: string },
-  interactive: boolean,
+  choice: CloudModelChoice,
   io: KtxCliIo,
   deps: KtxSetupModelDeps,
 ): Promise<{ status: 'ready'; models: KtxSetupModels } | { status: 'back' | 'failed' | 'missing-input' }> {
-  const defaults = configured ?? presetForBackend('vertex');
+  const defaults = configured ?? choice.preset;
   let previousSelection: string | undefined;
   while (true) {
-    if (selection === undefined && interactive) {
+    if (selection === undefined && choice.interactive) {
       const prompts = deps.prompts ?? createPromptAdapter();
       const defaultHint = configured ? 'Press Enter to keep your configured models.' : 'Press Enter to use the preset models.';
       const input = await prompts.text({
         message: withTextInputNavigation(
-          'Claude model ID enabled in Model Garden for this location\n\n' +
+          `${choice.promptTitle}\n\n` +
           'Enter an ID to use one model for all roles. ' +
           (previousSelection ? 'Press Enter to retry the same model.' : defaultHint),
         ),
@@ -788,25 +852,23 @@ async function chooseVertexModels(
       selection = input.trim() || previousSelection;
     }
     if (selection !== undefined && !selection.trim()) {
-      io.stderr.write('--vertex-model requires a Claude model ID from Model Garden.\n');
+      io.stderr.write(choice.modelRequiredMessage);
       return { status: 'missing-input' };
     }
 
     const models = selection === undefined ? defaults : { default: selection.trim() };
     const validation = await validateSetupModels(
       models,
-      (ref) => validateApiModel(ref, 'Vertex AI', deps, (model) => buildVertexHealthConfig(vertex, model)),
+      (ref) => validateApiModel(ref, choice.provider, deps, choice.configForModel),
       io,
       configured ? 'fail' : 'use-default',
     );
     if (validation.status === 'ready') return validation;
 
-    io.stderr.write(
-      `Vertex AI could not run ${validation.model} in ${vertex.location} (project ${vertex.project}). ${formatVertexHealthFailure(validation.message, vertex)}\n`,
-    );
-    if (!interactive) {
+    io.stderr.write(choice.failureMessage(validation.model, validation.message));
+    if (!choice.interactive) {
       if (!selection && !configured) {
-        io.stderr.write('Pass --vertex-model with a Claude model ID enabled in Model Garden for your project and location.\n');
+        io.stderr.write(choice.missingModelFlagMessage);
       }
       return { status: 'failed' };
     }
@@ -814,6 +876,18 @@ async function chooseVertexModels(
     previousSelection = selection;
     selection = undefined;
   }
+}
+
+function formatBedrockHealthFailure(message: string, bedrock: { region: string }): string {
+  const trimmed = message.trim() || 'unknown error';
+  if (!/AccessDenied|not authorized|UnauthorizedOperation|access to the model/i.test(trimmed)) {
+    return trimmed;
+  }
+
+  return (
+    `${trimmed}. Check that model access is enabled for ${bedrock.region} in the Amazon Bedrock console ` +
+    'and that the AWS principal can call bedrock:InvokeModel.'
+  );
 }
 
 async function configureVertexModels(
@@ -833,7 +907,7 @@ async function configureVertexModels(
     (env.GOOGLE_VERTEX_LOCATION?.trim() ? envCredentialReference('GOOGLE_VERTEX_LOCATION') : DEFAULT_VERTEX_LOCATION);
   const configuredModels = savedModels(existing, 'vertex');
   const promptLocation = interactive && !args.vertexLocation;
-  let project: VertexFieldChoice | undefined;
+  let project: ProviderFieldChoice | undefined;
 
   while (true) {
     project ??= await chooseVertexProject(projectRef, promptProject, io, deps);
@@ -842,11 +916,22 @@ async function configureVertexModels(
     const location = await chooseVertexLocation(locationRef, promptLocation, io, deps);
     if (location.status === 'missing-input') return { status: location.status, projectDir: args.projectDir };
     if (location.status === 'ready') {
-      const result = await chooseVertexModels(
+      const vertex = { project: project.value, location: location.value };
+      const result = await chooseCloudModels(
         args.vertexModel,
         configuredModels,
-        { project: project.value, location: location.value },
-        interactive,
+        {
+          provider: 'Vertex AI',
+          preset: presetForBackend('vertex'),
+          interactive,
+          promptTitle: 'Claude model ID enabled in Model Garden for this location',
+          modelRequiredMessage: '--vertex-model requires a Claude model ID from Model Garden.\n',
+          missingModelFlagMessage:
+            'Pass --vertex-model with a Claude model ID enabled in Model Garden for your project and location.\n',
+          failureMessage: (model, message) =>
+            `Vertex AI could not run ${model} in ${vertex.location} (project ${vertex.project}). ${formatVertexHealthFailure(message, vertex)}\n`,
+          configForModel: (model) => buildVertexHealthConfig(vertex, model),
+        },
         io,
         deps,
       );
@@ -864,6 +949,53 @@ async function configureVertexModels(
     if (!promptProject) return { status: 'back', projectDir: args.projectDir };
     project = undefined;
   }
+}
+
+async function configureBedrockModels(
+  args: KtxSetupModelArgs,
+  io: KtxCliIo,
+  deps: KtxSetupModelDeps,
+  existing: KtxProjectLlmConfig,
+): Promise<KtxSetupModelResult> {
+  const env = deps.env ?? process.env;
+  const interactive = args.inputMode !== 'disabled' && (io.stdout.isTTY === true || deps.prompts !== undefined);
+  const configured = existing.provider.backend === 'bedrock' ? existing : undefined;
+  const savedRegion = configured?.provider.bedrock?.region;
+  const regionRef = args.bedrockRegion ?? savedRegion ??
+    (env.AWS_REGION?.trim() ? envCredentialReference('AWS_REGION') : DEFAULT_BEDROCK_REGION);
+  const configuredModels = savedModels(existing, 'bedrock');
+  const promptRegion = interactive && !args.bedrockRegion;
+
+  const region = await chooseBedrockRegion(regionRef, promptRegion, io, deps);
+  if (region.status !== 'ready') return { status: region.status, projectDir: args.projectDir };
+
+  const bedrock = { region: region.value };
+  const result = await chooseCloudModels(
+    args.bedrockModel,
+    configuredModels,
+    {
+      provider: 'Amazon Bedrock',
+      preset: presetForBackend('bedrock'),
+      interactive,
+      promptTitle: 'Amazon Bedrock model ID or inference profile for your AWS account',
+      modelRequiredMessage: '--bedrock-model requires a Bedrock model ID or inference profile.\n',
+      missingModelFlagMessage:
+        'Pass --bedrock-model with a Claude model ID or inference profile enabled in your AWS account.\n',
+      failureMessage: (model, message) =>
+        `Amazon Bedrock could not run ${model} in ${bedrock.region}. ${formatBedrockHealthFailure(message, bedrock)}\n`,
+      configForModel: (model) => buildBedrockHealthConfig(bedrock, model),
+    },
+    io,
+    deps,
+  );
+  if (result.status !== 'ready') return { status: result.status, projectDir: args.projectDir };
+
+  await persistLlmConfig(args.projectDir, {
+    backend: 'bedrock',
+    bedrock: { region: region.ref },
+  }, result.models);
+  io.stdout.write(`│  LLM ready: yes (${result.models.default})\n`);
+  return { status: 'ready', projectDir: args.projectDir };
 }
 
 export async function runKtxSetupAnthropicModelStep(
@@ -897,6 +1029,15 @@ export async function runKtxSetupAnthropicModelStep(
     const backendArgs = backendChoice.prompted
       ? ({ ...attemptArgs, llmBackend: backendChoice.backend, showPromptInstructions: false } satisfies KtxSetupModelArgs)
       : attemptArgs;
+
+    if (backendChoice.backend === 'bedrock') {
+      const result = await configureBedrockModels(attemptArgs, io, deps, project.config.llm);
+      if (result.status === 'back' && backendChoice.prompted) {
+        attemptArgs = buildInteractiveRetryArgs(args);
+        continue;
+      }
+      return result;
+    }
 
     if (backendChoice.backend === 'vertex') {
       const result = await configureVertexModels(attemptArgs, io, deps, project.config.llm);

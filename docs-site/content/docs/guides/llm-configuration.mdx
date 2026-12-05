@@ -13,6 +13,8 @@ Set `llm.provider.backend` to one of these values:
 - `anthropic`: Use the Anthropic API through `ANTHROPIC_API_KEY` or the
   configured `api_key` reference.
 - `vertex`: Use Vertex AI Anthropic models through Google Cloud credentials.
+- `bedrock`: Use Amazon Bedrock Anthropic models through the AWS credential
+  chain.
 - `gateway`: Use AI Gateway-compatible Anthropic model ids.
 - `claude-code`: Use your local Claude Code session through the Claude Agent
   SDK. **ktx** strips provider-routing environment variables from child processes.
@@ -44,6 +46,26 @@ You can later assign another enabled model to an individual role in
 `ktx.yaml`. For structured extraction with Opus 5.5, your Google Cloud
 organization policy must allow the `structured_outputs` feature.
 [Google Cloud's structured output setup](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/structured-outputs#control-access)
+
+## Amazon Bedrock
+
+Choose **Amazon Bedrock** in `ktx setup` and enter the AWS region that serves
+your Claude models. **ktx** uses the AWS default credential chain (environment
+variables, a shared profile, or an IAM role) and stores only the region in
+`ktx.yaml`, so no access keys are written to the project.
+
+On a new project, the Bedrock preset tests US cross-region inference profiles
+for Sonnet 5.5, Haiku 5.5, and Opus 4.7. If your account enables different
+models, or you use another region's inference profile, pass the model ID during
+setup or assign it to a role in `ktx.yaml`. AWS model access is not granted by
+default: enable the Claude models in the Bedrock console for the region you
+configure.
+
+```bash
+ktx setup --no-input --llm-backend bedrock \
+  --bedrock-region env:AWS_REGION \
+  --bedrock-model us.anthropic.claude-sonnet-5-5
+```
 
 ## Claude Code
 
