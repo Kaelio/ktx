@@ -5,7 +5,11 @@ import { generateText, wrapLanguageModel as defaultWrapLanguageModel, type Langu
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { AiSdkKtxLlmRuntime } from '../../src/context/llm/ai-sdk-runtime.js';
-import { createKtxLlmProvider, type KtxLlmProviderFactoryDeps } from '../../src/llm/model-provider.js';
+import {
+  createKtxLlmProvider,
+  isAnthropicProtocolModel,
+  type KtxLlmProviderFactoryDeps,
+} from '../../src/llm/model-provider.js';
 
 const languageModel = (modelId: string, provider = 'test'): LanguageModel => ({ modelId, provider }) as LanguageModel;
 const devtoolsMiddleware = (): ReturnType<typeof defaultDevToolsMiddleware> => ({ specificationVersion: 'v3' });
@@ -367,5 +371,40 @@ describe('createKtxLlmProvider', () => {
         modelSlots: { default: 'gpt-5.3-codex' },
       }),
     ).toThrow('codex is not an AI SDK LanguageModel backend');
+  });
+
+  it('creates Bedrock Anthropic models with the configured region', () => {
+    const bedrockModel = languageModel('us.anthropic.claude-sonnet-4-5-20250929-v1:0', 'amazon-bedrock');
+    const createBedrockAnthropic = vi.fn(() => vi.fn(() => bedrockModel));
+
+    const provider = createKtxLlmProvider(
+      {
+        backend: 'bedrock',
+        bedrock: { region: 'eu-central-1' },
+        modelSlots: { default: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0' },
+        promptCaching: { enabled: false },
+      },
+      { createBedrockAnthropic } satisfies KtxLlmProviderFactoryDeps,
+    );
+
+    expect(provider.getModel('default')).toBe(bedrockModel);
+    expect(createBedrockAnthropic).toHaveBeenCalledWith({ region: 'eu-central-1' });
+  });
+
+  it('requires a region for the Bedrock backend', () => {
+    expect(() =>
+      createKtxLlmProvider({
+        backend: 'bedrock',
+        modelSlots: { default: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0' },
+      }),
+    ).toThrow('bedrock.region is required when ktx LLM backend is bedrock');
+  });
+
+  it('recognizes Bedrock model IDs as Anthropic protocol models', () => {
+    expect(isAnthropicProtocolModel('us.anthropic.claude-sonnet-4-5-20250929-v1:0')).toBe(true);
+    expect(isAnthropicProtocolModel('anthropic.claude-sonnet-5-5')).toBe(true);
+    expect(isAnthropicProtocolModel('anthropic/claude-sonnet-4-6')).toBe(true);
+    expect(isAnthropicProtocolModel('claude-sonnet-4-6')).toBe(true);
+    expect(isAnthropicProtocolModel('meta.llama3-70b-instruct-v1:0')).toBe(false);
   });
 });
