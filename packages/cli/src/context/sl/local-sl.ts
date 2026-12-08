@@ -8,7 +8,12 @@ import { HybridSearchCore } from '../../context/search/hybrid-search-core.js';
 import type { SearchCandidateGenerator } from '../../context/search/types.js';
 import { DEFAULT_PRIORITY, resolveDescription } from './descriptions.js';
 import { normalizeSemanticLayerDescriptions } from './description-normalization.js';
-import { applyDisabledJoins, disabledJoinsOf, type DisabledJoin } from './join-suppression.js';
+import {
+  applyDisabledJoins,
+  disabledJoinsOf,
+  formatUnmatchedDisabledJoin,
+  type DisabledJoin,
+} from './join-suppression.js';
 import { sourceDefinitionSchema, sourceOverlaySchema } from './schemas.js';
 import {
   composeOverlay,
@@ -178,7 +183,7 @@ export async function loadLocalSlSourceRecords(
     }
     const perMember = await Promise.all(
       descriptor.members.map(async (member) => {
-        const records = await loadSingleConnectionSourceRecords(project, member.connectionId);
+        const { records } = await loadSingleConnectionSources(project, member.connectionId);
         return records.map((record) => {
           // The federated view is one virtual connection: rows carry its id and a
           // member-prefixed name, so a listing/search row round-trips to
@@ -195,13 +200,13 @@ export async function loadLocalSlSourceRecords(
     );
     return perMember.flat();
   }
-  return loadSingleConnectionSourceRecords(project, input.connectionId);
+  return (await loadSingleConnectionSources(project, input.connectionId)).records;
 }
 
-async function loadSingleConnectionSourceRecords(
+async function loadSingleConnectionSources(
   project: KtxLocalProject,
   rawConnectionId: string,
-): Promise<LocalSlSourceRecord[]> {
+): Promise<{ records: LocalSlSourceRecord[]; disabledJoinErrors: Map<string, string[]> }> {
   const connectionId = assertSafeConnectionId(rawConnectionId);
   const dir = `semantic-layer/${connectionId}`;
   const schemaDir = `${dir}/_schema`;
@@ -286,15 +291,22 @@ async function loadSingleConnectionSourceRecords(
     });
   }
 
-  const records = [...sources.values()];
+  const composed = [...sources.values()];
   const suppressed = applyDisabledJoins(
-    records.map((record) => record.source),
+    composed.map((record) => record.source),
     manifestBacked,
     disabledJoins,
-  ).sources;
-  return records
+  );
+  const disabledJoinErrors = new Map<string, string[]>();
+  for (const entry of suppressed.unmatched) {
+    const declared = sources.get(entry.source)?.source.joins ?? [];
+    const errors = disabledJoinErrors.get(entry.source) ?? [];
+    errors.push(formatUnmatchedDisabledJoin(entry, declared));
+    disabledJoinErrors.set(entry.source, errors);
+  }
+  const records = composed
     .map((record, index) => {
-      const source = suppressed[index];
+      const source = suppressed.sources[index];
       if (!source || source === record.source) {
         return record;
       }
@@ -305,6 +317,7 @@ async function loadSingleConnectionSourceRecords(
       };
     })
     .sort((left, right) => left.name.localeCompare(right.name));
+  return { records, disabledJoinErrors };
 }
 
 export async function validateLocalSlSource(
@@ -326,6 +339,11 @@ export async function validateLocalSlSource(
 
     if ('table' in result || 'sql' in result) {
       toResolvedWire(result as SemanticLayerSource);
+    }
+
+    if (options?.project && options.connectionId && options.sourceName && options.connectionId !== FEDERATED_CONNECTION_ID) {
+      const { disabledJoinErrors } = await loadSingleConnectionSources(options.project, options.connectionId);
+      errors.push(...(disabledJoinErrors.get(options.sourceName) ?? []));
     }
 
     return { valid: errors.length === 0, errors };

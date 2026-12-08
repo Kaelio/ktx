@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initKtxProject, type KtxLocalProject } from '../../../src/context/project/project.js';
-import { readLocalSlSource } from '../../../src/context/sl/local-sl.js';
+import { readLocalSlSource, validateLocalSlSource } from '../../../src/context/sl/local-sl.js';
 import { SemanticLayerService } from '../../../src/context/sl/semantic-layer.service.js';
 import type { SemanticLayerSource } from '../../../src/context/sl/types.js';
 import { seedSlSourceFile } from './sl-source-seeding.test-utils.js';
@@ -134,6 +134,32 @@ describe('disable_joins', () => {
 
     expect(result.errors.join('\n')).toMatch(/orders: disable_joins entry ".*" matches no join/);
     expect(result.errors.join('\n')).toContain('"orders.customer_id = customers.id"');
+  });
+
+  it('ktx sl validate reports an on-disk disable_joins entry that matches no join', async () => {
+    await seedSlSourceFile(project, {
+      connectionId: 'warehouse',
+      sourceName: 'orders',
+      yaml: 'name: orders\ndisable_joins:\n  - orders.customer_id = customers.customer_id\n',
+    });
+    const orders = await readLocalSlSource(project, { connectionId: 'warehouse', sourceName: 'orders' });
+
+    const result = await validateLocalSlSource(orders?.yaml ?? '', {
+      project,
+      connectionId: 'warehouse',
+      sourceName: 'orders',
+    });
+
+    expect(result.valid).toBe(false);
+    expect(result.errors.join('\n')).toMatch(/orders: disable_joins entry ".*" matches no join/);
+
+    const customers = await readLocalSlSource(project, { connectionId: 'warehouse', sourceName: 'customers' });
+    const untouched = await validateLocalSlSource(customers?.yaml ?? '', {
+      project,
+      connectionId: 'warehouse',
+      sourceName: 'customers',
+    });
+    expect(untouched.errors).toEqual([]);
   });
 
   it('validates a proposed overlay against the join graph it would produce', async () => {

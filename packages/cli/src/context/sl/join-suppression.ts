@@ -35,6 +35,14 @@ function joinRelationshipKey(on: string, declaringSource: string): string | null
   return terms.sort().join('&');
 }
 
+export function formatUnmatchedDisabledJoin(entry: DisabledJoin, declaredJoins: ReadonlyArray<{ on: string }>): string {
+  const declared = declaredJoins.map((join) => `"${join.on}"`).join(', ') || '(none)';
+  return (
+    `${entry.source}: disable_joins entry "${entry.on}" matches no join. ` +
+    `Copy the join's "on" condition exactly; joins on '${entry.source}': ${declared}.`
+  );
+}
+
 export function disabledJoinsOf(sourceName: string, overlay: Record<string, unknown>): DisabledJoin[] {
   const entries = Array.isArray(overlay.disable_joins) ? overlay.disable_joins : [];
   return entries.filter((on): on is string => typeof on === 'string').map((on) => ({ source: sourceName, on }));

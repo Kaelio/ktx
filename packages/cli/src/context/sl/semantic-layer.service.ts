@@ -6,7 +6,12 @@ import { dialectForConnectionType } from '../connections/connection-type-dialect
 import type { TableUsageOutput } from '../ingest/adapters/historic-sql/skill-schemas.js';
 import type { SlConnectionCatalogPort, SlPythonPort } from './ports.js';
 import { normalizeSemanticLayerDescriptions } from './description-normalization.js';
-import { applyDisabledJoins, disabledJoinsOf, type DisabledJoin } from './join-suppression.js';
+import {
+  applyDisabledJoins,
+  disabledJoinsOf,
+  formatUnmatchedDisabledJoin,
+  type DisabledJoin,
+} from './join-suppression.js';
 import { isOverlaySource, resolvedSourceSchema, sourceDefinitionSchema, sourceOverlaySchema } from './schemas.js';
 import { isSlYamlPath, resolveSlSourceFile, slDeclaredSourceName, slSourceFilePath } from './source-files.js';
 import type {
@@ -787,15 +792,10 @@ export class SemanticLayerService {
     const suppressed = applyDisabledJoins(merged, manifestBacked, disabledJoins);
     const unmatchedDisabledJoins = suppressed.unmatched.filter((entry) => entry.source === proposedSource.name);
     if (unmatchedDisabledJoins.length > 0) {
-      const declared = toPush.joins.map((join) => `"${join.on}"`).join(', ') || '(none)';
       return {
         errors: [
           ...loadErrors,
-          ...unmatchedDisabledJoins.map(
-            (entry) =>
-              `${proposedSource.name}: disable_joins entry "${entry.on}" matches no join. ` +
-              `Copy the join's "on" condition exactly; joins on '${proposedSource.name}': ${declared}.`,
-          ),
+          ...unmatchedDisabledJoins.map((entry) => formatUnmatchedDisabledJoin(entry, toPush.joins)),
         ],
         warnings: [],
         perSourceWarnings: {},
