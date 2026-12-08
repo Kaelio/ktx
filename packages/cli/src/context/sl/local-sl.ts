@@ -212,9 +212,7 @@ async function loadSingleConnectionSources(
   const schemaDir = `${dir}/_schema`;
   const listed = await project.fileStore.listFiles(dir);
   const paths = listed.files.filter(isSlYamlPath).sort();
-  const sources = new Map<string, LocalSlSourceRecord>();
-  const manifestBacked = new Set<string>();
-  const disabledJoins: DisabledJoin[] = [];
+  const manifest = new Map<string, { path: string; source: SemanticLayerSource }>();
 
   for (const path of paths.filter((file) => file.startsWith(`${schemaDir}/`))) {
     const raw = await project.fileStore.readFile(path);
@@ -228,31 +226,69 @@ async function loadSingleConnectionSources(
       continue;
     }
     for (const [name, entry] of Object.entries(tables)) {
-      const source = projectManifestEntry(name, entry);
-      const projectedPath = `${path}#${name}`;
-      manifestBacked.add(name);
-      sources.set(name, {
-        ...summarizeSemanticSource({ connectionId, path: projectedPath, source }),
-        yaml: sourceToYaml(source),
-        source,
-      });
+      manifest.set(name, { path: `${path}#${name}`, source: projectManifestEntry(name, entry) });
     }
   }
 
+  const files: Array<{ path: string; raw: string; parsed: Record<string, unknown> | null }> = [];
   for (const path of paths.filter((file) => !file.startsWith(`${schemaDir}/`))) {
     const raw = await project.fileStore.readFile(path);
-    let parsed: Record<string, unknown>;
+    let parsed: Record<string, unknown> | null;
     try {
       parsed = parseYamlRecord(raw.content);
     } catch {
+      parsed = null;
+    }
+    files.push({ path, raw: raw.content, parsed });
+  }
+  const sourceNameOf = (file: { path: string; parsed: Record<string, unknown> }): string =>
+    typeof file.parsed.name === 'string' && file.parsed.name.length > 0
+      ? file.parsed.name
+      : sourceNameFromPath(file.path);
+
+  // Disabled joins leave the manifest before overlays compose, so a join an
+  // overlay declares itself (including a corrected replacement) is never suppressed.
+  const disabledJoins: DisabledJoin[] = [];
+  for (const file of files) {
+    if (file.parsed && !file.parsed.table && !file.parsed.sql) {
+      const name = sourceNameOf({ path: file.path, parsed: file.parsed });
+      if (manifest.has(name)) {
+        disabledJoins.push(...disabledJoinsOf(name, file.parsed));
+      }
+    }
+  }
+  const manifestEntries = [...manifest.values()];
+  const suppressed = applyDisabledJoins(
+    manifestEntries.map((entry) => entry.source),
+    disabledJoins,
+  );
+  const disabledJoinErrors = new Map<string, string[]>();
+  for (const entry of suppressed.unmatched) {
+    const errors = disabledJoinErrors.get(entry.source) ?? [];
+    errors.push(formatUnmatchedDisabledJoin(entry, manifest.get(entry.source)?.source.joins ?? []));
+    disabledJoinErrors.set(entry.source, errors);
+  }
+
+  const sources = new Map<string, LocalSlSourceRecord>();
+  suppressed.sources.forEach((source, index) => {
+    const path = manifestEntries[index]?.path ?? '';
+    sources.set(source.name, {
+      ...summarizeSemanticSource({ connectionId, path, source }),
+      yaml: sourceToYaml(source),
+      source,
+    });
+  });
+
+  for (const file of files) {
+    const { path, raw } = file;
+    if (!file.parsed) {
       // A source mid-edit (e.g. an agent saved half-written YAML) must not take
       // down reads, listings, or search for its siblings. Key it by the same
       // name the writer side uses (the intact top-level `name:`, recovered even
       // when the YAML is broken below it; filename only as a last resort) so a
       // broken uppercase/hashed/human-renamed source stays reachable under its
       // real name, and surface the raw content for repair.
-      const brokenName = slSourceNameForFile(path, raw.content);
-      manifestBacked.delete(brokenName);
+      const brokenName = slSourceNameForFile(path, raw);
       sources.set(brokenName, {
         connectionId,
         name: brokenName,
@@ -260,16 +296,16 @@ async function loadSingleConnectionSources(
         columnCount: 0,
         measureCount: 0,
         joinCount: 0,
-        yaml: raw.content,
+        yaml: raw,
         source: { name: brokenName, grain: [], columns: [], joins: [], measures: [] },
       });
       continue;
     }
-    const name = typeof parsed.name === 'string' && parsed.name.length > 0 ? parsed.name : sourceNameFromPath(path);
+    const parsed = file.parsed;
+    const name = sourceNameOf({ path, parsed });
     if (parsed.table || parsed.sql) {
       const source = parsedStandaloneSource(parsed, name);
-      manifestBacked.delete(name);
-      sources.set(name, { ...summarizeSource({ connectionId, path, raw: raw.content }), yaml: raw.content, source });
+      sources.set(name, { ...summarizeSource({ connectionId, path, raw }), yaml: raw, source });
       continue;
     }
 
@@ -283,7 +319,6 @@ async function loadSingleConnectionSources(
     } catch (error) {
       throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`);
     }
-    disabledJoins.push(...disabledJoinsOf(name, parsed));
     sources.set(name, {
       ...summarizeSemanticSource({ connectionId, path, source }),
       yaml: sourceToYaml(source),
@@ -291,32 +326,7 @@ async function loadSingleConnectionSources(
     });
   }
 
-  const composed = [...sources.values()];
-  const suppressed = applyDisabledJoins(
-    composed.map((record) => record.source),
-    manifestBacked,
-    disabledJoins,
-  );
-  const disabledJoinErrors = new Map<string, string[]>();
-  for (const entry of suppressed.unmatched) {
-    const declared = sources.get(entry.source)?.source.joins ?? [];
-    const errors = disabledJoinErrors.get(entry.source) ?? [];
-    errors.push(formatUnmatchedDisabledJoin(entry, declared));
-    disabledJoinErrors.set(entry.source, errors);
-  }
-  const records = composed
-    .map((record, index) => {
-      const source = suppressed.sources[index];
-      if (!source || source === record.source) {
-        return record;
-      }
-      return {
-        ...summarizeSemanticSource({ connectionId, path: record.path, source }),
-        yaml: sourceToYaml(source),
-        source,
-      };
-    })
-    .sort((left, right) => left.name.localeCompare(right.name));
+  const records = [...sources.values()].sort((left, right) => left.name.localeCompare(right.name));
   return { records, disabledJoinErrors };
 }
 

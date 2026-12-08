@@ -59,10 +59,9 @@ def _join_relationship_key(on: str, declaring_source: str) -> str | None:
 
 def _apply_disabled_joins(
     sources: dict[str, SourceDefinition],
-    manifest_backed: set[str],
     disabled: list[tuple[str, str]],
 ) -> None:
-    """Drop each disabled relationship from both endpoints.
+    """Drop each disabled relationship from both endpoints of the manifest.
 
     The scan manifest declares a join once per direction and the join graph
     treats either declaration as a two-way edge.
@@ -73,8 +72,7 @@ def _apply_disabled_joins(
         (source, _join_relationship_key(on, source), _normalize_ws(on))
         for source, on in disabled
     ]
-    for name in manifest_backed:
-        source = sources[name]
+    for name, source in sources.items():
         kept = []
         for join in source.joins:
             key = _join_relationship_key(join.on, name)
@@ -106,11 +104,11 @@ class SourceLoader:
            - Has `sql` or `table` → standalone source (load directly)
            - Otherwise → overlay (compose with matching manifest entry)
         3. Validate cross-references
+
+        Overlay `disable_joins` are removed from the manifest before step 2.
         """
         sources: dict[str, SourceDefinition] = {}
         description_sources: dict[str, dict[str, str] | None] = {}
-        manifest_backed: set[str] = set()
-        disabled_joins: list[tuple[str, str]] = []
 
         # 1. Load manifest shards
         schema_dir = self.sources_dir / _SCHEMA_DIR
@@ -123,24 +121,34 @@ class SourceLoader:
                             f"Duplicate source name '{name}' in manifest shard {path}"
                         )
                     sources[name] = project_manifest_entry(name, entry)
-                    manifest_backed.add(name)
                     description_sources[name] = _description_sources(entry.descriptions)
 
-        # 2. Load files outside _schema/
+        # 2. Read files outside _schema/
+        documents: list[tuple[Path, dict]] = []
         for path in sorted(self.sources_dir.rglob("*.yaml")):
-            # Skip manifest shards
             if _is_in_schema_dir(path, self.sources_dir):
                 continue
-
             with open(path) as f:
                 data = yaml.safe_load(f)
+            if isinstance(data, dict) and data.get("name"):
+                documents.append((path, data))
 
-            if not isinstance(data, dict):
-                continue
+        # Disabled joins leave the manifest before overlays compose, so a join
+        # an overlay declares itself is never suppressed.
+        _apply_disabled_joins(
+            sources,
+            [
+                (data["name"], on)
+                for _, data in documents
+                if not (data.get("sql") or data.get("table"))
+                and data["name"] in sources
+                for on in data.get("disable_joins", [])
+            ],
+        )
 
-            name = data.get("name")
-            if not name:
-                continue
+        # 3. Compose overlays and load standalone sources
+        for path, data in documents:
+            name = data["name"]
 
             if data.get("sql") or data.get("table"):
                 # Standalone source — load directly
@@ -163,9 +171,6 @@ class SourceLoader:
                         sources[name],
                         description_sources[name],
                     ) = self._compose(base, data, description_sources.get(name))
-                    disabled_joins.extend(
-                        (name, on) for on in data.get("disable_joins", [])
-                    )
                 else:
                     errors = validate_overlay(data)
                     if errors:
@@ -178,7 +183,6 @@ class SourceLoader:
                         path,
                     )
 
-        _apply_disabled_joins(sources, manifest_backed, disabled_joins)
         self._validate_cross_references(sources)
         return sources
 

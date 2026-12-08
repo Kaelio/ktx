@@ -126,6 +126,42 @@ describe('disable_joins', () => {
     expect(sources.find((source) => source.name === 'customers')?.joins).toEqual([]);
   });
 
+  it('keeps a redeclared join with the same condition and corrected relationship', async () => {
+    await seedSlSourceFile(project, {
+      connectionId: 'warehouse',
+      sourceName: 'orders',
+      yaml: [
+        'name: orders',
+        'disable_joins:',
+        '  - orders.customer_id = customers.id',
+        'joins:',
+        '  - to: customers',
+        '    on: orders.customer_id = customers.id',
+        '    relationship: one_to_one',
+        '',
+      ].join('\n'),
+    });
+
+    const { sources } = await service.loadAllSources('warehouse');
+    expect(sources.find((source) => source.name === 'orders')?.joins.filter((j) => j.to === 'customers')).toEqual([
+      { to: 'customers', on: 'orders.customer_id = customers.id', relationship: 'one_to_one' },
+    ]);
+    expect(sources.find((source) => source.name === 'customers')?.joins).toEqual([]);
+    const orders = await readLocalSlSource(project, { connectionId: 'warehouse', sourceName: 'orders' });
+    expect(orders?.yaml).toContain('one_to_one');
+    expect(orders?.joinCount).toBe(2);
+  });
+
+  it('matches quoted and schema-qualified identifiers', async () => {
+    await seedSlSourceFile(project, {
+      connectionId: 'warehouse',
+      sourceName: 'orders',
+      yaml: 'name: orders\ndisable_joins:\n  - \'public.customers."id" = "orders".customer_id\'\n',
+    });
+
+    expect(await joinTargets()).toEqual({ orders: ['regions'], customers: [], regions: ['orders'] });
+  });
+
   it('rejects a proposed overlay whose disable_joins entry matches no join', async () => {
     const result = await service.validateWithProposedSource('warehouse', {
       name: 'orders',

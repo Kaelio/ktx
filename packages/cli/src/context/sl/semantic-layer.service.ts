@@ -34,9 +34,10 @@ export interface LoadAllSourcesResult {
   loadErrors: string[];
 }
 
-interface UnsuppressedSources extends LoadAllSourcesResult {
-  manifestBacked: Set<string>;
-  disabledJoins: DisabledJoin[];
+interface ConnectionSourceFiles {
+  manifest: Map<string, SemanticLayerSource>;
+  files: Array<{ path: string; data: Record<string, unknown> }>;
+  loadErrors: string[];
 }
 
 /** @internal */
@@ -262,17 +263,17 @@ export class SemanticLayerService {
   }
 
   async loadAllSources(connectionId: string): Promise<LoadAllSourcesResult> {
-    const loaded = await this.loadSourcesBeforeJoinSuppression(connectionId);
-    const { sources } = applyDisabledJoins(loaded.sources, loaded.manifestBacked, loaded.disabledJoins);
+    const loaded = await this.loadConnectionFiles(connectionId);
+    const { sources } = await this.resolveConnectionSources(connectionId, loaded);
     return { sources, loadErrors: loaded.loadErrors };
   }
 
-  private async loadSourcesBeforeJoinSuppression(connectionId: string): Promise<UnsuppressedSources> {
+  private async loadConnectionFiles(connectionId: string): Promise<ConnectionSourceFiles> {
     const dir = `${SL_DIR_PREFIX}/${connectionId}`;
     const schemaDir = `${dir}/_schema`;
     const loadErrors: string[] = [];
-    const manifestBacked = new Set<string>();
-    const disabledJoins: DisabledJoin[] = [];
+    const manifest = new Map<string, SemanticLayerSource>();
+    const files: ConnectionSourceFiles['files'] = [];
 
     let allFiles: string[];
     try {
@@ -282,21 +283,16 @@ export class SemanticLayerService {
       const message = `Failed to list semantic-layer files under ${dir}: ${e instanceof Error ? e.message : String(e)}`;
       loadErrors.push(message);
       this.logger.warn(message);
-      return { sources: [], manifestBacked, disabledJoins, loadErrors };
+      return { manifest, files, loadErrors };
     }
 
-    // 1. Load manifest shards from _schema/*.yaml → project to sources
-    const sources = new Map<string, SemanticLayerSource>();
-    const schemaFiles = allFiles.filter((f) => f.startsWith(`${schemaDir}/`));
-
-    for (const filePath of schemaFiles) {
+    for (const filePath of allFiles.filter((f) => f.startsWith(`${schemaDir}/`))) {
       try {
         const { content } = await this.configService.readFile(filePath);
         const shard = YAML.parse(content) as { tables?: Record<string, ManifestTableEntry> };
         if (shard?.tables) {
           for (const [name, entry] of Object.entries(shard.tables)) {
-            sources.set(name, projectManifestEntry(name, entry));
-            manifestBacked.add(name);
+            manifest.set(name, projectManifestEntry(name, entry));
           }
         }
       } catch (e) {
@@ -306,19 +302,42 @@ export class SemanticLayerService {
       }
     }
 
-    // 2. Load files outside _schema/
-    const nonSchemaFiles = allFiles.filter((f) => !f.startsWith(`${schemaDir}/`));
-    for (const filePath of nonSchemaFiles) {
+    for (const filePath of allFiles.filter((f) => !f.startsWith(`${schemaDir}/`))) {
       try {
         const { content } = await this.configService.readFile(filePath);
         const data = YAML.parse(content) as Record<string, unknown>;
-        if (!data?.name) {
-          continue;
+        if (data?.name) {
+          files.push({ path: filePath, data });
         }
+      } catch (e) {
+        const message = `Failed to parse YAML file ${filePath}: ${e instanceof Error ? e.message : String(e)}`;
+        loadErrors.push(message);
+        this.logger.warn(message);
+      }
+    }
 
+    return { manifest, files, loadErrors };
+  }
+
+  // Disabled joins leave the manifest before overlays compose, so a join an
+  // overlay declares itself (including a corrected replacement) is never suppressed.
+  private async resolveConnectionSources(
+    connectionId: string,
+    loaded: ConnectionSourceFiles,
+  ): Promise<{ sources: SemanticLayerSource[]; unmatched: DisabledJoin[]; failedFiles: Set<string> }> {
+    const isStandalone = (data: Record<string, unknown>) => Boolean(data.sql || data.table);
+    const disabledJoins = loaded.files
+      .filter((file) => !isStandalone(file.data) && loaded.manifest.has(file.data.name as string))
+      .flatMap((file) => disabledJoinsOf(file.data.name as string, file.data));
+    const suppressed = applyDisabledJoins([...loaded.manifest.values()], disabledJoins);
+    const sources = new Map(suppressed.sources.map((source) => [source.name, source]));
+    const failedFiles = new Set<string>();
+
+    for (const { path: filePath, data } of loaded.files) {
+      try {
         const name = data.name as string;
 
-        if (data.sql || data.table) {
+        if (isStandalone(data)) {
           // Standalone source — warn if it conflicts with a manifest entry
           if (sources.has(name)) {
             this.logger.warn(`Standalone source '${name}' in ${filePath} overrides manifest entry of the same name`);
@@ -347,13 +366,11 @@ export class SemanticLayerService {
           }
           toResolvedWire(standalone);
           sources.set(name, standalone);
-          manifestBacked.delete(name);
         } else {
           // Overlay — compose with manifest entry if present
           const base = sources.get(name);
           if (base) {
             sources.set(name, composeOverlay(base, data));
-            disabledJoins.push(...disabledJoinsOf(name, data));
           } else {
             this.logger.warn(`Orphan overlay '${name}' in ${filePath}: no matching manifest entry`);
           }
@@ -361,13 +378,14 @@ export class SemanticLayerService {
       } catch (e) {
         const message = isComposeError(e)
           ? formatComposeError(filePath, e)
-          : `Failed to parse YAML file ${filePath}: ${e instanceof Error ? e.message : String(e)}`;
-        loadErrors.push(message);
+          : `Failed to load semantic-layer file ${filePath}: ${e instanceof Error ? e.message : String(e)}`;
+        loaded.loadErrors.push(message);
+        failedFiles.add(filePath);
         this.logger.warn(message);
       }
     }
 
-    return { sources: Array.from(sources.values()), manifestBacked, disabledJoins, loadErrors };
+    return { sources: Array.from(sources.values()), unmatched: suppressed.unmatched, failedFiles };
   }
 
   /**
@@ -735,39 +753,49 @@ export class SemanticLayerService {
     connectionId: string,
     proposedSource: SemanticLayerSource,
   ): Promise<{ errors: string[]; warnings: string[]; perSourceWarnings: Record<string, string[]> }> {
-    const loaded = await this.loadSourcesBeforeJoinSuppression(connectionId);
-    const existing = loaded.sources;
-    let merged = existing.filter((s) => s.name !== proposedSource.name);
-    const loadErrors = [...loaded.loadErrors];
-    const manifestBacked = new Set(loaded.manifestBacked);
-    const disabledJoins = loaded.disabledJoins.filter((entry) => entry.source !== proposedSource.name);
+    const loaded = await this.loadConnectionFiles(connectionId);
+    const loadErrors = loaded.loadErrors;
+    const isOverlay = proposedSource.table == null && proposedSource.sql == null;
+    const proposedPath = `${proposedSource.name}.yaml`;
+    const manifestBase = loaded.manifest.get(proposedSource.name);
+    if (isOverlay && !manifestBase) {
+      return {
+        errors: [
+          `Overlay '${proposedSource.name}' has no matching manifest entry — cannot validate. ` +
+            `Rewrite as a standalone source with 'table:' or 'sql:', or add a manifest shard under _schema/.`,
+        ],
+        warnings: [],
+        perSourceWarnings: {},
+      };
+    }
 
-    // Overlays (no table/sql) must be composed with their manifest base before
-    // validation, otherwise the filter below drops them and the edited source
-    // escapes validation entirely.
+    // The proposed source replaces its on-disk file. An overlay resolves with the
+    // rest of the connection so its disable_joins apply to every source.
+    const files = loaded.files.filter((file) => file.data.name !== proposedSource.name);
+    if (isOverlay) {
+      files.push({ path: proposedPath, data: { ...proposedSource } });
+    }
+    const resolved = await this.resolveConnectionSources(connectionId, { ...loaded, files });
+    const merged = resolved.sources.filter((s) => s.name !== proposedSource.name);
+
     let toPush: SemanticLayerSource = proposedSource;
-    if (proposedSource.table == null && proposedSource.sql == null) {
-      const base = await this.getManifestEntry(connectionId, proposedSource.name);
-      if (!base) {
+    if (isOverlay) {
+      const composed = resolved.sources.find((s) => s.name === proposedSource.name);
+      if (!composed || resolved.failedFiles.has(proposedPath)) {
+        return { errors: loadErrors, warnings: [], perSourceWarnings: {} };
+      }
+      const unmatched = resolved.unmatched.filter((entry) => entry.source === proposedSource.name);
+      if (unmatched.length > 0) {
         return {
           errors: [
-            `Overlay '${proposedSource.name}' has no matching manifest entry — cannot validate. ` +
-              `Rewrite as a standalone source with 'table:' or 'sql:', or add a manifest shard under _schema/.`,
+            ...loadErrors,
+            ...unmatched.map((entry) => formatUnmatchedDisabledJoin(entry, manifestBase?.joins ?? [])),
           ],
           warnings: [],
           perSourceWarnings: {},
         };
       }
-      try {
-        toPush = composeOverlay(base, { ...proposedSource });
-        disabledJoins.push(...disabledJoinsOf(proposedSource.name, { ...proposedSource }));
-      } catch (error) {
-        return {
-          errors: [...loadErrors, formatComposeError(`${proposedSource.name}.yaml`, error)],
-          warnings: [],
-          perSourceWarnings: {},
-        };
-      }
+      toPush = composed;
     } else if (proposedSource.inherits_columns_from) {
       const base = await this.findManifestEntryByTableRef(connectionId, proposedSource.inherits_columns_from);
       if (base) {
@@ -775,7 +803,7 @@ export class SemanticLayerService {
           toPush = enrichColumnsFromManifest(proposedSource, base);
         } catch (error) {
           return {
-            errors: [...loadErrors, formatComposeError(`${proposedSource.name}.yaml`, error)],
+            errors: [...loadErrors, formatComposeError(proposedPath, error)],
             warnings: [],
             perSourceWarnings: {},
           };
@@ -784,25 +812,7 @@ export class SemanticLayerService {
       // Miss is non-fatal — the source ships unenriched, validator will surface
       // any column-without-type errors via the warehouse probe.
     }
-    if (toPush === proposedSource) {
-      manifestBacked.delete(proposedSource.name);
-    }
     merged.push(toPush);
-
-    const suppressed = applyDisabledJoins(merged, manifestBacked, disabledJoins);
-    const unmatchedDisabledJoins = suppressed.unmatched.filter((entry) => entry.source === proposedSource.name);
-    if (unmatchedDisabledJoins.length > 0) {
-      return {
-        errors: [
-          ...loadErrors,
-          ...unmatchedDisabledJoins.map((entry) => formatUnmatchedDisabledJoin(entry, toPush.joins)),
-        ],
-        warnings: [],
-        perSourceWarnings: {},
-      };
-    }
-    merged = suppressed.sources;
-    toPush = merged.find((s) => s.name === proposedSource.name) ?? toPush;
 
     // A join target the engine cannot resolve fails every downstream gate and
     // query with the error attributed to the phantom target. Reject it here,
