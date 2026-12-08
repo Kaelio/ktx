@@ -5,7 +5,9 @@ import re
 from copy import deepcopy
 from pathlib import Path
 
+import sqlglot
 import yaml
+from sqlglot import exp
 
 from semantic_layer.manifest import (
     Manifest,
@@ -25,6 +27,66 @@ from semantic_layer.models import (
 logger = logging.getLogger(__name__)
 
 _SCHEMA_DIR = "_schema"
+
+
+def _join_relationship_key(on: str, declaring_source: str) -> str | None:
+    """Direction-independent identity of an equi-join; None for other shapes."""
+    try:
+        tree = sqlglot.parse_one(f"SELECT 1 FROM _a JOIN _b ON {on}")
+    except sqlglot.errors.SqlglotError:
+        return None
+    join = tree.find(exp.Join)
+    condition = join.args.get("on") if join else None
+    if condition is None:
+        return None
+
+    terms: list[str] = []
+    for term in condition.flatten() if isinstance(condition, exp.And) else [condition]:
+        if not isinstance(term, exp.EQ):
+            return None
+        left, right = term.left, term.right
+        if not isinstance(left, exp.Column) or not isinstance(right, exp.Column):
+            return None
+        if not left.table and not right.table:
+            return None
+        sides = sorted(
+            f"{column.table or declaring_source}.{column.name}"
+            for column in (left, right)
+        )
+        terms.append("=".join(sides))
+    return "&".join(sorted(terms))
+
+
+def _apply_disabled_joins(
+    sources: dict[str, SourceDefinition],
+    manifest_backed: set[str],
+    disabled: list[tuple[str, str]],
+) -> None:
+    """Drop each disabled relationship from both endpoints.
+
+    The scan manifest declares a join once per direction and the join graph
+    treats either declaration as a two-way edge.
+    """
+    if not disabled:
+        return
+    entries = [
+        (source, _join_relationship_key(on, source), _normalize_ws(on))
+        for source, on in disabled
+    ]
+    for name in manifest_backed:
+        source = sources[name]
+        kept = []
+        for join in source.joins:
+            key = _join_relationship_key(join.on, name)
+            suppressed = any(
+                entry_key == key
+                if entry_key is not None and key is not None
+                else entry_source == name and literal == _normalize_ws(join.on)
+                for entry_source, entry_key, literal in entries
+            )
+            if not suppressed:
+                kept.append(join)
+        source.joins = kept
 
 
 def _normalize_ws(s: str) -> str:
@@ -47,6 +109,8 @@ class SourceLoader:
         """
         sources: dict[str, SourceDefinition] = {}
         description_sources: dict[str, dict[str, str] | None] = {}
+        manifest_backed: set[str] = set()
+        disabled_joins: list[tuple[str, str]] = []
 
         # 1. Load manifest shards
         schema_dir = self.sources_dir / _SCHEMA_DIR
@@ -59,6 +123,7 @@ class SourceLoader:
                             f"Duplicate source name '{name}' in manifest shard {path}"
                         )
                     sources[name] = project_manifest_entry(name, entry)
+                    manifest_backed.add(name)
                     description_sources[name] = _description_sources(entry.descriptions)
 
         # 2. Load files outside _schema/
@@ -98,6 +163,9 @@ class SourceLoader:
                         sources[name],
                         description_sources[name],
                     ) = self._compose(base, data, description_sources.get(name))
+                    disabled_joins.extend(
+                        (name, on) for on in data.get("disable_joins", [])
+                    )
                 else:
                     errors = validate_overlay(data)
                     if errors:
@@ -110,6 +178,7 @@ class SourceLoader:
                         path,
                     )
 
+        _apply_disabled_joins(sources, manifest_backed, disabled_joins)
         self._validate_cross_references(sources)
         return sources
 
@@ -215,11 +284,9 @@ class SourceLoader:
         if overlay.get("grain"):
             source.grain = overlay["grain"]
 
-        # Union + dedupe joins, apply suppressions
-        disabled = {_normalize_ws(j) for j in overlay.get("disable_joins", [])}
-        manifest_joins = [
-            j for j in source.joins if _normalize_ws(j.on) not in disabled
-        ]
+        # Union + dedupe joins; disable_joins is applied across the connection
+        # by _apply_disabled_joins.
+        manifest_joins = list(source.joins)
         overlay_joins = [JoinDeclaration(**j) for j in overlay.get("joins", [])]
         existing_keys = {f"{j.to}::{_normalize_ws(j.on)}" for j in manifest_joins}
         new_joins = [

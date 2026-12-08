@@ -8,6 +8,7 @@ import { HybridSearchCore } from '../../context/search/hybrid-search-core.js';
 import type { SearchCandidateGenerator } from '../../context/search/types.js';
 import { DEFAULT_PRIORITY, resolveDescription } from './descriptions.js';
 import { normalizeSemanticLayerDescriptions } from './description-normalization.js';
+import { applyDisabledJoins, disabledJoinsOf, type DisabledJoin } from './join-suppression.js';
 import { sourceDefinitionSchema, sourceOverlaySchema } from './schemas.js';
 import {
   composeOverlay,
@@ -207,6 +208,8 @@ async function loadSingleConnectionSourceRecords(
   const listed = await project.fileStore.listFiles(dir);
   const paths = listed.files.filter(isSlYamlPath).sort();
   const sources = new Map<string, LocalSlSourceRecord>();
+  const manifestBacked = new Set<string>();
+  const disabledJoins: DisabledJoin[] = [];
 
   for (const path of paths.filter((file) => file.startsWith(`${schemaDir}/`))) {
     const raw = await project.fileStore.readFile(path);
@@ -222,6 +225,7 @@ async function loadSingleConnectionSourceRecords(
     for (const [name, entry] of Object.entries(tables)) {
       const source = projectManifestEntry(name, entry);
       const projectedPath = `${path}#${name}`;
+      manifestBacked.add(name);
       sources.set(name, {
         ...summarizeSemanticSource({ connectionId, path: projectedPath, source }),
         yaml: sourceToYaml(source),
@@ -243,6 +247,7 @@ async function loadSingleConnectionSourceRecords(
       // broken uppercase/hashed/human-renamed source stays reachable under its
       // real name, and surface the raw content for repair.
       const brokenName = slSourceNameForFile(path, raw.content);
+      manifestBacked.delete(brokenName);
       sources.set(brokenName, {
         connectionId,
         name: brokenName,
@@ -258,6 +263,7 @@ async function loadSingleConnectionSourceRecords(
     const name = typeof parsed.name === 'string' && parsed.name.length > 0 ? parsed.name : sourceNameFromPath(path);
     if (parsed.table || parsed.sql) {
       const source = parsedStandaloneSource(parsed, name);
+      manifestBacked.delete(name);
       sources.set(name, { ...summarizeSource({ connectionId, path, raw: raw.content }), yaml: raw.content, source });
       continue;
     }
@@ -272,6 +278,7 @@ async function loadSingleConnectionSourceRecords(
     } catch (error) {
       throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`);
     }
+    disabledJoins.push(...disabledJoinsOf(name, parsed));
     sources.set(name, {
       ...summarizeSemanticSource({ connectionId, path, source }),
       yaml: sourceToYaml(source),
@@ -279,7 +286,25 @@ async function loadSingleConnectionSourceRecords(
     });
   }
 
-  return [...sources.values()].sort((left, right) => left.name.localeCompare(right.name));
+  const records = [...sources.values()];
+  const suppressed = applyDisabledJoins(
+    records.map((record) => record.source),
+    manifestBacked,
+    disabledJoins,
+  ).sources;
+  return records
+    .map((record, index) => {
+      const source = suppressed[index];
+      if (!source || source === record.source) {
+        return record;
+      }
+      return {
+        ...summarizeSemanticSource({ connectionId, path: record.path, source }),
+        yaml: sourceToYaml(source),
+        source,
+      };
+    })
+    .sort((left, right) => left.name.localeCompare(right.name));
 }
 
 export async function validateLocalSlSource(

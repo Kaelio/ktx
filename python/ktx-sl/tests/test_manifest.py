@@ -693,14 +693,27 @@ class TestTwoTierLoading:
         }
         _write_yaml(tmp_path / "orders.yaml", overlay)
 
-        # Customers still needs to exist since the customers manifest entry has
-        # a join back to orders that is NOT disabled
-        _write_yaml(tmp_path / "customers.yaml", {"name": "customers"})
-
         loader = SourceLoader(tmp_path)
         sources = loader.load_all()
 
         assert len(sources["orders"].joins) == 0
+        assert all(join.to != "orders" for join in sources["customers"].joins)
+
+    def test_overlay_disable_joins_matches_swapped_operands(self, tmp_path: Path):
+        schema_dir = tmp_path / "_schema"
+        _write_yaml(schema_dir / "public.yaml", _manifest_tables())
+        _write_yaml(
+            tmp_path / "customers.yaml",
+            {
+                "name": "customers",
+                "disable_joins": ["customers.id = orders.customer_id"],
+            },
+        )
+
+        sources = SourceLoader(tmp_path).load_all()
+
+        assert len(sources["orders"].joins) == 0
+        assert all(join.to != "orders" for join in sources["customers"].joins)
 
     def test_overlay_rejects_invalid(self, tmp_path: Path):
         schema_dir = tmp_path / "_schema"

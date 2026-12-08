@@ -6,6 +6,7 @@ import { dialectForConnectionType } from '../connections/connection-type-dialect
 import type { TableUsageOutput } from '../ingest/adapters/historic-sql/skill-schemas.js';
 import type { SlConnectionCatalogPort, SlPythonPort } from './ports.js';
 import { normalizeSemanticLayerDescriptions } from './description-normalization.js';
+import { applyDisabledJoins, disabledJoinsOf, type DisabledJoin } from './join-suppression.js';
 import { isOverlaySource, resolvedSourceSchema, sourceDefinitionSchema, sourceOverlaySchema } from './schemas.js';
 import { isSlYamlPath, resolveSlSourceFile, slDeclaredSourceName, slSourceFilePath } from './source-files.js';
 import type {
@@ -26,6 +27,11 @@ const CONNECTION_ID_PATTERN = /^[a-zA-Z0-9_][a-zA-Z0-9_-]*$/;
 export interface LoadAllSourcesResult {
   sources: SemanticLayerSource[];
   loadErrors: string[];
+}
+
+interface UnsuppressedSources extends LoadAllSourcesResult {
+  manifestBacked: Set<string>;
+  disabledJoins: DisabledJoin[];
 }
 
 /** @internal */
@@ -251,9 +257,17 @@ export class SemanticLayerService {
   }
 
   async loadAllSources(connectionId: string): Promise<LoadAllSourcesResult> {
+    const loaded = await this.loadSourcesBeforeJoinSuppression(connectionId);
+    const { sources } = applyDisabledJoins(loaded.sources, loaded.manifestBacked, loaded.disabledJoins);
+    return { sources, loadErrors: loaded.loadErrors };
+  }
+
+  private async loadSourcesBeforeJoinSuppression(connectionId: string): Promise<UnsuppressedSources> {
     const dir = `${SL_DIR_PREFIX}/${connectionId}`;
     const schemaDir = `${dir}/_schema`;
     const loadErrors: string[] = [];
+    const manifestBacked = new Set<string>();
+    const disabledJoins: DisabledJoin[] = [];
 
     let allFiles: string[];
     try {
@@ -263,7 +277,7 @@ export class SemanticLayerService {
       const message = `Failed to list semantic-layer files under ${dir}: ${e instanceof Error ? e.message : String(e)}`;
       loadErrors.push(message);
       this.logger.warn(message);
-      return { sources: [], loadErrors };
+      return { sources: [], manifestBacked, disabledJoins, loadErrors };
     }
 
     // 1. Load manifest shards from _schema/*.yaml → project to sources
@@ -277,6 +291,7 @@ export class SemanticLayerService {
         if (shard?.tables) {
           for (const [name, entry] of Object.entries(shard.tables)) {
             sources.set(name, projectManifestEntry(name, entry));
+            manifestBacked.add(name);
           }
         }
       } catch (e) {
@@ -327,11 +342,13 @@ export class SemanticLayerService {
           }
           toResolvedWire(standalone);
           sources.set(name, standalone);
+          manifestBacked.delete(name);
         } else {
           // Overlay — compose with manifest entry if present
           const base = sources.get(name);
           if (base) {
             sources.set(name, composeOverlay(base, data));
+            disabledJoins.push(...disabledJoinsOf(name, data));
           } else {
             this.logger.warn(`Orphan overlay '${name}' in ${filePath}: no matching manifest entry`);
           }
@@ -345,7 +362,7 @@ export class SemanticLayerService {
       }
     }
 
-    return { sources: Array.from(sources.values()), loadErrors };
+    return { sources: Array.from(sources.values()), manifestBacked, disabledJoins, loadErrors };
   }
 
   /**
@@ -713,10 +730,12 @@ export class SemanticLayerService {
     connectionId: string,
     proposedSource: SemanticLayerSource,
   ): Promise<{ errors: string[]; warnings: string[]; perSourceWarnings: Record<string, string[]> }> {
-    const loaded = await this.loadAllSources(connectionId);
+    const loaded = await this.loadSourcesBeforeJoinSuppression(connectionId);
     const existing = loaded.sources;
-    const merged = existing.filter((s) => s.name !== proposedSource.name);
+    let merged = existing.filter((s) => s.name !== proposedSource.name);
     const loadErrors = [...loaded.loadErrors];
+    const manifestBacked = new Set(loaded.manifestBacked);
+    const disabledJoins = loaded.disabledJoins.filter((entry) => entry.source !== proposedSource.name);
 
     // Overlays (no table/sql) must be composed with their manifest base before
     // validation, otherwise the filter below drops them and the edited source
@@ -736,6 +755,7 @@ export class SemanticLayerService {
       }
       try {
         toPush = composeOverlay(base, { ...proposedSource });
+        disabledJoins.push(...disabledJoinsOf(proposedSource.name, { ...proposedSource }));
       } catch (error) {
         return {
           errors: [...loadErrors, formatComposeError(`${proposedSource.name}.yaml`, error)],
@@ -759,7 +779,30 @@ export class SemanticLayerService {
       // Miss is non-fatal — the source ships unenriched, validator will surface
       // any column-without-type errors via the warehouse probe.
     }
+    if (toPush === proposedSource) {
+      manifestBacked.delete(proposedSource.name);
+    }
     merged.push(toPush);
+
+    const suppressed = applyDisabledJoins(merged, manifestBacked, disabledJoins);
+    const unmatchedDisabledJoins = suppressed.unmatched.filter((entry) => entry.source === proposedSource.name);
+    if (unmatchedDisabledJoins.length > 0) {
+      const declared = toPush.joins.map((join) => `"${join.on}"`).join(', ') || '(none)';
+      return {
+        errors: [
+          ...loadErrors,
+          ...unmatchedDisabledJoins.map(
+            (entry) =>
+              `${proposedSource.name}: disable_joins entry "${entry.on}" matches no join. ` +
+              `Copy the join's "on" condition exactly; joins on '${proposedSource.name}': ${declared}.`,
+          ),
+        ],
+        warnings: [],
+        perSourceWarnings: {},
+      };
+    }
+    merged = suppressed.sources;
+    toPush = merged.find((s) => s.name === proposedSource.name) ?? toPush;
 
     // A join target the engine cannot resolve fails every downstream gate and
     // query with the error attributed to the phantom target. Reject it here,
@@ -862,135 +905,6 @@ export class SemanticLayerService {
       }
     }
     return entries;
-  }
-
-  /**
-   * Validate overlays and standalone sources against the current manifest.
-   * Returns warnings for stale references (non-blocking).
-   */
-  async validateOverlaysAfterScan(connectionId: string): Promise<string[]> {
-    const dir = `${SL_DIR_PREFIX}/${connectionId}`;
-    const schemaDir = `${dir}/_schema`;
-    const warnings: string[] = [];
-
-    let allFiles: string[];
-    try {
-      const result = await this.configService.listFiles(dir);
-      allFiles = result.files.filter((f) => isSlYamlPath(f));
-    } catch {
-      return warnings;
-    }
-
-    // Load manifest entries to know what columns/joins/tables exist
-    const manifestColumns = new Map<string, Set<string>>(); // sourceName → column names
-    const manifestJoins = new Map<string, Set<string>>(); // sourceName → normalized join on clauses
-    const allSourceNames = new Set<string>();
-
-    const schemaFiles = allFiles.filter((f) => f.startsWith(`${schemaDir}/`));
-    for (const filePath of schemaFiles) {
-      try {
-        const { content } = await this.configService.readFile(filePath);
-        const shard = YAML.parse(content) as {
-          tables?: Record<string, { columns?: Array<{ name: string }>; joins?: Array<{ on: string }> }>;
-        };
-        if (shard?.tables) {
-          for (const [name, entry] of Object.entries(shard.tables)) {
-            allSourceNames.add(name);
-            manifestColumns.set(name, new Set((entry.columns ?? []).map((c) => c.name)));
-            manifestJoins.set(name, new Set((entry.joins ?? []).map((j) => j.on.replace(/\s+/g, ' ').trim())));
-          }
-        }
-      } catch {
-        // Skip unparseable shards
-      }
-    }
-
-    // Check overlays and standalone sources
-    const nonSchemaFiles = allFiles.filter((f) => !f.startsWith(`${schemaDir}/`));
-    for (const filePath of nonSchemaFiles) {
-      try {
-        const { content } = await this.configService.readFile(filePath);
-        const data = YAML.parse(content) as Record<string, unknown>;
-        if (!data?.name) {
-          continue;
-        }
-        const name = data.name as string;
-
-        if (data.sql || data.table) {
-          // Standalone source — check join targets exist
-          const joins = (data.joins as Array<{ to: string }>) ?? [];
-          for (const join of joins) {
-            if (!allSourceNames.has(join.to)) {
-              warnings.push(`${name}: join target '${join.to}' does not exist`);
-            }
-          }
-          allSourceNames.add(name);
-        } else {
-          // Overlay — check references against manifest
-          const excludeColumns = (data.exclude_columns as string[]) ?? [];
-          const columnOverrides = (data.column_overrides as Array<{ name: string }> | undefined) ?? [];
-          const disableJoins = (data.disable_joins as string[]) ?? [];
-          const cols = manifestColumns.get(name);
-          const joins = manifestJoins.get(name);
-
-          if (!cols) {
-            warnings.push(`${name}: overlay has no matching manifest entry`);
-            continue;
-          }
-
-          for (const col of excludeColumns) {
-            if (!cols.has(col)) {
-              warnings.push(`${name}: exclude_columns references non-existent column '${col}'`);
-            }
-          }
-
-          const excluded = new Set(excludeColumns);
-          for (const override of columnOverrides) {
-            if (!cols.has(override.name)) {
-              warnings.push(`${name}: column_overrides references non-existent column '${override.name}'`);
-            }
-            if (excluded.has(override.name)) {
-              warnings.push(`${name}: column '${override.name}' appears in both exclude_columns and column_overrides`);
-            }
-          }
-
-          for (const joinOn of disableJoins) {
-            const normalized = joinOn.replace(/\s+/g, ' ').trim();
-            if (!joins?.has(normalized)) {
-              warnings.push(`${name}: disable_joins references non-existent join '${joinOn}'`);
-            }
-          }
-
-          // Check computed column expressions for stale column references
-          const overlayColumns = (data.columns as Array<{ name: string; expr?: string }>) ?? [];
-          for (const col of overlayColumns) {
-            if (col.expr) {
-              for (const ref of extractColumnReferences(col.expr)) {
-                if (!cols.has(ref)) {
-                  warnings.push(`${name}: computed column '${col.name}' references non-existent column '${ref}'`);
-                }
-              }
-            }
-          }
-
-          // Check measure expressions for stale column references
-          const overlayMeasures = (data.measures as Array<{ name: string; expr: string }>) ?? [];
-          for (const measure of overlayMeasures) {
-            if (measure.expr) {
-              for (const ref of extractColumnReferences(measure.expr)) {
-                if (!cols.has(ref)) {
-                  warnings.push(`${name}: measure '${measure.name}' references non-existent column '${ref}'`);
-                }
-              }
-            }
-          }
-        }
-      } catch {
-        // Skip unparseable files
-      }
-    }
-
-    return warnings;
   }
 
   /**
@@ -1305,12 +1219,6 @@ const SQL_KEYWORDS = new Set([
   'boolean',
 ]);
 
-function extractColumnReferences(expr: string): string[] {
-  const cleaned = expr.replace(/'[^']*'/g, '').replace(/\b\d+(\.\d+)?\b/g, '');
-  const tokens = cleaned.match(/\b[a-zA-Z_]\w*\b/g) ?? [];
-  return [...new Set(tokens.filter((t) => !SQL_KEYWORDS.has(t.toLowerCase())))];
-}
-
 function manifestEntryMatchesRef(source: SemanticLayerSource, ref: string): boolean {
   if (source.name.toLowerCase() === ref.toLowerCase()) {
     return true;
@@ -1590,9 +1498,8 @@ export function composeOverlay(base: SemanticLayerSource, overlay: Record<string
       normalizedOverlay.default_time_dimension as SemanticLayerSource['default_time_dimension'];
   }
 
-  // Union + dedupe joins, apply suppressions
-  const disabled = new Set(((normalizedOverlay.disable_joins as string[] | undefined) ?? []).map(normalizeWs));
-  const manifestJoins = result.joins.filter((j) => !disabled.has(normalizeWs(j.on)));
+  // Union + dedupe joins. `disable_joins` is applied per connection by applyDisabledJoins.
+  const manifestJoins = result.joins;
   const overlayJoins = (normalizedOverlay.joins as SemanticLayerSource['joins'] | undefined) ?? [];
   const existingKeys = new Set(manifestJoins.map((j) => `${j.to}::${normalizeWs(j.on)}`));
   const newJoins = overlayJoins.filter((j) => !existingKeys.has(`${j.to}::${normalizeWs(j.on)}`));
