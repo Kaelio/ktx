@@ -94,17 +94,30 @@ function resolvedVertexConfig(
   };
 }
 
+function resolvedBedrockConfig(
+  config: { region?: string } | undefined,
+  env: NodeJS.ProcessEnv,
+): { region: string } | undefined {
+  if (!config) {
+    return undefined;
+  }
+
+  return { region: resolveRequired(config.region, env, 'llm.provider.bedrock.region is required') };
+}
+
 export function resolveLocalKtxLlmConfig(config: KtxProjectLlmConfig, env: NodeJS.ProcessEnv): KtxLlmConfig | null {
   if (config.provider.backend === 'none') {
     return null;
   }
   const modelSlots = resolveModelSlots(config.models, env);
   const vertex = config.provider.backend === 'vertex' ? resolvedVertexConfig(config.provider.vertex, env) : undefined;
+  const bedrock = config.provider.backend === 'bedrock' ? resolvedBedrockConfig(config.provider.bedrock, env) : undefined;
   const anthropic = resolvedProviderConfig(config.provider.anthropic, env);
   const gateway = resolvedProviderConfig(config.provider.gateway, env);
   return {
     backend: config.provider.backend,
     ...(vertex ? { vertex } : {}),
+    ...(bedrock ? { bedrock } : {}),
     ...(anthropic ? { anthropic } : {}),
     ...(gateway ? { gateway } : {}),
     modelSlots,

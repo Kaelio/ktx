@@ -125,6 +125,9 @@ importers:
 
   packages/cli:
     dependencies:
+      '@ai-sdk/amazon-bedrock':
+        specifier: 4.0.221
+        version: 4.0.221(zod@4.4.3)
       '@ai-sdk/anthropic':
         specifier: 3.0.143
         version: 3.0.143(zod@4.4.3)
@@ -306,8 +309,20 @@ packages:
   '@actions/io@3.0.2':
     resolution: {integrity: sha512-nRBchcMM+QK1pdjO7/idu86rbJI5YHUKCvKs0KxnSYbVe3F51UfGxuZX4Qy/fWlp6l7gWFwIkrOzN+oUK03kfw==}
 
+  '@ai-sdk/amazon-bedrock@4.0.221':
+    resolution: {integrity: sha512-QQNPGtFeIs//hhzbK4JRgnnAcxtUQRUg7piXz0s3sPljP/+CynSp7m2LosONnFzdDWPmSbnd0sLrE2LjpoTPqw==}
+    engines: {node: '>=18'}
+    peerDependencies:
+      zod: ^3.25.76 || ^4.1.8
+
   '@ai-sdk/anthropic@3.0.143':
     resolution: {integrity: sha512-36o4TR2m8JwZ6c+2MkMYPFoTy22BY6q9ZwycR62jU/CDUWoKl1PCgtofFmyR7uZOkpDJcajnce0jl2kDYqUHwg==}
+    engines: {node: '>=18'}
+    peerDependencies:
+      zod: ^3.25.76 || ^4.1.8
+
+  '@ai-sdk/anthropic@3.0.146':
+    resolution: {integrity: sha512-yS5X/RZo9TmYaGAycAEjIpns0VUSRSyZcrO4OXKWGEu6/qVj5w/AP1eYK3Kp0SbC5h3w5k12jHKLJNaKhaAbfQ==}
     engines: {node: '>=18'}
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
@@ -341,6 +356,12 @@ packages:
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
 
+  '@ai-sdk/openai@3.0.147':
+    resolution: {integrity: sha512-OBogVZLOdS6TXjSi6l4hEVgWkC2ijCkSvffGLW2FT9oSYBu9frvsvkh+U3sWFM5OpxqScNpehQAahOp/Qs1kRA==}
+    engines: {node: '>=18'}
+    peerDependencies:
+      zod: ^3.25.76 || ^4.1.8
+
   '@ai-sdk/provider-utils@4.0.27':
     resolution: {integrity: sha512-ubkAJ+xODouwtmN1tYlvTPphH1hPOBfZaEQe8U7skGvFAnIRs9PPpsq57bC2+Ky/MB4yzhd6YOsxTAx9sGpazw==}
     engines: {node: '>=18'}
@@ -349,6 +370,12 @@ packages:
 
   '@ai-sdk/provider-utils@4.0.67':
     resolution: {integrity: sha512-0WV1upni0SUAKdsMTOADbPFU0CBji/XjNPcG0J+LWb5DZFtTWRrflj/oY7qi3zbJswvE1aWv/d+h/A8BEWnAWA==}
+    engines: {node: '>=18.17'}
+    peerDependencies:
+      zod: ^3.25.76 || ^4.1.8
+
+  '@ai-sdk/provider-utils@4.0.69':
+    resolution: {integrity: sha512-j4coUNodGSDug1pGqmBOdRJKSoJ+QwbVs+gsfufLUx6YPuO87b3Q5ryUfsk1G5xL7IvGLFH+SNih26Oh8Ucv2Q==}
     engines: {node: '>=18.17'}
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
@@ -2347,12 +2374,20 @@ packages:
       Deprecated due to a bug in custom logger data redaction. Upgrade to the latest version. If you used a custom logger with this
         version, review your logs and rotate any credentials or other secrets. See https://github.com/aws/aws-sdk-js-v3/issues/8393.
 
+  '@smithy/core@3.41.1':
+    resolution: {integrity: sha512-24LyiHSY0R/MLcbTylurWXU6Uy4lzI6KJgsdzxkNnjT9/OLWc2zGPb/3k5AM1f0vcgCGrExanUG339t+TBiIrA==}
+    engines: {node: '>=18.0.0'}
+
   '@smithy/credential-provider-imds@4.3.3':
     resolution: {integrity: sha512-I2Bti0DKFo2IJyN28ijCsx51BAumEYR4/1yZ1FXyBygy9MqbnMqCev4JPth/MbpRfBSRAX35hITSnAdJRo1u5w==}
     engines: {node: '>=18.0.0'}
 
   '@smithy/credential-provider-imds@4.3.9':
     resolution: {integrity: sha512-ZlfJ/4Fa3jYb+3eaohPfG9utX9HmdhFNcFtpoGAhUhdynAOmGXtmigbi7eEiONKM+ykHw8RwKuDEb85Lx7t7fA==}
+    engines: {node: '>=18.0.0'}
+
+  '@smithy/eventstream-codec@4.5.2':
+    resolution: {integrity: sha512-u4EAkaviMcQYlorFSnxFUgF/Dnbgiu2TzGmqOU4h3CL4MbvrYyNCXpFkcBwvAEU11EvspKX2zzS2uX7q+43VdQ==}
     engines: {node: '>=18.0.0'}
 
   '@smithy/eventstream-serde-browser@4.3.3':
@@ -2453,6 +2488,10 @@ packages:
 
   '@smithy/types@4.14.4':
     resolution: {integrity: sha512-B2S9+UGm1+/pHkcx3ZoLVX1a+pmSk8rqxRR+ZsNqZaJ5q9FWX9AFGQVM4qG5+OBeQUZVy99HY8HqW8gK/wgXzQ==}
+    engines: {node: '>=18.0.0'}
+
+  '@smithy/types@4.20.0':
+    resolution: {integrity: sha512-lCA6QG22dPk9ecHbv91jDQZsmtPUjdS1aE2Il6NNPqe7DrYc0dZQi6DhcESk2KYXH2sp5xbAcGdYMZDFnuzA2A==}
     engines: {node: '>=18.0.0'}
 
   '@smithy/url-parser@4.3.3':
@@ -2913,6 +2952,9 @@ packages:
   aws-ssl-profiles@1.1.2:
     resolution: {integrity: sha512-NZKeq9AfyQvEeNlN0zSYAaWrmBffJh3IELMZfRpJVWgrpEbtEpnjvzqBPf+mxoI287JohRDoa+/nsfqqiZmF6g==}
     engines: {node: '>= 6.0.0'}
+
+  aws4fetch@1.0.20:
+    resolution: {integrity: sha512-/djoAN709iY65ETD6LKCtyyEI04XIBP5xVvfmNxsEP0uJB5tyaGBztSryRr4HqMStr9R06PisQE7m9zDTXKu6g==}
 
   axios@1.16.1:
     resolution: {integrity: sha512-caYkukvroVPO8KrzuJEb50Hm07KwfBZPEC3VeFHTsqWHvKTsy54hjJz9BS/cdaypROE2rH6xvm9mHX4fgWkr3A==}
@@ -3520,6 +3562,10 @@ packages:
 
   eventsource-parser@3.0.8:
     resolution: {integrity: sha512-70QWGkr4snxr0OXLRWsFLeRBIRPuQOvt4s8QYjmUlmlkyTZkRqS7EDVRZtzU3TiyDbXSzaOeF0XUKy8PchzukQ==}
+    engines: {node: '>=18.0.0'}
+
+  eventsource-parser@3.1.1:
+    resolution: {integrity: sha512-EKN1vKAMcZ8MlYMpaNuxN6R9yakzH6uajHcHVTqWJzvu5pWw9DyhbP35HH8MVBQ+dZjAfDxk+A8NiR9KWaXiyQ==}
     engines: {node: '>=18.0.0'}
 
   eventsource@3.0.7:
@@ -6317,10 +6363,27 @@ snapshots:
 
   '@actions/io@3.0.2': {}
 
+  '@ai-sdk/amazon-bedrock@4.0.221(zod@4.4.3)':
+    dependencies:
+      '@ai-sdk/anthropic': 3.0.146(zod@4.4.3)
+      '@ai-sdk/openai': 3.0.147(zod@4.4.3)
+      '@ai-sdk/provider': 3.0.19
+      '@ai-sdk/provider-utils': 4.0.69(zod@4.4.3)
+      '@smithy/eventstream-codec': 4.5.2
+      '@smithy/util-utf8': 4.3.3
+      aws4fetch: 1.0.20
+      zod: 4.4.3
+
   '@ai-sdk/anthropic@3.0.143(zod@4.4.3)':
     dependencies:
       '@ai-sdk/provider': 3.0.19
       '@ai-sdk/provider-utils': 4.0.67(zod@4.4.3)
+      zod: 4.4.3
+
+  '@ai-sdk/anthropic@3.0.146(zod@4.4.3)':
+    dependencies:
+      '@ai-sdk/provider': 3.0.19
+      '@ai-sdk/provider-utils': 4.0.69(zod@4.4.3)
       zod: 4.4.3
 
   '@ai-sdk/devtools@0.0.18':
@@ -6360,6 +6423,12 @@ snapshots:
       '@ai-sdk/provider-utils': 4.0.67(zod@4.4.3)
       zod: 4.4.3
 
+  '@ai-sdk/openai@3.0.147(zod@4.4.3)':
+    dependencies:
+      '@ai-sdk/provider': 3.0.19
+      '@ai-sdk/provider-utils': 4.0.69(zod@4.4.3)
+      zod: 4.4.3
+
   '@ai-sdk/provider-utils@4.0.27(zod@4.4.3)':
     dependencies:
       '@ai-sdk/provider': 3.0.10
@@ -6372,6 +6441,14 @@ snapshots:
       '@ai-sdk/provider': 3.0.19
       '@standard-schema/spec': 1.1.0
       eventsource-parser: 3.0.8
+      undici: 6.27.0
+      zod: 4.4.3
+
+  '@ai-sdk/provider-utils@4.0.69(zod@4.4.3)':
+    dependencies:
+      '@ai-sdk/provider': 3.0.19
+      '@standard-schema/spec': 1.1.0
+      eventsource-parser: 3.1.1
       undici: 6.27.0
       zod: 4.4.3
 
@@ -6615,7 +6692,7 @@ snapshots:
       '@aws-sdk/types': 3.973.8
       '@aws-sdk/xml-builder': 3.972.24
       '@aws/lambda-invoke-store': 0.2.4
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       '@smithy/signature-v4': 5.4.3
       '@smithy/types': 4.14.2
       bowser: 2.14.1
@@ -6634,14 +6711,14 @@ snapshots:
 
   '@aws-sdk/crc64-nvme@3.972.8':
     dependencies:
-      '@smithy/types': 4.14.2
+      '@smithy/types': 4.14.4
       tslib: 2.8.1
 
   '@aws-sdk/credential-provider-env@3.972.38':
     dependencies:
       '@aws-sdk/core': 3.974.12
       '@aws-sdk/types': 3.973.8
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       '@smithy/types': 4.14.2
       tslib: 2.8.1
 
@@ -6657,7 +6734,7 @@ snapshots:
     dependencies:
       '@aws-sdk/core': 3.974.12
       '@aws-sdk/types': 3.973.8
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       '@smithy/fetch-http-handler': 5.4.3
       '@smithy/node-http-handler': 4.7.3
       '@smithy/types': 4.14.2
@@ -6684,7 +6761,7 @@ snapshots:
       '@aws-sdk/credential-provider-web-identity': 3.972.42
       '@aws-sdk/nested-clients': 3.997.10
       '@aws-sdk/types': 3.973.8
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       '@smithy/credential-provider-imds': 4.3.3
       '@smithy/types': 4.14.2
       tslib: 2.8.1
@@ -6710,8 +6787,8 @@ snapshots:
       '@aws-sdk/core': 3.974.12
       '@aws-sdk/nested-clients': 3.997.10
       '@aws-sdk/types': 3.973.8
-      '@smithy/core': 3.24.3
-      '@smithy/types': 4.14.2
+      '@smithy/core': 3.24.7
+      '@smithy/types': 4.14.4
       tslib: 2.8.1
 
   '@aws-sdk/credential-provider-login@3.972.52':
@@ -6755,7 +6832,7 @@ snapshots:
     dependencies:
       '@aws-sdk/core': 3.974.12
       '@aws-sdk/types': 3.973.8
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       '@smithy/types': 4.14.2
       tslib: 2.8.1
 
@@ -6773,7 +6850,7 @@ snapshots:
       '@aws-sdk/nested-clients': 3.997.10
       '@aws-sdk/token-providers': 3.1049.0
       '@aws-sdk/types': 3.973.8
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       '@smithy/types': 4.14.2
       tslib: 2.8.1
 
@@ -6792,7 +6869,7 @@ snapshots:
       '@aws-sdk/core': 3.974.12
       '@aws-sdk/nested-clients': 3.997.10
       '@aws-sdk/types': 3.973.8
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       '@smithy/types': 4.14.2
       tslib: 2.8.1
 
@@ -6819,14 +6896,14 @@ snapshots:
     dependencies:
       '@aws-sdk/core': 3.974.12
       '@aws-sdk/types': 3.973.8
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       '@smithy/types': 4.14.2
       tslib: 2.8.1
 
   '@aws-sdk/middleware-expect-continue@3.972.12':
     dependencies:
       '@aws-sdk/types': 3.973.8
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       '@smithy/types': 4.14.2
       tslib: 2.8.1
 
@@ -6838,7 +6915,7 @@ snapshots:
       '@aws-sdk/core': 3.974.12
       '@aws-sdk/crc64-nvme': 3.972.8
       '@aws-sdk/types': 3.973.8
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       '@smithy/types': 4.14.2
       tslib: 2.8.1
 
@@ -6868,7 +6945,7 @@ snapshots:
       '@aws-sdk/core': 3.974.12
       '@aws-sdk/signature-v4-multi-region': 3.996.27
       '@aws-sdk/types': 3.973.8
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       '@smithy/signature-v4': 5.4.3
       '@smithy/types': 4.14.2
       tslib: 2.8.1
@@ -6891,10 +6968,10 @@ snapshots:
       '@aws-sdk/core': 3.974.12
       '@aws-sdk/signature-v4-multi-region': 3.996.27
       '@aws-sdk/types': 3.973.8
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       '@smithy/fetch-http-handler': 5.4.3
       '@smithy/node-http-handler': 4.7.3
-      '@smithy/types': 4.14.2
+      '@smithy/types': 4.14.4
       tslib: 2.8.1
 
   '@aws-sdk/nested-clients@3.997.20':
@@ -6918,7 +6995,7 @@ snapshots:
   '@aws-sdk/signature-v4-multi-region@3.996.27':
     dependencies:
       '@aws-sdk/types': 3.973.8
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       '@smithy/signature-v4': 5.4.3
       '@smithy/types': 4.14.2
       tslib: 2.8.1
@@ -6935,8 +7012,8 @@ snapshots:
       '@aws-sdk/core': 3.974.12
       '@aws-sdk/nested-clients': 3.997.10
       '@aws-sdk/types': 3.973.8
-      '@smithy/core': 3.24.3
-      '@smithy/types': 4.14.2
+      '@smithy/core': 3.24.7
+      '@smithy/types': 4.14.4
       tslib: 2.8.1
 
   '@aws-sdk/token-providers@3.1066.0':
@@ -6961,7 +7038,7 @@ snapshots:
   '@aws-sdk/util-endpoints@3.996.11':
     dependencies:
       '@aws-sdk/core': 3.974.12
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@aws-sdk/util-locate-window@3.965.5':
@@ -6981,7 +7058,7 @@ snapshots:
   '@aws-sdk/xml-builder@3.972.24':
     dependencies:
       '@nodable/entities': 2.1.0
-      '@smithy/types': 4.14.2
+      '@smithy/types': 4.14.4
       fast-xml-parser: 5.7.3
       tslib: 2.8.1
 
@@ -8501,7 +8578,7 @@ snapshots:
 
   '@smithy/config-resolver@4.5.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/core@3.24.3':
@@ -8516,9 +8593,14 @@ snapshots:
       '@smithy/types': 4.14.4
       tslib: 2.8.1
 
+  '@smithy/core@3.41.1':
+    dependencies:
+      '@smithy/types': 4.20.0
+      tslib: 2.8.1
+
   '@smithy/credential-provider-imds@4.3.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       '@smithy/types': 4.14.2
       tslib: 2.8.1
 
@@ -8528,24 +8610,29 @@ snapshots:
       '@smithy/types': 4.14.4
       tslib: 2.8.1
 
+  '@smithy/eventstream-codec@4.5.2':
+    dependencies:
+      '@smithy/core': 3.41.1
+      tslib: 2.8.1
+
   '@smithy/eventstream-serde-browser@4.3.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/eventstream-serde-config-resolver@4.4.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/eventstream-serde-node@4.3.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/fetch-http-handler@5.4.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       '@smithy/types': 4.14.2
       tslib: 2.8.1
 
@@ -8557,22 +8644,22 @@ snapshots:
 
   '@smithy/hash-blob-browser@4.3.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/hash-node@4.3.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/hash-stream-node@4.3.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/invalid-dependency@4.3.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/is-array-buffer@2.2.0':
@@ -8581,37 +8668,37 @@ snapshots:
 
   '@smithy/md5-js@4.3.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/middleware-content-length@4.3.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/middleware-endpoint@4.5.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/middleware-retry@4.6.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/middleware-serde@4.3.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/middleware-stack@4.3.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/node-config-provider@4.4.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/node-http-handler@4.7.3':
@@ -8645,7 +8732,7 @@ snapshots:
 
   '@smithy/smithy-client@4.13.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       '@smithy/types': 4.14.2
       tslib: 2.8.1
 
@@ -8657,24 +8744,28 @@ snapshots:
     dependencies:
       tslib: 2.8.1
 
+  '@smithy/types@4.20.0':
+    dependencies:
+      tslib: 2.8.1
+
   '@smithy/url-parser@4.3.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/util-base64@4.4.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/util-body-length-browser@4.3.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/util-body-length-node@4.3.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/util-buffer-from@2.2.0':
@@ -8684,32 +8775,32 @@ snapshots:
 
   '@smithy/util-defaults-mode-browser@4.4.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/util-defaults-mode-node@4.3.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/util-endpoints@3.5.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/util-middleware@4.3.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/util-retry@4.4.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/util-stream@4.6.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/util-utf8@2.3.0':
@@ -8719,12 +8810,12 @@ snapshots:
 
   '@smithy/util-utf8@4.3.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@smithy/util-waiter@4.4.3':
     dependencies:
-      '@smithy/core': 3.24.3
+      '@smithy/core': 3.24.7
       tslib: 2.8.1
 
   '@so-ric/colorspace@1.1.6':
@@ -9138,6 +9229,8 @@ snapshots:
   auto-bind@5.0.1: {}
 
   aws-ssl-profiles@1.1.2: {}
+
+  aws4fetch@1.0.20: {}
 
   axios@1.16.1:
     dependencies:
@@ -9731,6 +9824,8 @@ snapshots:
   events@3.3.0: {}
 
   eventsource-parser@3.0.8: {}
+
+  eventsource-parser@3.1.1: {}
 
   eventsource@3.0.7:
     dependencies:

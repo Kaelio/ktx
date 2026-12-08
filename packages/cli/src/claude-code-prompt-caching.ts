@@ -25,5 +25,5 @@ export function formatClaudeCodePromptCachingWarning(fields: string[]): string |
 }
 
 export function formatClaudeCodePromptCachingFix(): string {
-  return 'Remove those promptCaching fields or use anthropic, vertex, or gateway when those cache knobs are required.';
+  return 'Remove those promptCaching fields or use anthropic, vertex, bedrock, or gateway when those cache knobs are required.';
 }

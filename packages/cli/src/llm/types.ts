@@ -3,7 +3,7 @@ import type { LanguageModel, TelemetrySettings, ToolCallRepairFunction, ToolSet 
 export const KTX_MODEL_ROLES = ['default', 'triage', 'candidateExtraction', 'curator', 'reconcile', 'repair'] as const;
 
 export type KtxModelRole = (typeof KTX_MODEL_ROLES)[number];
-type KtxLlmBackend = 'anthropic' | 'vertex' | 'gateway' | 'claude-code' | 'codex';
+type KtxLlmBackend = 'anthropic' | 'vertex' | 'bedrock' | 'gateway' | 'claude-code' | 'codex';
 export type KtxPromptCacheTtl = '5m' | '1h';
 
 type KtxJsonValue =
@@ -38,6 +38,7 @@ interface KtxTokenUsageEvent {
 export interface KtxLlmConfig {
   backend: KtxLlmBackend;
   vertex?: { project?: string; location: string };
+  bedrock?: { region: string };
   anthropic?: { apiKey?: string; baseURL?: string };
   gateway?: { baseURL?: string; apiKey?: string };
   modelSlots: { default: string } & Partial<Record<KtxModelRole, string>>;

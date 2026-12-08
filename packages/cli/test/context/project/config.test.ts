@@ -320,6 +320,47 @@ llm:
     );
   });
 
+  it('parses global Amazon Bedrock LLM config', () => {
+    const config = parseKtxProjectConfig(`
+llm:
+  provider:
+    backend: bedrock
+    bedrock:
+      region: us-east-1
+  models:
+    default: us.anthropic.claude-sonnet-4-5-20250929-v1:0
+    triage: us.anthropic.claude-haiku-4-5-20251001-v1:0
+`);
+
+    expect(config.llm.provider.backend).toBe('bedrock');
+    expect(config.llm.provider.bedrock).toEqual({ region: 'us-east-1' });
+    expect(config.llm.models).toEqual({
+      default: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+      triage: 'us.anthropic.claude-haiku-4-5-20251001-v1:0',
+    });
+  });
+
+  it('requires a non-empty Bedrock region when the Bedrock provider block is present', () => {
+    const yaml = `
+llm:
+  provider:
+    backend: bedrock
+    bedrock: {}
+`;
+
+    expect(() => parseKtxProjectConfig(yaml)).toThrow(/llm\.provider\.bedrock\.region/);
+
+    const validation = validateKtxProjectConfig(yaml);
+    expect(validation.ok).toBe(false);
+    expect(validation.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          path: 'llm.provider.bedrock.region',
+        }),
+      ]),
+    );
+  });
+
   it('parses Claude Code as a first-class LLM backend', () => {
     const config = parseKtxProjectConfig(`
 llm:
@@ -689,7 +730,7 @@ describe('generateKtxProjectConfigJsonSchema', () => {
     const llm = (schema.properties as Record<string, { properties?: Record<string, unknown> }>).llm;
     const provider = llm?.properties?.provider as { properties?: Record<string, unknown> };
     const backend = provider?.properties?.backend as { enum?: readonly string[] };
-    expect(backend?.enum).toEqual(['none', 'anthropic', 'vertex', 'gateway', 'claude-code', 'codex']);
+    expect(backend?.enum).toEqual(['none', 'anthropic', 'vertex', 'bedrock', 'gateway', 'claude-code', 'codex']);
 
     const storage = (schema.properties as Record<string, { properties?: Record<string, unknown> }>).storage;
     const state = storage?.properties?.state as { enum?: readonly string[] };

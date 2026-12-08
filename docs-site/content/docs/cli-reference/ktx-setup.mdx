@@ -60,7 +60,7 @@ prompts.
 
 | Flag | Description |
 |------|-------------|
-| `--llm-backend <backend>` | LLM backend: `anthropic`, `vertex`, `claude-code`, or `codex` |
+| `--llm-backend <backend>` | LLM backend: `anthropic`, `vertex`, `bedrock`, `claude-code`, or `codex` |
 | `--llm-backend claude-code` | Use the local Claude Code session for **ktx** LLM calls |
 | `--llm-backend codex` | Use local Codex authentication for **ktx** LLM calls |
 | `--anthropic-api-key-env <name>` | Environment variable containing the Anthropic API key |
@@ -68,15 +68,20 @@ prompts.
 | `--vertex-project <project>` | Vertex AI project ID, `env:NAME`, or `file:/path` reference |
 | `--vertex-location <location>` | Vertex AI location, `env:NAME`, or `file:/path` reference |
 | `--vertex-model <id>` | Claude model ID enabled in your Vertex AI project and location |
+| `--bedrock-region <region>` | AWS region for Amazon Bedrock, `env:NAME`, or `file:/path` reference |
+| `--bedrock-model <id>` | Claude model ID or inference profile enabled in your AWS account |
 | `--skip-llm` | Leave LLM setup incomplete |
 
 Choose only one Anthropic credential source. Anthropic credential flags are only
 valid with the Anthropic backend; Vertex flags are only valid with the Vertex
-backend. The `claude-code` and `codex` backends use local authentication instead
-of Anthropic API key or Vertex flags. When you enter a Vertex model ID, setup
-tests that model and saves it as `llm.models.default`. All roles inherit the
-default unless you set a role-specific model in `ktx.yaml`. Leave the model ID
-blank to keep the project's configured models or use the preset on first setup.
+backend; Bedrock flags are only valid with the Bedrock backend. The
+`claude-code` and `codex` backends use local authentication instead of
+Anthropic API key or cloud provider flags. Bedrock authenticates through the AWS
+default credential chain and stores only the region in `ktx.yaml`. When you
+enter a model ID, setup tests that model and saves it as `llm.models.default`.
+All roles inherit the default unless you set a role-specific model in
+`ktx.yaml`. Leave the model ID blank to keep the project's configured models or
+use the preset on first setup.
 
 With `--no-input`, `ktx setup` does not assume a default LLM provider, because
 every backend needs credentials only you can supply. Pass `--llm-backend`
@@ -316,8 +321,8 @@ Use `ktx status` for repeatable readiness checks after setup exits.
 |-------|-------|----------|
 | Setup resumes an unexpected project | `KTX_PROJECT_DIR` or nearest `ktx.yaml` points to another directory | Pass `--project-dir <path>` explicitly |
 | Setup cannot run in CI | Required values are missing and `--no-input` disables prompts | Provide the relevant automation flags or create a fixture `ktx.yaml` |
-| `Missing LLM backend: pass --llm-backend …` | `--no-input` setup ran without an LLM backend; `--target` does not select one | Pass `--llm-backend claude-code`, `codex`, `anthropic`, or `vertex` (with that backend's credential flags) |
-| Provider health check fails | Provider key, model id, Vertex project, or Vertex location is invalid | Fix the `env:` or `file:` reference and rerun setup |
+| `Missing LLM backend: pass --llm-backend …` | `--no-input` setup ran without an LLM backend; `--target` does not select one | Pass `--llm-backend claude-code`, `codex`, `anthropic`, `vertex`, or `bedrock` (with that backend's credential flags) |
+| Provider health check fails | Provider key, model id, Vertex project, Vertex location, or Bedrock region is invalid | Fix the `env:` or `file:` reference and rerun setup |
 | Python runtime is missing | The selected setup needs runtime-backed agent, query-history, Looker, or local embedding features | Accept the interactive prompt, rerun with `--yes`, or run the suggested `ktx admin runtime install` command |
 | `--enable-query-history` is rejected | The selected database driver does not support query history | Use Postgres, BigQuery, or Snowflake, or rerun without query-history flags |
 | Source setup rejects location flags | Both `--source-path` and `--source-git-url` were supplied | Choose the local path or the Git URL, not both |

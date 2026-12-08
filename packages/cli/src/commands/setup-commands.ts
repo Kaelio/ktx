@@ -102,6 +102,8 @@ function shouldShowSetupEntryMenu(
     vertexProject?: string;
     vertexLocation?: string;
     vertexModel?: string;
+    bedrockRegion?: string;
+    bedrockModel?: string;
     skipLlm?: boolean;
     embeddingBackend?: string;
     embeddingApiKeyEnv?: string;
@@ -177,6 +179,8 @@ function shouldShowSetupEntryMenu(
     'vertexProject',
     'vertexLocation',
     'vertexModel',
+    'bedrockRegion',
+    'bedrockModel',
     'skipLlm',
     'embeddingBackend',
     'embeddingApiKeyEnv',
@@ -247,6 +251,8 @@ export function registerSetupCommands(program: Command, context: KtxCliCommandCo
     .addOption(new Option('--vertex-project <project>', 'Google Vertex AI project ID, env:NAME, or file:/path').hideHelp())
     .addOption(new Option('--vertex-location <location>', 'Google Vertex AI location, env:NAME, or file:/path').hideHelp())
     .addOption(new Option('--vertex-model <id>', 'Claude model ID enabled in Vertex AI Model Garden').hideHelp())
+    .addOption(new Option('--bedrock-region <region>', 'AWS region for Amazon Bedrock, env:NAME, or file:/path').hideHelp())
+    .addOption(new Option('--bedrock-model <id>', 'Claude model ID or inference profile enabled in Amazon Bedrock').hideHelp())
     .addOption(new Option('--skip-llm', 'Leave LLM setup incomplete for now').hideHelp().default(false))
     .addOption(new Option('--embedding-backend <backend>', 'Embedding backend').argParser(embeddingBackend).hideHelp())
     .addOption(
@@ -384,6 +390,15 @@ export function registerSetupCommands(program: Command, context: KtxCliCommandCo
       context.setExitCode(1);
       return;
     }
+    if (
+      options.llmBackend &&
+      options.llmBackend !== 'bedrock' &&
+      (options.bedrockRegion || options.bedrockModel !== undefined)
+    ) {
+      context.io.stderr.write('Amazon Bedrock flags are only valid with --llm-backend bedrock.\n');
+      context.setExitCode(1);
+      return;
+    }
     if (options.embeddingApiKeyEnv && options.embeddingApiKeyFile) {
       context.io.stderr.write(
         'Choose only one embedding credential source: --embedding-api-key-env or --embedding-api-key-file.\n',
@@ -458,6 +473,8 @@ export function registerSetupCommands(program: Command, context: KtxCliCommandCo
       ...(options.vertexProject ? { vertexProject: options.vertexProject } : {}),
       ...(options.vertexLocation ? { vertexLocation: options.vertexLocation } : {}),
       ...(options.vertexModel !== undefined ? { vertexModel: options.vertexModel } : {}),
+      ...(options.bedrockRegion ? { bedrockRegion: options.bedrockRegion } : {}),
+      ...(options.bedrockModel !== undefined ? { bedrockModel: options.bedrockModel } : {}),
       skipLlm: options.skipLlm === true,
       ...(options.embeddingBackend ? { embeddingBackend: options.embeddingBackend } : {}),
       ...(options.embeddingApiKeyEnv ? { embeddingApiKeyEnv: options.embeddingApiKeyEnv } : {}),

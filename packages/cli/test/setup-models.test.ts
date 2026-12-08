@@ -65,6 +65,7 @@ function makePromptAdapter(options: {
       if (
         nextProviderChoice === 'anthropic' ||
         nextProviderChoice === 'vertex' ||
+        nextProviderChoice === 'bedrock' ||
         nextProviderChoice === 'claude-code' ||
         nextProviderChoice === 'codex' ||
         nextProviderChoice === 'back'
@@ -104,6 +105,15 @@ const anthropicPreset = {
   curator: 'claude-opus-4-7',
   reconcile: 'claude-opus-4-7',
   repair: 'claude-haiku-4-5',
+};
+
+const bedrockPreset = {
+  default: 'us.anthropic.claude-sonnet-5-5',
+  triage: 'us.anthropic.claude-haiku-5-5',
+  candidateExtraction: 'us.anthropic.claude-sonnet-5-5',
+  curator: 'us.anthropic.claude-opus-4-7',
+  reconcile: 'us.anthropic.claude-opus-4-7',
+  repair: 'us.anthropic.claude-haiku-5-5',
 };
 
 const claudeCodePreset = {
@@ -154,6 +164,7 @@ describe('setup Anthropic model step', () => {
           { value: 'codex', label: 'Codex subscription' },
           { value: 'anthropic', label: 'Anthropic API key' },
           { value: 'vertex', label: 'Google Vertex AI for Anthropic Claude' },
+          { value: 'bedrock', label: 'Amazon Bedrock for Anthropic Claude' },
           { value: 'back', label: 'Back' },
         ],
       }),
@@ -503,6 +514,96 @@ describe('setup Anthropic model step', () => {
       'stop:LLM test passed (Vertex AI, claude-opus-4-7)',
     ]);
     expect(io.stdout()).toContain('LLM ready: yes (claude-sonnet-4-6)');
+  });
+
+  it('configures Amazon Bedrock with a region, preset models, and llm completion state', async () => {
+    const io = makeIo();
+    const healthCheck = vi.fn(async (_config: KtxLlmConfig) => ({ ok: true as const }));
+
+    const result = await runKtxSetupAnthropicModelStep(
+      {
+        projectDir: tempDir,
+        inputMode: 'disabled',
+        llmBackend: 'bedrock',
+        bedrockRegion: 'eu-central-1',
+        skipLlm: false,
+      },
+      io.io,
+      { env: {}, healthCheck, spinner: makeSpinnerEvents().spinner },
+    );
+
+    expect(result.status).toBe('ready');
+    expect(healthCheck).toHaveBeenCalledTimes(3);
+    expect(healthCheck.mock.calls.map(([config]) => config.backend)).toEqual(['bedrock', 'bedrock', 'bedrock']);
+    expect(healthCheck.mock.calls[0]?.[0]?.bedrock).toEqual({ region: 'eu-central-1' });
+    const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
+    expect(config.llm).toMatchObject({
+      provider: { backend: 'bedrock', bedrock: { region: 'eu-central-1' } },
+      models: bedrockPreset,
+      promptCaching: { enabled: true },
+    });
+    expect(config.scan.enrichment.mode).toBe('llm');
+    expect((await readKtxSetupState(tempDir)).completed_steps).toContain('llm');
+    expect(io.stdout()).toContain('LLM ready: yes (us.anthropic.claude-sonnet-5-5)');
+  });
+
+  it('stores an AWS_REGION env reference for the Bedrock region', async () => {
+    const healthCheck = vi.fn(async (_config: KtxLlmConfig) => ({ ok: true as const }));
+
+    const result = await runKtxSetupAnthropicModelStep(
+      { projectDir: tempDir, inputMode: 'disabled', llmBackend: 'bedrock', skipLlm: false },
+      makeIo().io,
+      { env: { AWS_REGION: 'us-west-2' }, healthCheck, spinner: makeSpinnerEvents().spinner },
+    );
+
+    expect(result.status).toBe('ready');
+    expect(healthCheck.mock.calls[0]?.[0]?.bedrock).toEqual({ region: 'us-west-2' });
+    const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
+    expect(config.llm.provider.bedrock).toEqual({ region: 'env:AWS_REGION' });
+  });
+
+  it('uses an explicit Bedrock model for every role', async () => {
+    const model = 'eu.anthropic.claude-sonnet-4-5-20250929-v1:0';
+    const healthCheck = vi.fn(async (_config: KtxLlmConfig) => ({ ok: true as const }));
+
+    const result = await runKtxSetupAnthropicModelStep(
+      {
+        projectDir: tempDir,
+        inputMode: 'disabled',
+        llmBackend: 'bedrock',
+        bedrockRegion: 'eu-central-1',
+        bedrockModel: model,
+        skipLlm: false,
+      },
+      makeIo().io,
+      { env: {}, healthCheck, spinner: makeSpinnerEvents().spinner },
+    );
+
+    expect(result.status).toBe('ready');
+    expect(healthCheck.mock.calls.map(([config]) => config.modelSlots.default)).toEqual([model]);
+    const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
+    expect(config.llm.models).toEqual({ default: model });
+  });
+
+  it('fails clearly when Bedrock model access is denied', async () => {
+    const io = makeIo();
+    const healthCheck = vi.fn(async () => ({ ok: false as const, message: 'AccessDeniedException: not authorized' }));
+
+    const result = await runKtxSetupAnthropicModelStep(
+      {
+        projectDir: tempDir,
+        inputMode: 'disabled',
+        llmBackend: 'bedrock',
+        bedrockRegion: 'us-east-1',
+        skipLlm: false,
+      },
+      io.io,
+      { env: {}, healthCheck, spinner: makeSpinnerEvents().spinner },
+    );
+
+    expect(result.status).toBe('failed');
+    expect(io.stderr()).toContain('model access is enabled for us-east-1');
+    expect(io.stderr()).toContain('bedrock:InvokeModel');
   });
 
   it.each(['auto', 'disabled'] as const)('uses only the selected Model Garden ID in %s setup', async (inputMode) => {
@@ -1040,6 +1141,7 @@ describe('setup Anthropic model step', () => {
     expect(stderr).toContain('codex');
     expect(stderr).toContain('anthropic');
     expect(stderr).toContain('vertex');
+    expect(stderr).toContain('bedrock');
     // Does not mislead with an Anthropic-key error the user never opted into.
     expect(stderr).not.toContain('Missing Anthropic API key');
     // Does not nudge users to skip the LLM.

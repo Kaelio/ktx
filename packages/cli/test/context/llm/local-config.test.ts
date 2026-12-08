@@ -60,6 +60,35 @@ describe('local ktx LLM config', () => {
     });
   });
 
+  it('resolves Amazon Bedrock env references into a KtxLlmConfig', () => {
+    const config: KtxProjectLlmConfig = {
+      provider: { backend: 'bedrock', bedrock: { region: 'env:AWS_REGION' } },
+      models: { default: 'env:KTX_MODEL' },
+      promptCaching: { enabled: true },
+    };
+
+    expect(
+      resolveLocalKtxLlmConfig(config, {
+        AWS_REGION: 'us-east-1',
+        KTX_MODEL: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+      }),
+    ).toEqual({
+      backend: 'bedrock',
+      bedrock: { region: 'us-east-1' },
+      modelSlots: { default: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0' },
+      promptCaching: { enabled: true },
+    });
+  });
+
+  it('requires a resolved Bedrock region', () => {
+    const config: KtxProjectLlmConfig = {
+      provider: { backend: 'bedrock', bedrock: { region: 'env:MISSING_REGION' } },
+      models: { default: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0' },
+    };
+
+    expect(() => resolveLocalKtxLlmConfig(config, {})).toThrow('llm.provider.bedrock.region is required');
+  });
+
   it('ignores inactive Vertex AI references for non-Vertex backends', () => {
     const config: KtxProjectLlmConfig = {
       provider: {
