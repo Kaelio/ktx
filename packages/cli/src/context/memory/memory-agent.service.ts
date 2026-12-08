@@ -201,7 +201,7 @@ export class MemoryAgentService {
     let reconciledCrossRefs = 0;
     let gateRevertedSources: string[] = [];
     let sessionConflictPaths: string[] | undefined;
-    let sessionCrashed = false;
+    let sessionCrash: { error: unknown } | null = null;
 
     try {
       const runResult = await this.deps.agentRunner.runLoop({
@@ -282,7 +282,7 @@ export class MemoryAgentService {
         );
       }
     } catch (error) {
-      sessionCrashed = true;
+      sessionCrash = { error };
       sessionOutcome = 'crash';
       this.logger.error(
         `[memory-agent] chat=${chatId} session crashed: ${error instanceof Error ? error.message : String(error)}`,
@@ -293,16 +293,24 @@ export class MemoryAgentService {
       });
     }
 
-    if (sessionCrashed) {
-      this.logger.warn(`[memory-agent] chat=${chatId} crashed; worktree preserved for inspection`);
+    // Nothing from a crashed or conflicting session reached main, so the run fails
+    // instead of reporting an empty capture.
+    if (sessionCrash) {
+      const reason = sessionCrash.error instanceof Error ? sessionCrash.error.message : String(sessionCrash.error);
+      throw new Error(`Memory ingest failed: ${reason} (session worktree kept at ${sessionWorktree.workdir})`, {
+        cause: sessionCrash.error,
+      });
+    }
+    if (sessionOutcome === 'conflict') {
+      const paths = sessionConflictPaths?.length ? sessionConflictPaths.join(', ') : 'unknown paths';
+      throw new Error(
+        `Memory ingest could not be merged into the project: conflicting changes in ${paths} ` +
+          `(session worktree kept at ${sessionWorktree.workdir})`,
+      );
     }
 
-    // On conflict/crash the session's git work was discarded — the action list no longer
-    // matches main. Drop it so callers don't think writes landed.
-    const finalActions = sessionOutcome === 'conflict' || sessionOutcome === 'crash' ? [] : actions;
-
     // Reindex SL search if any SL actions actually landed on main.
-    if (hasSL && finalActions.some((a) => a.target === 'sl')) {
+    if (hasSL && actions.some((a) => a.target === 'sl')) {
       try {
         const { sources: allSources } = await this.deps.semanticLayerService.loadAllSources(input.connectionId!);
         await this.deps.slSearchService.indexSources(input.connectionId!, allSources);
@@ -321,15 +329,15 @@ export class MemoryAgentService {
       signalsActedOn.push('sl');
     }
 
-    if (finalActions.length > 0) {
+    if (actions.length > 0) {
       this.logger.log(
-        `[memory-agent] chat=${chatId} completed: ${finalActions.length} action(s) — ${finalActions.map((a) => `${a.target}:${a.type}:${a.key}`).join(', ')} (skills=[${skillsLoaded.join(', ')}], outcome=${sessionOutcome})`,
+        `[memory-agent] chat=${chatId} completed: ${actions.length} action(s) — ${actions.map((a) => `${a.target}:${a.type}:${a.key}`).join(', ')} (skills=[${skillsLoaded.join(', ')}], outcome=${sessionOutcome})`,
       );
       this.deps.telemetry?.trackMemoryIngestion(input.userId, {
         chat_id: chatId,
         source_type: sourceType,
-        action_count: finalActions.length,
-        actions: finalActions.map((a) => `${a.target}:${a.type}:${a.key}`),
+        action_count: actions.length,
+        actions: actions.map((a) => `${a.target}:${a.type}:${a.key}`),
         skills_loaded: skillsLoaded,
         signals_detected: signalsList,
         signals_acted_on: signalsActedOn,
@@ -356,8 +364,8 @@ export class MemoryAgentService {
     }
 
     return {
-      signalDetected: skillsLoaded.length > 0 || finalActions.length > 0,
-      actions: finalActions,
+      signalDetected: skillsLoaded.length > 0 || actions.length > 0,
+      actions: actions,
       skillsLoaded,
       commitHash: squashSha,
     };
@@ -625,7 +633,7 @@ export class MemoryAgentService {
                 parts.push(`  measures: ${s.measures.map((m) => `${s.name}.${m.name}`).join(', ')}`);
               }
               if (joinCount > 0) {
-                parts.push(`  joins: ${(s.joins ?? []).map((j) => `→ ${j.to} (${j.relationship})`).join(', ')}`);
+                parts.push(`  joins: ${(s.joins ?? []).map((j) => `→ ${j.to} (${j.relationship}) on ${j.on}`).join(', ')}`);
               }
               return parts.join('\n');
             })

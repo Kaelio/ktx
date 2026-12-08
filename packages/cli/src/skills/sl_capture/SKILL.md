@@ -248,6 +248,7 @@ SL source, `tables:` frontmatter, `sl_refs`, or `emit_unmapped_fallback`:
 - **`sl_edit_source`** is the workhorse for additive changes: add a measure, add a join, tweak a description, replace a filter. Cheap, targeted, preserves the rest of the file.
 - **`sl_write_source`** is for brand-new sources or when the entire file needs restructuring. It overwrites the file completely.
 - Do NOT modify existing measures or their descriptions unless the current turn explicitly corrects them.
+- **Removing or correcting a join**: when the turn says a join is wrong, add its `on` condition (copied from `sl_discover`) to `disable_joins:` in the overlay of either source; one entry removes the relationship from both sources. To correct the join, also declare the right one under `joins:`. Use `sl_write_source` with `{ name, disable_joins }` when the source has no overlay file yet. A join you authored under `joins:` in an overlay or standalone file is removed by deleting it there.
 - During bundle/external ingest, include `rawPaths` on every `sl_write_source`/`sl_edit_source` call with only the raw files that directly support the SL action.
 
 ## Worked example - additive overlay
