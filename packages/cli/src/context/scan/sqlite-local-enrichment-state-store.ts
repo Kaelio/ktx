@@ -86,9 +86,11 @@ function toScanRecord<TOutput = unknown>(record: ContentResultCacheRecord<TOutpu
 
 export class SqliteLocalScanEnrichmentStateStore implements KtxScanEnrichmentStateStore {
   private readonly cache: ContentResultCache;
+  readonly contentCache: ContentResultCache;
 
   constructor(options: SqliteLocalScanEnrichmentStateStoreOptions) {
     this.cache = options.cache ?? new SqliteContentResultCache({ dbPath: options.dbPath });
+    this.contentCache = this.cache;
   }
 
   async findCompletedStage<TOutput = unknown>(
@@ -142,7 +144,7 @@ export class SqliteLocalScanEnrichmentStateStore implements KtxScanEnrichmentSta
   async listRunStages(runId: string): Promise<KtxScanEnrichmentStageRecord[]> {
     const records = await this.cache.listRunResults(runId);
     return records
-      .filter((record) => record.namespace.startsWith('scan:'))
+      .filter((record) => KTX_SCAN_ENRICHMENT_STAGES.some((stage) => record.namespace === namespace(stage)))
       .map((record) => toScanRecord(record));
   }
 }
