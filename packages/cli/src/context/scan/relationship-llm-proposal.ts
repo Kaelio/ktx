@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { incompatibleBigQueryKeyTypes } from '../connections/bigquery-types.js';
 import type { KtxLlmRuntimePort } from '../../context/llm/runtime-port.js';
 import type { KtxEnrichedColumn, KtxEnrichedSchema, KtxEnrichedTable } from './enrichment-types.js';
 import {
@@ -6,7 +7,7 @@ import {
   type KtxRelationshipDiscoveryCandidate,
 } from './relationship-candidates.js';
 import type { KtxRelationshipColumnProfile, KtxRelationshipProfileArtifact } from './relationship-profiling.js';
-import type { KtxScanEnrichmentSummary, KtxScanWarning, KtxTableRef } from './types.js';
+import type { KtxConnectionDriver, KtxScanEnrichmentSummary, KtxScanWarning, KtxTableRef } from './types.js';
 
 const relationshipLlmProposalSchema = z.object({
   pkCandidates: z.array(
@@ -175,6 +176,7 @@ function invalidReferenceWarning(message: string, metadata: Record<string, unkno
 
 function mapValidProposals(
   schema: KtxEnrichedSchema,
+  driver: KtxConnectionDriver,
   output: KtxRelationshipLlmProposalOutput,
   settings: KtxRelationshipLlmProposalSettings,
 ): { candidates: KtxRelationshipDiscoveryCandidate[]; warnings: KtxScanWarning[] } {
@@ -196,6 +198,10 @@ function mapValidProposals(
           proposal: item,
         }),
       );
+      continue;
+    }
+
+    if (incompatibleBigQueryKeyTypes(driver, fromColumn.nativeType, toColumn.nativeType)) {
       continue;
     }
 
@@ -260,7 +266,7 @@ export async function proposeKtxRelationshipCandidatesWithLlm(
       schema: relationshipLlmProposalSchema,
     });
     const output = relationshipLlmProposalSchema.parse(generated);
-    const mapped = mapValidProposals(input.schema, output, settings);
+    const mapped = mapValidProposals(input.schema, input.profile.driver, output, settings);
     return {
       candidates: mapped.candidates,
       warnings: mapped.warnings,
