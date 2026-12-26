@@ -228,6 +228,26 @@ joins:
 Use `many_to_one` for dimensions such as customer, account, product, or plan.
 Use `one_to_many` only when the target can fan out rows.
 
+### Remove a wrong auto-detected join
+
+Joins that **ktx** detects during ingest live in the schema manifest under
+`semantic-layer/<connectionId>/_schema/`. That file is regenerated on every
+ingest, so do not edit it. To remove a join, list its `on` condition under
+`disable_joins` in the source's own file:
+
+```yaml
+# semantic-layer/warehouse/orders.yaml
+name: orders
+disable_joins:
+  - orders.customer_id = customers.customer_id
+```
+
+Copy the condition from `ktx sl read orders --connection-id warehouse`. One
+entry removes the relationship from both sources, and it stays removed when you
+ingest again. To correct a join instead of dropping it, disable the wrong one
+and declare the right one under `joins` in the same file. Leaving a join out of
+`joins` does not remove it, because `joins` only adds to the detected set.
+
 ## Validate and query
 
 Validation checks source YAML against the live database schema:

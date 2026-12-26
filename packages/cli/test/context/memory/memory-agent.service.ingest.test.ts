@@ -312,7 +312,7 @@ describe('MemoryAgentService.ingest — session-branch orchestration', () => {
     expect(result.commitHash).toBeNull();
   });
 
-  it('conflict path: rolls back DB, cleanup(conflict, conflictPaths), returns commitHash=null with empty actions', async () => {
+  it('conflict path: rolls back DB, cleanup(conflict, conflictPaths), rejects naming the conflicting paths', async () => {
     const mocks = buildMocks();
     mocks.gitService.squashMergeIntoMain.mockResolvedValue({
       ok: false,
@@ -327,7 +327,7 @@ describe('MemoryAgentService.ingest — session-branch orchestration', () => {
     });
     const svc = buildService(mocks);
 
-    const result = await svc.ingest(baseInput);
+    await expect(svc.ingest(baseInput)).rejects.toThrow(/conflicting changes in semantic-layer\/conn-x\/fct_intakes\.yaml/);
 
     expect(mocks.gitService.squashMergeIntoMain).toHaveBeenCalled();
     // Cleanup got the conflict outcome + the paths.
@@ -335,29 +335,26 @@ describe('MemoryAgentService.ingest — session-branch orchestration', () => {
       conflictPaths: ['semantic-layer/conn-x/fct_intakes.yaml'],
     });
     expect(mocks.configService.enqueueCommitMessageJobForExternalCommit).not.toHaveBeenCalled();
-    expect(result.commitHash).toBeNull();
-    expect(result.actions).toEqual([]);
   });
 
-  it('crash path: post-loop step throws → cleanup(crash), commitHash=null', async () => {
+  it('crash path: post-loop step throws → cleanup(crash), rejects with the cause', async () => {
     const mocks = buildMocks();
-    // Force the cross-ref reconciler to throw, escaping into the outer try/catch and
-    // landing in the crash branch.
-    mocks.knowledgeSlRefsRepository.syncFromWiki.mockRejectedValue(new Error('db down'));
-    // squashMergeIntoMain shouldn't even be reached.
-    mocks.gitService.squashMergeIntoMain.mockRejectedValue(new Error('should not be called after crash'));
-    // Need a wiki action to trigger the cross-ref code path. Easiest: have the LLM mock
-    // not push actions, so syncFromWiki is never called and crash won't happen here.
-    // Instead, force the squash to throw.
-    mocks.knowledgeSlRefsRepository.syncFromWiki.mockResolvedValue({ inserted: 0, deleted: 0 });
     mocks.gitService.squashMergeIntoMain.mockRejectedValue(new Error('git crashed'));
-
     const svc = buildService(mocks);
 
-    const result = await svc.ingest(baseInput);
+    await expect(svc.ingest(baseInput)).rejects.toThrow(/Memory ingest failed: git crashed/);
 
     expect(mocks.sessionWorktreeService.cleanup).toHaveBeenCalledWith(expect.any(Object), 'crash', expect.any(Object));
-    expect(result.commitHash).toBeNull();
+  });
+
+  it('crash path: a failed LLM loop rejects instead of reporting an empty capture', async () => {
+    const mocks = buildMocks();
+    mocks.agentRunner.runLoop.mockResolvedValue({ stopReason: 'error', error: new Error('provider unreachable') });
+    const svc = buildService(mocks);
+
+    await expect(svc.ingest(baseInput)).rejects.toThrow(/Memory ingest failed: provider unreachable/);
+
+    expect(mocks.gitService.squashMergeIntoMain).not.toHaveBeenCalled();
   });
 });
 

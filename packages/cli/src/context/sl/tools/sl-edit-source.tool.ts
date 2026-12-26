@@ -59,6 +59,7 @@ If no source exists yet, use sl_write_source instead — this tool will reject t
 <when_to_use>
 - Adding/removing a measure on an existing source
 - Adding/updating a join relationship
+- Removing a wrong auto-detected join (add its "on" condition to "disable_joins:")
 - Updating column descriptions
 - Removing an obsolete source (set delete: true)
 - Consolidation: delete redundant sources, edit the surviving one
