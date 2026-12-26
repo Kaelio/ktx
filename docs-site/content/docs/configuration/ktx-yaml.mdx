@@ -455,9 +455,9 @@ llm:
     anthropic:
       api_key: env:ANTHROPIC_API_KEY
   models:
-    default: claude-sonnet-4-6
+    default: claude-sonnet-5-5
     triage: claude-haiku-4-5
-    candidateExtraction: claude-sonnet-4-6
+    candidateExtraction: claude-sonnet-5-5
     curator: claude-opus-4-7
     reconcile: claude-opus-4-7
     repair: claude-haiku-4-5
@@ -478,7 +478,7 @@ llm:
 | `provider.anthropic.base_url` | `string` | - | Override the Anthropic API base URL (proxy, self-hosted gateway). |
 | `provider.gateway.api_key` / `base_url` | `string` | - | Credentials for an AI Gateway provider. Required when `backend: gateway`. |
 | `provider.vertex.project` | `string` | - | Google Cloud project ID hosting the Vertex AI endpoint. |
-| `provider.vertex.location` | `string` | - | Vertex AI region (for example `us-east5`). Required when the `vertex` block is present. |
+| `provider.vertex.location` | `string` | - | Vertex AI location where the model is available. Use a region such as `europe-west1`, a multi-region (`eu` or `us`), or `global`. Required when the `vertex` block is present. |
 
 Use `codex` when local Codex authentication should power **ktx** LLM work:
 

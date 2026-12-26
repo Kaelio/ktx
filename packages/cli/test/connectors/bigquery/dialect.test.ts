@@ -17,6 +17,7 @@ describe('KtxBigQueryDialect', () => {
     expect(dialect.mapDataType('INT64')).toBe('BIGINT');
     expect(dialect.mapDataType('STRUCT')).toBe('JSON');
     expect(dialect.mapDataType('GEOGRAPHY')).toBe('GEOGRAPHY');
+    expect(dialect.mapDataType('bytes(16)')).toBe('VARBINARY');
     expect(dialect.mapToDimensionType('TIMESTAMP')).toBe('time');
     expect(dialect.mapToDimensionType('NUMERIC')).toBe('number');
     expect(dialect.mapToDimensionType('BOOL')).toBe('boolean');
@@ -27,13 +28,13 @@ describe('KtxBigQueryDialect', () => {
     expect(dialect.generateSampleQuery('`p`.`d`.`orders`', 5, ['id', 'status'])).toBe(
       'SELECT `id`, `status` FROM `p`.`d`.`orders` ORDER BY RAND() LIMIT 5',
     );
-    expect(dialect.generateColumnSampleQuery('`p`.`d`.`orders`', 'status', 10)).toBe(
-      "SELECT `status` FROM `p`.`d`.`orders` WHERE `status` IS NOT NULL AND TRIM(CAST(`status` AS STRING)) != '' ORDER BY RAND() LIMIT 10",
+    expect(dialect.generateColumnSampleQuery('`p`.`d`.`orders`', 'status', 10, 'STRING')).toBe(
+      "SELECT `status` FROM `p`.`d`.`orders` WHERE `status` IS NOT NULL AND TRIM(`status`) != '' ORDER BY RAND() LIMIT 10",
     );
     expect(dialect.generateCardinalitySampleQuery('`p`.`d`.`orders`', '`status`', 100)).toContain(
       'SELECT APPROX_COUNT_DISTINCT(val) AS cardinality',
     );
-    expect(dialect.generateDistinctValuesQuery('`p`.`d`.`orders`', '`status`', 20)).toContain(
+    expect(dialect.generateDistinctValuesQuery('`p`.`d`.`orders`', '`status`', 20, 'STRING')).toContain(
       'SELECT DISTINCT CAST(`status` AS STRING) AS val',
     );
   });

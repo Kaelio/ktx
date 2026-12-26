@@ -328,7 +328,7 @@ Use this to understand what data is available before querying through the semant
     }
 
     if (s.joins.length > 0) {
-      parts.push(`Joins: ${s.joins.map((j) => `→ ${j.to} (${j.relationship})`).join(', ')}`);
+      parts.push(`Joins: ${s.joins.map((j) => `→ ${j.to} (${j.relationship}) on ${j.on}`).join(', ')}`);
     }
 
     const publicCols = s.columns.filter((c) => c.visibility !== 'hidden');
