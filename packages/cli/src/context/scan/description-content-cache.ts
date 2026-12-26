@@ -126,6 +126,7 @@ export class ContentAddressedDescriptionCache implements KtxDescriptionCachePort
         driver: this.snapshot.driver,
         llmIdentity: this.llmIdentity,
         connectionName,
+        tables: this.snapshot.tables.map(tableContent),
       }),
     });
   }

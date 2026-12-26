@@ -711,7 +711,10 @@ export class KtxDescriptionGenerator {
       return { tableDescription: cachedTableDescription, columnDescriptions: descriptions };
     }
     const columnsToGenerate = input.table.columns.filter((column) => !cachedColumns.has(column.name));
-    const promptTable = columnsToGenerate.length > 0 ? { ...input.table, columns: columnsToGenerate } : input.table;
+    const promptTable =
+      cachedTableDescription && columnsToGenerate.length > 0
+        ? { ...input.table, columns: columnsToGenerate }
+        : input.table;
     let sampleData: KtxTableSampleResult | null = null;
     let fallbackReason: 'capability_missing' | 'sampling_failed' | 'empty_sample' | null = null;
     if (!input.connector.sampleTable) {

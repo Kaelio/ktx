@@ -150,6 +150,23 @@ describe('ContentAddressedDescriptionCache', () => {
     });
     expect(changedModel.buildTableKey(tableRef('orders'))).not.toBe(tableKey);
     expect(changedModel.buildColumnKey(tableRef('orders'), 'status')).not.toBe(columnKey);
+
+    const connectionKey = cache.buildConnectionKey('Warehouse');
+    expect(changedColumn.buildConnectionKey('Warehouse')).not.toBe(connectionKey);
+    const expandedSnapshot = snapshot();
+    expandedSnapshot.tables.push({
+      catalog: null,
+      db: 'public',
+      name: 'customers',
+      kind: 'table',
+      comment: 'Customers',
+      estimatedRows: 1,
+      foreignKeys: [],
+      columns: [],
+    });
+    expect(createCache(memoryContentCache(), { snapshot: expandedSnapshot }).buildConnectionKey('Warehouse')).not.toBe(
+      connectionKey,
+    );
   });
 
   it('reuses descriptions across table-set changes but not after a column change', async () => {
@@ -244,6 +261,85 @@ describe('batched description cache', () => {
     });
     expect(generateObject).toHaveBeenCalledTimes(1);
     expect(connector.sampleTable).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps all columns in the prompt when the table description is uncached', async () => {
+    const backend = memoryContentCache();
+    const generateObject = vi
+      .fn()
+      .mockResolvedValueOnce({
+        tableDescription: 'Customer orders',
+        columns: [
+          { name: 'status', description: 'Order status' },
+          { name: 'amount', description: 'Order total' },
+        ],
+      })
+      .mockResolvedValueOnce({
+        tableDescription: 'Customer orders with currency',
+        columns: [
+          { name: 'status', description: 'Order status' },
+          { name: 'amount', description: 'Order total' },
+          { name: 'currency', description: 'Currency code' },
+        ],
+      });
+    const llmRuntime = {
+      generateObject,
+      generateText: vi.fn(),
+      runAgentLoop: vi.fn(),
+      subprocessForkSpec: () => null,
+    } as never;
+    const settings = { columnMaxWords: 12, tableMaxWords: 18, dataSourceMaxWords: 24 };
+    const initialInput = {
+      connectionId: 'warehouse',
+      connector: createConnector(),
+      context: { runId: 'run-1' },
+      dataSourceType: 'postgres',
+      supportsNestedAnalysis: false,
+      table: {
+        catalog: null,
+        db: 'public',
+        name: 'orders',
+        columns: [
+          { name: 'status', type: 'text' },
+          { name: 'amount', type: 'numeric' },
+        ],
+      },
+    };
+    await new KtxDescriptionGenerator({ llmRuntime, cache: createCache(backend), settings })
+      .generateBatchedTableDescriptions(initialInput);
+
+    const changedSnapshot = snapshot();
+    changedSnapshot.tables[0].columns.push({
+      name: 'currency',
+      nativeType: 'text',
+      normalizedType: 'text',
+      dimensionType: 'string',
+      nullable: false,
+      primaryKey: false,
+      comment: 'Currency code',
+    });
+    const changedCache = createCache(backend, { snapshot: changedSnapshot });
+    const updated = await new KtxDescriptionGenerator({ llmRuntime, cache: changedCache, settings })
+      .generateBatchedTableDescriptions({
+        ...initialInput,
+        context: { runId: 'run-2' },
+        table: {
+          ...initialInput.table,
+          columns: [...initialInput.table.columns, { name: 'currency', type: 'text' }],
+        },
+      });
+
+    expect(generateObject).toHaveBeenCalledTimes(2);
+    const secondPrompt = String((generateObject.mock.calls[1][0] as { prompt: string }).prompt);
+    expect(secondPrompt).toContain('- status');
+    expect(secondPrompt).toContain('- amount');
+    expect(secondPrompt).toContain('- currency');
+    expect(updated.tableDescription).toBe('Customer orders with currency');
+    expect(Object.fromEntries(updated.columnDescriptions)).toEqual({
+      status: 'Order status',
+      amount: 'Order total',
+      currency: 'Currency code',
+    });
   });
 
   it('reuses descriptions when an unrelated table is added to the scan', async () => {
