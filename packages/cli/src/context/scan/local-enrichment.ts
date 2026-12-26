@@ -1,7 +1,9 @@
 import pLimit from 'p-limit';
+import type { ContentResultCache } from '../cache/content-result-cache.js';
 import type { KtxLlmRuntimePort } from '../../context/llm/runtime-port.js';
 import { getSqlDialectForDriver } from '../connections/dialects.js';
 import { buildDefaultKtxProjectConfig, type KtxScanRelationshipConfig } from '../project/config.js';
+import { ContentAddressedDescriptionCache } from './description-content-cache.js';
 import { KtxDescriptionGenerator } from './description-generation.js';
 import { buildKtxColumnEmbeddingText } from './embedding-text.js';
 import {
@@ -80,6 +82,8 @@ export interface KtxLocalScanEnrichmentInput {
   context: KtxScanContext;
   providers: KtxLocalScanEnrichmentProviders | null;
   stateStore?: KtxScanEnrichmentStateStore | null;
+  /** Content-addressed cache for generated table and column descriptions. */
+  descriptionCache?: ContentResultCache | null;
   /**
    * Durable per-batch resume record for the descriptions stage. When present, an
    * interrupted descriptions stage resumes by re-enriching only the tables not
@@ -352,13 +356,27 @@ async function generateDescriptions(input: {
   context: KtxScanContext;
   providers: KtxLocalScanEnrichmentProviders;
   inputHash: string;
+  descriptionCache?: ContentResultCache | null;
+  llmIdentity: KtxScanLlmIdentity;
+  now: () => Date;
   resumeStore?: KtxScanDescriptionResumeStore | null;
   progress?: KtxProgressPort;
   warnings?: KtxScanWarning[];
 }): Promise<KtxLocalScanEnrichmentResult['descriptionUpdates']> {
   const warningSink = input.warnings;
+  const descriptionCache = input.descriptionCache
+    ? new ContentAddressedDescriptionCache({
+        cache: input.descriptionCache,
+        snapshot: input.snapshot,
+        llmIdentity: input.llmIdentity,
+        connectionId: input.snapshot.connectionId,
+        runId: input.context.runId,
+        now: input.now,
+      })
+    : null;
   const generator = new KtxDescriptionGenerator({
     llmRuntime: input.providers.llmRuntime,
+    ...(descriptionCache ? { cache: descriptionCache } : {}),
     ...(input.context.logger ? { logger: input.context.logger } : {}),
     ...(warningSink
       ? {
@@ -756,6 +774,9 @@ export async function runLocalScanEnrichment(
             context: input.context,
             providers,
             inputHash: descriptionsHash,
+            descriptionCache: input.descriptionCache,
+            llmIdentity,
+            now,
             resumeStore: input.descriptionResumeStore,
             progress: descriptionProgress,
             warnings,

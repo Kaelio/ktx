@@ -534,6 +534,7 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
         },
         providers: enrichmentProviders,
         stateStore: enrichmentStateStore,
+        descriptionCache: enrichmentStateStore?.contentCache ?? null,
         descriptionResumeStore: options.dryRun
           ? null
           : createKtxScanDescriptionResumeStore({

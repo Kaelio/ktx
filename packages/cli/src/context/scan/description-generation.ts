@@ -695,6 +695,26 @@ export class KtxDescriptionGenerator {
     input: KtxGenerateBatchedTableDescriptionsInput,
   ): Promise<KtxBatchedTableDescriptionsResult> {
     const tableRef = toTableRef(input.table);
+    const tableCacheKey = this.cache?.buildTableKey(tableRef);
+    const cachedTableDescription = tableCacheKey ? await this.cache?.get(tableCacheKey) : null;
+    const descriptions = new Map<string, string | null>();
+    const cachedColumns = new Set<string>();
+    for (const column of input.table.columns) {
+      const columnCacheKey = this.cache?.buildColumnKey(tableRef, column.name);
+      const cached = columnCacheKey ? await this.cache?.get(columnCacheKey) : null;
+      if (cached) {
+        descriptions.set(column.name, cached);
+        cachedColumns.add(column.name);
+      }
+    }
+    if (cachedTableDescription && cachedColumns.size === input.table.columns.length) {
+      return { tableDescription: cachedTableDescription, columnDescriptions: descriptions };
+    }
+    const columnsToGenerate = input.table.columns.filter((column) => !cachedColumns.has(column.name));
+    const promptTable =
+      cachedTableDescription && columnsToGenerate.length > 0
+        ? { ...input.table, columns: columnsToGenerate }
+        : input.table;
     let sampleData: KtxTableSampleResult | null = null;
     let fallbackReason: 'capability_missing' | 'sampling_failed' | 'empty_sample' | null = null;
     if (!input.connector.sampleTable) {
@@ -762,8 +782,7 @@ export class KtxDescriptionGenerator {
     }
 
     const sampleValues = sampleValuesByColumn(input.table.columns, sampleData);
-    const descriptions = new Map<string, string | null>();
-    let tableDescription: string | null = null;
+    let tableDescription: string | null = cachedTableDescription ?? null;
     let structuredGenerationSucceeded = false;
 
     // Bound + retry the per-table enrichment LLM call. A transient backend error
@@ -783,7 +802,7 @@ export class KtxDescriptionGenerator {
 
     try {
       const prompt = batchedPrompt({
-        table: input.table,
+        table: promptTable,
         sampleData,
         dataSourceType: input.dataSourceType,
         tableMaxWords: this.settings.tableMaxWords,
@@ -791,8 +810,8 @@ export class KtxDescriptionGenerator {
       });
       llmStartedAt = Date.now();
       this.logger?.info(
-        `[enrich] llm:start table=${input.table.name} cols=${input.table.columns.length} promptChars=${prompt.user.length} timeoutMs=${enrichTimeoutMs} attempts=${enrichAttempts}`,
-        { connectorId: input.connector.id, table: input.table.name, columns: input.table.columns.length },
+        `[enrich] llm:start table=${input.table.name} cols=${promptTable.columns.length} promptChars=${prompt.user.length} timeoutMs=${enrichTimeoutMs} attempts=${enrichAttempts}`,
+        { connectorId: input.connector.id, table: input.table.name, columns: promptTable.columns.length },
       );
       // Subprocess backends (codex/claude-code) own an SDK child that ignores the
       // in-process abort, so each attempt runs behind a tree-killable boundary;
@@ -876,13 +895,27 @@ export class KtxDescriptionGenerator {
         table: input.table.name,
       });
       structuredGenerationSucceeded = true;
-      tableDescription = generated.tableDescription.trim() || null;
+      if (!cachedTableDescription) {
+        tableDescription = generated.tableDescription.trim() || null;
+        if (tableDescription && tableCacheKey) {
+          await this.cache?.set(tableCacheKey, tableDescription);
+        }
+      }
       const generatedColumns = new Map(
         generated.columns.map((column) => [column.name.toLowerCase(), column.description.trim() || null]),
       );
-      for (const column of input.table.columns) {
+      for (const column of promptTable.columns) {
+        if (cachedColumns.has(column.name)) {
+          continue;
+        }
         const description = generatedColumns.get(column.name.toLowerCase()) ?? null;
         descriptions.set(column.name, description);
+        if (description) {
+          const columnCacheKey = this.cache?.buildColumnKey(tableRef, column.name);
+          if (columnCacheKey) {
+            await this.cache?.set(columnCacheKey, description);
+          }
+        }
       }
       if (tableDescription && fallbackReason !== null) {
         this.onWarning?.({
@@ -918,7 +951,9 @@ export class KtxDescriptionGenerator {
 
     if (!structuredGenerationSucceeded) {
       for (const column of input.table.columns) {
-        descriptions.set(column.name, null);
+        if (!descriptions.has(column.name)) {
+          descriptions.set(column.name, null);
+        }
       }
       return { tableDescription, columnDescriptions: descriptions };
     }
@@ -936,6 +971,12 @@ export class KtxDescriptionGenerator {
         supportsNestedAnalysis: input.supportsNestedAnalysis,
       });
       descriptions.set(column.name, fallback);
+      if (fallback) {
+        const columnCacheKey = this.cache?.buildColumnKey(tableRef, column.name);
+        if (columnCacheKey) {
+          await this.cache?.set(columnCacheKey, fallback);
+        }
+      }
     }
 
     return { tableDescription, columnDescriptions: descriptions };
