@@ -172,6 +172,20 @@ describe('KtxDuckDbScanConnector', () => {
     await c.cleanup();
   });
 
+  it('returns DECIMAL values as exact strings in read-only results', async () => {
+    const c = connector();
+    const result = await c.executeReadOnly(
+      {
+        connectionId: 'warehouse',
+        sql: 'SELECT CAST(12.30 AS DECIMAL(10, 2)) AS amount, CAST(1234567890123456.78 AS DECIMAL(20, 2)) AS large',
+        maxRows: 10,
+      },
+      { runId: 't' },
+    );
+    expect(result.rows).toEqual([['12.30', '1234567890123456.78']]);
+    await c.cleanup();
+  });
+
   it('rejects non-read-only SQL', async () => {
     const c = connector();
     await expect(

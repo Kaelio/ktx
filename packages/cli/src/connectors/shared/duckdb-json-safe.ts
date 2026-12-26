@@ -1,3 +1,5 @@
+import { DuckDBDecimalValue } from '@duckdb/node-api';
+
 const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
@@ -9,6 +11,19 @@ export function jsonSafeBigint(value: bigint): number | string {
   return value >= MIN_SAFE_BIGINT && value <= MAX_SAFE_BIGINT ? Number(value) : value.toString();
 }
 
+// DuckDB returns DECIMAL columns as DuckDBDecimalValue objects whose `value` is
+// itself a bigint, so JSON serialization fails unless the cell is converted first.
+// toString renders the exact decimal string without floating-point rounding.
+function jsonSafeCell(cell: unknown): unknown {
+  if (typeof cell === 'bigint') {
+    return jsonSafeBigint(cell);
+  }
+  if (cell instanceof DuckDBDecimalValue) {
+    return cell.toString();
+  }
+  return cell;
+}
+
 export function toJsonSafeRows(rows: unknown[][]): unknown[][] {
-  return rows.map((row) => row.map((cell) => (typeof cell === 'bigint' ? jsonSafeBigint(cell) : cell)));
+  return rows.map((row) => row.map(jsonSafeCell));
 }
