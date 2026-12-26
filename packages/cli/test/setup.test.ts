@@ -10,6 +10,10 @@ import { localFakeBundleReport, persistLocalBundleReport } from './ingest.test-u
 import { beginCommandSpan, completeCommandSpan, resetCommandSpan } from '../src/telemetry/command-hook.js';
 import { contextBuildCommands, writeKtxSetupContextState } from '../src/setup-context.js';
 import { runDemoTour } from '../src/setup-demo-tour.js';
+import { runKtxCli } from '../src/index.js';
+import { classifyKtxSetupCompletion } from '../src/setup-ready-menu.js';
+import type { KtxLlmConfig } from '../src/llm/types.js';
+import { loadKtxProject } from '../src/context/project/project.js';
 import {
   formatKtxSetupCompletionSummary,
   formatKtxSetupStatus,
@@ -1369,6 +1373,47 @@ describe('setup status', () => {
     );
   });
 
+  it.each([
+    { flags: ['--vertex-model', 'new-model', '--vertex-location', 'eu'], model: 'new-model' },
+    { flags: ['--vertex-location', 'eu'], model: 'saved-model' },
+  ])('applies explicit Vertex flags before resuming context setup ($model)', async ({ flags, model }) => {
+    vi.stubEnv('CUSTOMER_PROJECT', 'customer');
+    vi.stubEnv('GOOGLE_VERTEX_PROJECT', 'sandbox');
+    await writeFile(join(tempDir, 'ktx.yaml'), [
+      'setup: {database_connection_ids: [warehouse]}',
+      'connections: {warehouse: {driver: postgres, url: "env:DATABASE_URL"}}',
+      'llm:',
+      '  provider: {backend: vertex, vertex: {project: "env:CUSTOMER_PROJECT", location: global}}',
+      '  models: {default: saved-model}',
+      'ingest: {embeddings: {backend: openai, model: text-embedding-3-small, dimensions: 1536}}',
+    ].join('\n'));
+    await writeKtxSetupState(tempDir, { completed_steps: ['project', 'llm', 'embeddings', 'databases', 'sources', 'runtime'] });
+    expect(classifyKtxSetupCompletion(await readKtxSetupStatus(tempDir))).toBe('needs-context');
+    const healthCheck = vi.fn(async (_config: KtxLlmConfig) => ({ ok: true as const }));
+
+    await expect(runKtxCli(
+      ['--project-dir', tempDir, 'setup', ...flags, '--skip-embeddings', '--skip-databases', '--skip-sources', '--skip-agents'],
+      makeIo(true).io,
+      {
+        setup: (args, io) => runKtxSetup(args, io, {
+          modelDeps: {
+            healthCheck,
+            prompts: { select: vi.fn(), autocomplete: vi.fn(), text: async () => '', password: vi.fn(), cancel: vi.fn() },
+          },
+          context: async () => ({ status: 'skipped', projectDir: tempDir }),
+          runtime: async () => runtimeReady(tempDir),
+        }),
+      },
+    )).resolves.toBe(0);
+
+    expect(healthCheck.mock.calls.map(([config]) => [config.vertex, config.modelSlots])).toEqual([
+      [{ project: 'customer', location: 'eu' }, { default: model }],
+    ]);
+    const { config } = await loadKtxProject({ projectDir: tempDir });
+    expect(config.llm.provider.vertex).toEqual({ project: 'env:CUSTOMER_PROJECT', location: 'eu' });
+    expect(config.llm.models).toEqual({ default: model });
+  });
+
   it('passes Vertex AI model setup args after project selection succeeds', async () => {
     const testIo = makeIo();
     const model = vi.fn(async () => ({ status: 'ready' as const, projectDir: tempDir }));
@@ -1387,6 +1432,7 @@ describe('setup status', () => {
           llmBackend: 'vertex',
           vertexProject: 'local-gcp-project',
           vertexLocation: 'us-east5',
+          vertexModel: 'claude-opus-4-1@20250805',
           skipLlm: false,
           skipEmbeddings: true,
           databaseSchemas: [],
@@ -1405,6 +1451,7 @@ describe('setup status', () => {
         llmBackend: 'vertex',
         vertexProject: 'local-gcp-project',
         vertexLocation: 'us-east5',
+        vertexModel: 'claude-opus-4-1@20250805',
         skipLlm: false,
       }),
       testIo.io,
