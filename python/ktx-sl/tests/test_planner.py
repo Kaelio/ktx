@@ -1627,3 +1627,231 @@ class TestSourcelessAggregates:
         assert "orders" in err_msg
         assert "count(customers.id)" in err_msg
         assert "count(orders.id)" in err_msg
+
+    def test_count_star_inferred_from_filter_only(self, planner):
+        query = SemanticQuery(
+            measures=["count(*)"],
+            filters=["orders.status = 'completed'"],
+        )
+        plan = planner.plan(query)
+        assert plan.sources_used == ["orders"]
+        assert len(plan.measures) == 1
+        assert plan.measures[0].source_name == "orders"
+        assert "count" in plan.measures[0].expr.lower()
+        assert plan.where_filters == ["orders.status = 'completed'"]
+
+    def test_count_one_inferred_from_filter_only(self, planner):
+        query = SemanticQuery(
+            measures=["count(1)"],
+            filters=["orders.status = 'completed'"],
+        )
+        plan = planner.plan(query)
+        assert plan.sources_used == ["orders"]
+        assert len(plan.measures) == 1
+        assert plan.measures[0].source_name == "orders"
+        assert "count" in plan.measures[0].expr.lower()
+
+    def test_bare_column_aggregate_inferred_from_filter_only(self, planner):
+        query = SemanticQuery(
+            measures=["sum(amount)"],
+            filters=["orders.status = 'completed'"],
+        )
+        plan = planner.plan(query)
+        assert plan.sources_used == ["orders"]
+        assert len(plan.measures) == 1
+        assert plan.measures[0].source_name == "orders"
+        assert "orders.amount" in plan.measures[0].expr.lower()
+
+    def test_dict_measure_inferred_from_filter_only(self, planner):
+        query = SemanticQuery(
+            measures=[{"expr": "sum(amount)", "name": "total_amount"}],
+            filters=["orders.status = 'completed'"],
+        )
+        plan = planner.plan(query)
+        assert plan.sources_used == ["orders"]
+        assert len(plan.measures) == 1
+        assert plan.measures[0].source_name == "orders"
+        assert "orders.amount" in plan.measures[0].expr.lower()
+
+    def test_multiple_filters_same_source(self, planner):
+        query = SemanticQuery(
+            measures=["count(*)"],
+            filters=["orders.status = 'completed'", "orders.amount > 100"],
+        )
+        plan = planner.plan(query)
+        assert plan.sources_used == ["orders"]
+        assert len(plan.measures) == 1
+        assert plan.measures[0].source_name == "orders"
+
+    def test_filter_combined_with_dimension_same_source(self, planner):
+        query = SemanticQuery(
+            measures=["count(*)"],
+            dimensions=["orders.status"],
+            filters=["orders.amount > 100"],
+        )
+        plan = planner.plan(query)
+        assert plan.sources_used == ["orders"]
+        assert plan.measures[0].source_name == "orders"
+
+    def test_filter_combined_with_dimension_different_source_is_ambiguous(
+        self, planner
+    ):
+        query = SemanticQuery(
+            measures=["count(*)"],
+            dimensions=["orders.status"],
+            filters=["customers.segment = 'Enterprise'"],
+        )
+        with pytest.raises(ValueError) as exc:
+            planner.plan(query)
+        err_msg = str(exc.value).lower()
+        assert "ambiguous" in err_msg
+        assert "customers" in err_msg
+        assert "orders" in err_msg
+
+    def test_filter_combined_with_explicit_measure_same_source(self, planner):
+        query = SemanticQuery(
+            measures=["count(*)", "sum(orders.amount)"],
+            filters=["orders.status = 'completed'"],
+        )
+        plan = planner.plan(query)
+        assert plan.sources_used == ["orders"]
+        assert all(m.source_name == "orders" for m in plan.measures)
+
+    def test_filter_combined_with_explicit_measure_different_source_is_ambiguous(
+        self, planner
+    ):
+        query = SemanticQuery(
+            measures=["count(*)", "sum(orders.amount)"],
+            filters=["customers.segment = 'Enterprise'"],
+        )
+        with pytest.raises(ValueError) as exc:
+            planner.plan(query)
+        err_msg = str(exc.value).lower()
+        assert "ambiguous" in err_msg
+        assert "customers" in err_msg
+        assert "orders" in err_msg
+
+    def test_multiple_filter_sources_are_ambiguous(self, planner):
+        query = SemanticQuery(
+            measures=["count(*)"],
+            filters=[
+                "orders.status = 'completed'",
+                "customers.segment = 'Enterprise'",
+            ],
+        )
+        with pytest.raises(ValueError) as exc:
+            planner.plan(query)
+        err_msg = str(exc.value).lower()
+        assert "ambiguous" in err_msg
+        assert "customers" in err_msg
+        assert "orders" in err_msg
+
+    def test_no_inferable_source_with_unqualified_or_empty_filters(self, planner):
+        for filters in [[""], ["   "], ["1 = 1"], ["status = 'completed'"]]:
+            with pytest.raises(ValueError, match="does not reference any source"):
+                planner.plan(SemanticQuery(measures=["count(*)"], filters=filters))
+
+    def test_dotted_string_literal_in_filter_not_inferred_as_source(self, planner):
+        query = SemanticQuery(
+            measures=["count(*)"],
+            filters=["orders.status = 'customers.vip'"],
+        )
+        plan = planner.plan(query)
+        assert plan.sources_used == ["orders"]
+        assert plan.measures[0].source_name == "orders"
+
+    def test_aliased_source_inferred_from_filter(self):
+        from conftest import assert_valid_sql
+
+        sources = {
+            "orders": SourceDefinition(
+                name="orders",
+                table="public.orders",
+                grain=["id"],
+                columns=[
+                    SourceColumn(name="id", type="number"),
+                    SourceColumn(name="billing_customer_id", type="number"),
+                    SourceColumn(name="amount", type="number"),
+                ],
+                joins=[
+                    JoinDeclaration(
+                        to="customers",
+                        on="billing_customer_id = customers.id",
+                        relationship="many_to_one",
+                        alias="billing_customer",
+                    )
+                ],
+            ),
+            "customers": SourceDefinition(
+                name="customers",
+                table="public.customers",
+                grain=["id"],
+                columns=[
+                    SourceColumn(name="id", type="number"),
+                    SourceColumn(name="name", type="string"),
+                ],
+            ),
+        }
+        engine = SemanticEngine.from_sources(sources)
+        result = engine.query(
+            {
+                "measures": ["count(*)"],
+                "filters": ["billing_customer.name = 'Acme'"],
+            }
+        )
+        assert_valid_sql(result.sql)
+        assert result.resolved_plan.sources_used == ["billing_customer"]
+        assert result.resolved_plan.measures[0].source_name == "billing_customer"
+
+    def test_filter_on_o2m_with_dimension_and_sourceless_measure_is_ambiguous(
+        self, planner
+    ):
+        query = SemanticQuery(
+            measures=["count(*)"],
+            dimensions=["customers.segment"],
+            filters=["orders.status = 'completed'"],
+        )
+        with pytest.raises(ValueError) as exc:
+            planner.plan(query)
+        err_msg = str(exc.value).lower()
+        assert "ambiguous" in err_msg
+        assert "customers" in err_msg
+        assert "orders" in err_msg
+
+    def test_filter_fanout_regression_with_explicit_measure(self, planner):
+        query = SemanticQuery(
+            measures=["sum(orders.amount)"],
+            dimensions=["orders.status"],
+            filters=["products.category = 'Electronics'"],
+        )
+        with pytest.raises(ValueError, match="one_to_many join"):
+            planner.plan(query)
+
+
+class TestQualifyBareColumns:
+    def test_qualifies_bare_column_in_aggregate(self, planner):
+        result = planner._qualify_bare_columns("sum(amount)", "orders")
+        assert result.lower() == "sum(orders.amount)"
+
+    def test_preserves_star_and_already_qualified_columns(self, planner):
+        assert planner._qualify_bare_columns("count(*)", "orders").lower() == "count(*)"
+        assert (
+            planner._qualify_bare_columns("sum(orders.amount)", "orders").lower()
+            == "sum(orders.amount)"
+        )
+
+    def test_parse_error_falls_back_to_original_expr(self, planner):
+        expr = "sum(amount"
+        assert planner._qualify_bare_columns(expr, "orders") == expr
+
+    def test_token_error_falls_back_to_original_expr(self, planner):
+        expr = "sum('unclosed)"
+        assert planner._qualify_bare_columns(expr, "orders") == expr
+
+    def test_unexpected_exception_propagates(self, planner, monkeypatch):
+        def boom(*args, **kwargs):
+            raise RuntimeError("unexpected failure")
+
+        monkeypatch.setattr("semantic_layer.planner.sqlglot.parse_one", boom)
+        with pytest.raises(RuntimeError, match="unexpected failure"):
+            planner._qualify_bare_columns("sum(amount)", "orders")

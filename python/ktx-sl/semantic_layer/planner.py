@@ -6,6 +6,7 @@ from collections import Counter
 
 import sqlglot
 from sqlglot import exp
+from sqlglot.errors import ParseError, TokenError
 
 from semantic_layer.graph import JoinGraph
 from semantic_layer.models import (
@@ -60,7 +61,7 @@ class QueryPlanner:
         dimensions = self._resolve_dimensions(query.dimensions)
 
         # 2. Resolve measures (parse, look up pre-defined, classify)
-        raw_measures = self._resolve_measures(query.measures, dimensions)
+        raw_measures = self._resolve_measures(query.measures, dimensions, query.filters)
 
         if query.predefined_measures_only:
             self._reject_composed_measures(raw_measures)
@@ -216,6 +217,7 @@ class QueryPlanner:
         self,
         raw: list[str | dict],
         dimensions: list[QueryDimension],
+        filters: list[str] | None = None,
     ) -> list[ResolvedMeasure]:
         measures: list[ResolvedMeasure] = []
         # Collect all named measures for dependency detection
@@ -225,7 +227,7 @@ class QueryPlanner:
                 named.add(m["name"])
         colliding_predefined_names = self._collect_colliding_predefined_names(raw)
 
-        # Collect candidate sources from dimensions and other measures in the query
+        # Collect candidate sources from dimensions, other measures, and filters
         candidate_sources: set[str] = set()
         for d in dimensions:
             candidate_sources.update(self.parser.extract_source_refs(d.field))
@@ -236,6 +238,10 @@ class QueryPlanner:
                     m, colliding_predefined_names, named
                 )
             )
+
+        for f in filters or ():
+            if f and f.strip():
+                candidate_sources.update(self.parser.extract_source_refs(f))
 
         for m in raw:
             if isinstance(m, str):
@@ -827,7 +833,7 @@ class QueryPlanner:
 
             transformed = tree.transform(_qualify)
             return transformed.expressions[0].sql(dialect=self.dialect)
-        except Exception as e:
+        except (ParseError, TokenError) as e:
             logger.debug(
                 "Failed to qualify bare columns in expression '%s' for source '%s': %s",
                 expr,
