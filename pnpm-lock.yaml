@@ -294,14 +294,14 @@ importers:
   packages/cli:
     dependencies:
       '@ai-sdk/anthropic':
-        specifier: 4.0.125
-        version: 4.0.125(zod@4.6.7)
+        specifier: 4.0.127
+        version: 4.0.127(zod@4.6.7)
       '@ai-sdk/devtools':
         specifier: 1.0.109
         version: 1.0.109(zod@4.6.7)
       '@ai-sdk/google-vertex':
-        specifier: ^5.0.169
-        version: 5.0.169(supports-color@7.2.0)(zod@4.6.7)
+        specifier: ^5.0.171
+        version: 5.0.171(supports-color@7.2.0)(zod@4.6.7)
       '@anthropic-ai/claude-agent-sdk':
         specifier: 0.3.353
         version: 0.3.353(@anthropic-ai/sdk@1.23.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(supports-color@7.2.0)(zod@4.6.7))(zod@4.6.7)
@@ -477,8 +477,8 @@ packages:
   '@actions/io@3.0.2':
     resolution: {integrity: sha512-nRBchcMM+QK1pdjO7/idu86rbJI5YHUKCvKs0KxnSYbVe3F51UfGxuZX4Qy/fWlp6l7gWFwIkrOzN+oUK03kfw==}
 
-  '@ai-sdk/anthropic@4.0.125':
-    resolution: {integrity: sha512-MfGkL2sMb5poZo0ih4/mEGmOL3B6mDG0NsE9RyKaE3CysPRaNs1k3dD3wFOTwGApSKHonM3sLQgBWUSTLriAjw==}
+  '@ai-sdk/anthropic@4.0.127':
+    resolution: {integrity: sha512-xo74LjBLk4HirzCS8GmQSqngZv8+CXQ9MEsYVFlfAFew2y8PQhFnmNdmtSDC+ehcxWWMBj2l41c5lsy+c5GSdg==}
     engines: {node: '>=22'}
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
@@ -494,26 +494,32 @@ packages:
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
 
-  '@ai-sdk/google-vertex@5.0.169':
-    resolution: {integrity: sha512-PJkGpFXoRVWRREwn2qrxYLj54b/v1ZOb3PSDO9Nz/VQKg/19oEEwFvMyWoqk9JxarxkBUU9RjQIQBfVpgdtumQ==}
+  '@ai-sdk/google-vertex@5.0.171':
+    resolution: {integrity: sha512-atMQKeKsYgoYEeH/ViVIbBX58umoKMlg+7sSWOy5aBnL+9wTufmM9v8k+eUddUP1ddzoL60imc+B98j1o9ttbw==}
     engines: {node: '>=22'}
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
 
-  '@ai-sdk/google@4.0.146':
-    resolution: {integrity: sha512-h22lj7+8QzFM7HJFYUO1BzrhEWx7CPtKdbVystC/7LNEx9tEiUujo/RI3nXCvDmK+8GPewXUfedJxMcMSJgqmA==}
+  '@ai-sdk/google@4.0.148':
+    resolution: {integrity: sha512-rLtYY2acOT7MkSGSV0MVQvNtwd/aPhb6NFs7lCP3Qx3ojq4nYTdt2VJ1TLk5EwWpuVUhoXnRwpkOVDa4SOHDTg==}
     engines: {node: '>=22'}
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
 
-  '@ai-sdk/openai-compatible@3.0.109':
-    resolution: {integrity: sha512-mU9jaxRbq1NYT077a7jiOVl4/OR78X0j45xFFy0lJtCfQTj/ijW6yZxq9L55uSurWBAIAJq19WZjFACiR2Zn0g==}
+  '@ai-sdk/openai-compatible@3.0.111':
+    resolution: {integrity: sha512-5VyBdjLO/aXru/p0n9HOFM8l8n9dbAQeLkL+9a2XDDbBLu+WF3AAmasakmuKcrbE6CJEsE16pG3AXC//B/WNLw==}
     engines: {node: '>=22'}
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
 
   '@ai-sdk/provider-utils@5.0.96':
     resolution: {integrity: sha512-/Yj9xAWB2n/hC5PGYnQZJwahxo0Q5/oTbyX59AC8bscProOFbJ9flhFHHy0iaY/bWifKSziaeZYeimqn0EY5Rg==}
+    engines: {node: '>=22'}
+    peerDependencies:
+      zod: ^3.25.76 || ^4.1.8
+
+  '@ai-sdk/provider-utils@5.0.98':
+    resolution: {integrity: sha512-p2vDkPKt9n/8OuP7LNnZWuNHKADkmEvkCZC0mZStFFduf4wdiAzKjBEogJfzYRzHQeLnmJVM5sV8Gn7ln/O1dw==}
     engines: {node: '>=22'}
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
@@ -5902,10 +5908,10 @@ snapshots:
 
   '@actions/io@3.0.2': {}
 
-  '@ai-sdk/anthropic@4.0.125(zod@4.6.7)':
+  '@ai-sdk/anthropic@4.0.127(zod@4.6.7)':
     dependencies:
       '@ai-sdk/provider': 4.0.43
-      '@ai-sdk/provider-utils': 5.0.96(zod@4.6.7)
+      '@ai-sdk/provider-utils': 5.0.98(zod@4.6.7)
       zod: 4.6.7
 
   '@ai-sdk/devtools@1.0.109(zod@4.6.7)':
@@ -5925,31 +5931,39 @@ snapshots:
       '@vercel/oidc': 6.0.4
       zod: 4.6.7
 
-  '@ai-sdk/google-vertex@5.0.169(supports-color@7.2.0)(zod@4.6.7)':
+  '@ai-sdk/google-vertex@5.0.171(supports-color@7.2.0)(zod@4.6.7)':
     dependencies:
-      '@ai-sdk/anthropic': 4.0.125(zod@4.6.7)
-      '@ai-sdk/google': 4.0.146(zod@4.6.7)
-      '@ai-sdk/openai-compatible': 3.0.109(zod@4.6.7)
+      '@ai-sdk/anthropic': 4.0.127(zod@4.6.7)
+      '@ai-sdk/google': 4.0.148(zod@4.6.7)
+      '@ai-sdk/openai-compatible': 3.0.111(zod@4.6.7)
       '@ai-sdk/provider': 4.0.43
-      '@ai-sdk/provider-utils': 5.0.96(zod@4.6.7)
+      '@ai-sdk/provider-utils': 5.0.98(zod@4.6.7)
       google-auth-library: 11.4.1(supports-color@7.2.0)
       zod: 4.6.7
     transitivePeerDependencies:
       - supports-color
 
-  '@ai-sdk/google@4.0.146(zod@4.6.7)':
+  '@ai-sdk/google@4.0.148(zod@4.6.7)':
     dependencies:
       '@ai-sdk/provider': 4.0.43
-      '@ai-sdk/provider-utils': 5.0.96(zod@4.6.7)
+      '@ai-sdk/provider-utils': 5.0.98(zod@4.6.7)
       zod: 4.6.7
 
-  '@ai-sdk/openai-compatible@3.0.109(zod@4.6.7)':
+  '@ai-sdk/openai-compatible@3.0.111(zod@4.6.7)':
     dependencies:
       '@ai-sdk/provider': 4.0.43
-      '@ai-sdk/provider-utils': 5.0.96(zod@4.6.7)
+      '@ai-sdk/provider-utils': 5.0.98(zod@4.6.7)
       zod: 4.6.7
 
   '@ai-sdk/provider-utils@5.0.96(zod@4.6.7)':
+    dependencies:
+      '@ai-sdk/provider': 4.0.43
+      '@standard-schema/spec': 1.1.0
+      '@workflow/serde': 4.1.0
+      eventsource-parser: 3.1.1
+      zod: 4.6.7
+
+  '@ai-sdk/provider-utils@5.0.98(zod@4.6.7)':
     dependencies:
       '@ai-sdk/provider': 4.0.43
       '@standard-schema/spec': 1.1.0
