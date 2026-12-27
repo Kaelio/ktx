@@ -67,14 +67,16 @@ prompts.
 | `--anthropic-api-key-file <path>` | File containing the Anthropic API key |
 | `--vertex-project <project>` | Vertex AI project ID, `env:NAME`, or `file:/path` reference |
 | `--vertex-location <location>` | Vertex AI location, `env:NAME`, or `file:/path` reference |
+| `--vertex-model <id>` | Claude model ID enabled in your Vertex AI project and location |
 | `--skip-llm` | Leave LLM setup incomplete |
 
 Choose only one Anthropic credential source. Anthropic credential flags are only
 valid with the Anthropic backend; Vertex flags are only valid with the Vertex
 backend. The `claude-code` and `codex` backends use local authentication instead
-of Anthropic API key or Vertex flags. After you choose a backend, `ktx setup`
-writes that backend's per-role model preset to `ktx.yaml`. To change a model,
-edit the matching `llm.models.<role>` value in `ktx.yaml`.
+of Anthropic API key or Vertex flags. When you enter a Vertex model ID, setup
+tests that model and saves it as `llm.models.default`. All roles inherit the
+default unless you set a role-specific model in `ktx.yaml`. Leave the model ID
+blank to keep the project's configured models or use the preset on first setup.
 
 With `--no-input`, `ktx setup` does not assume a default LLM provider, because
 every backend needs credentials only you can supply. Pass `--llm-backend`
@@ -297,7 +299,7 @@ check setup and context readiness after setup exits.
 ```text
 ktx project: /home/user/analytics
 Project ready: yes
-LLM ready: yes (claude-sonnet-4-6)
+LLM ready: yes (claude-sonnet-5-5)
 Embeddings ready: yes (text-embedding-3-small)
 Databases configured: yes (postgres-warehouse)
 Context sources configured: yes (dbt-main)

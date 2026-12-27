@@ -1,3 +1,5 @@
+import { incompatibleBigQueryKeyTypes } from '../connections/bigquery-types.js';
+import type { KtxConnectionDriver } from './types.js';
 import type {
   KtxEnrichedColumn,
   KtxEnrichedSchema,
@@ -131,7 +133,10 @@ function normalizeType(column: KtxEnrichedColumn): string {
   return rawType.includes('(') ? (rawType.split('(')[0] ?? '') : rawType;
 }
 
-function typesCompatible(left: KtxEnrichedColumn, right: KtxEnrichedColumn): boolean {
+function typesCompatible(left: KtxEnrichedColumn, right: KtxEnrichedColumn, driver?: KtxConnectionDriver): boolean {
+  if (incompatibleBigQueryKeyTypes(driver, left.nativeType, right.nativeType)) {
+    return false;
+  }
   const leftType = normalizeType(left);
   const rightType = normalizeType(right);
   if (leftType === rightType) {
@@ -333,7 +338,7 @@ function candidateSignalVector(input: {
 
   return {
     nameSimilarity: input.nameScore,
-    typeCompatibility: typesCompatible(input.fromColumn, input.toColumn) ? 1 : 0,
+    typeCompatibility: typesCompatible(input.fromColumn, input.toColumn, input.profiles?.driver) ? 1 : 0,
     valueOverlap: input.valueOverlap,
     embeddingSimilarity: input.embeddingSimilarity ?? 0,
     profileUniqueness: targetUniqueness,
@@ -565,7 +570,7 @@ function generateKtxEmbeddingRelationshipCandidates(
         }
 
         for (const toColumn of toTable.columns) {
-          if (!hasUsableEmbedding(toColumn) || !typesCompatible(fromColumn, toColumn)) {
+          if (!hasUsableEmbedding(toColumn) || !typesCompatible(fromColumn, toColumn, options.profiles?.driver)) {
             continue;
           }
 
@@ -651,7 +656,7 @@ export function generateKtxRelationshipDiscoveryCandidates(
 
         for (const toColumn of toTable.columns) {
           const keyEvidence = targetKeyEvidence(toTable, toColumn, options.profiles);
-          if (keyEvidence.score === 0 || !typesCompatible(fromColumn, toColumn)) {
+          if (keyEvidence.score === 0 || !typesCompatible(fromColumn, toColumn, options.profiles?.driver)) {
             continue;
           }
 

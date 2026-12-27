@@ -21,7 +21,7 @@ const apiCredentialsSchema = z
 const vertexProviderSchema = z
   .strictObject({
     project: z.string().min(1).optional().describe('Google Cloud project ID hosting the Vertex AI endpoint.'),
-    location: z.string().min(1).describe('Vertex AI region (e.g. "us-east5"). Required whenever the vertex provider block is present.'),
+    location: z.string().min(1).describe('Vertex AI model location: a region such as europe-west1, the eu or us multi-region, or global. Required whenever the vertex provider block is present.'),
   })
   .describe('Google Vertex AI provider configuration.');
 
