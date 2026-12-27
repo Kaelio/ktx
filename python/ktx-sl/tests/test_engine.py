@@ -497,6 +497,30 @@ class TestFiltersWithOr:
         assert rows == [("eu", 160, 1)]
 
 
+class TestFilterOnSharedTable:
+    """A filter applies to every measure, even if nothing else uses its table."""
+
+    PAID_OR_US = "orders.status = 'paid' OR customers.region = 'us'"
+
+    @pytest.mark.parametrize(
+        "filters, expected",
+        [
+            (["customers.region = 'eu'"], (160, 1)),
+            (["customers.region = 'eu'", "orders.status = 'paid'"], (100, 1)),
+            (["customers.region = 'eu'", PAID_OR_US], (100, 1)),
+            ([PAID_OR_US, "customers.region = 'eu'"], (100, 1)),
+        ],
+    )
+    def test_two_facts_without_dimensions(self, filters, expected):
+        rows = _run_on_sales_data(
+            {
+                "measures": ["sum(orders.amount)", "count(tickets.id)"],
+                "filters": filters,
+            }
+        )
+        assert rows == [expected]
+
+
 class TestGlobalAggregates:
     def test_no_dimensions(self, engine):
         """Measures without dimensions — should produce single-row result."""

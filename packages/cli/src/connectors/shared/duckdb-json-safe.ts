@@ -1,3 +1,5 @@
+import { type DuckDBResultReader, type DuckDBValueConverter, type Json, JsonDuckDBValueConverter } from '@duckdb/node-api';
+
 const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
@@ -9,6 +11,10 @@ export function jsonSafeBigint(value: bigint): number | string {
   return value >= MIN_SAFE_BIGINT && value <= MAX_SAFE_BIGINT ? Number(value) : value.toString();
 }
 
-export function toJsonSafeRows(rows: unknown[][]): unknown[][] {
-  return rows.map((row) => row.map((cell) => (typeof cell === 'bigint' ? jsonSafeBigint(cell) : cell)));
+const jsonSafeConverter: DuckDBValueConverter<Json> = (value, type, converter) =>
+  typeof value === 'bigint' ? jsonSafeBigint(value) : JsonDuckDBValueConverter(value, type, converter);
+
+/** Converts every DuckDB type, nested values included; decimals and dates become exact strings. */
+export function jsonSafeRows(reader: DuckDBResultReader): Json[][] {
+  return reader.convertRows(jsonSafeConverter);
 }

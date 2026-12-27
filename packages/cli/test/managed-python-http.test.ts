@@ -16,7 +16,9 @@ import {
   createManagedDaemonHttpJsonRunner,
   createManagedDaemonLookerTableIdentifierParser,
   createManagedDaemonSqlAnalysisPort,
+  externalDaemonSqlAnalysisBaseUrl,
   managedDaemonDatabaseIntrospectionOptions,
+  resolveSqlAnalysisPort,
   type ManagedPythonCoreDaemonOptions,
 } from '../src/managed-python-http.js';
 
@@ -738,5 +740,75 @@ describe('ktx daemon ingest ports', () => {
       tables: [],
     });
     expect(requestJson).toHaveBeenCalledWith('/database/introspect', { connection_id: 'warehouse' });
+  });
+});
+
+describe('externalDaemonSqlAnalysisBaseUrl', () => {
+  it('prefers KTX_SQL_ANALYSIS_URL over KTX_DAEMON_URL', () => {
+    expect(
+      externalDaemonSqlAnalysisBaseUrl({
+        KTX_SQL_ANALYSIS_URL: 'http://analysis.example',
+        KTX_DAEMON_URL: 'http://daemon.example',
+      }),
+    ).toBe('http://analysis.example');
+  });
+
+  it('falls back to KTX_DAEMON_URL when only it is set', () => {
+    expect(externalDaemonSqlAnalysisBaseUrl({ KTX_DAEMON_URL: 'http://daemon.example' })).toBe('http://daemon.example');
+  });
+
+  it('trims surrounding whitespace and ignores whitespace-only overrides', () => {
+    expect(externalDaemonSqlAnalysisBaseUrl({ KTX_SQL_ANALYSIS_URL: '  http://analysis.example  ' })).toBe(
+      'http://analysis.example',
+    );
+    expect(externalDaemonSqlAnalysisBaseUrl({ KTX_SQL_ANALYSIS_URL: '   ', KTX_DAEMON_URL: '' })).toBeUndefined();
+    expect(externalDaemonSqlAnalysisBaseUrl({})).toBeUndefined();
+  });
+});
+
+describe('resolveSqlAnalysisPort', () => {
+  it('uses the managed daemon when no external override is set', async () => {
+    const daemon = await startJsonServer();
+    const testIo = io();
+    const ensureRuntime = vi.fn(async () => ({ layout: {} as never, manifest: {} as never }));
+    const startDaemon = vi.fn(async () => ({
+      status: 'started' as const,
+      layout: {} as never,
+      state: { pid: 1234 } as never,
+      baseUrl: daemon.baseUrl,
+    }));
+    try {
+      const port = resolveSqlAnalysisPort(
+        { cliVersion: '0.2.0', projectDir: '/work/proj', installPolicy: 'auto', io: testIo.io, ensureRuntime, startDaemon },
+        {},
+      );
+      await expect(port.validateReadOnly('select 1', 'postgres')).resolves.toEqual({ ok: true });
+      expect(ensureRuntime).toHaveBeenCalledTimes(1);
+      expect(startDaemon).toHaveBeenCalledTimes(1);
+      expect(daemon.requests).toContain('/sql/validate-read-only');
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  it('routes to the external daemon and skips the managed runtime when KTX_SQL_ANALYSIS_URL is set', async () => {
+    const daemon = await startJsonServer();
+    const testIo = io();
+    const ensureRuntime = vi.fn(async () => ({ layout: {} as never, manifest: {} as never }));
+    const startDaemon = vi.fn(async () => {
+      throw new Error('managed runtime must not start when an external daemon URL is set');
+    });
+    try {
+      const port = resolveSqlAnalysisPort(
+        { cliVersion: '0.2.0', projectDir: '/work/proj', installPolicy: 'auto', io: testIo.io, ensureRuntime, startDaemon },
+        { KTX_SQL_ANALYSIS_URL: daemon.baseUrl },
+      );
+      await expect(port.validateReadOnly('select 1', 'postgres')).resolves.toEqual({ ok: true });
+      expect(ensureRuntime).not.toHaveBeenCalled();
+      expect(startDaemon).not.toHaveBeenCalled();
+      expect(daemon.requests).toContain('/sql/validate-read-only');
+    } finally {
+      await daemon.close();
+    }
   });
 });
