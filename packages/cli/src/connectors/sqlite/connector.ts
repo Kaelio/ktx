@@ -323,12 +323,18 @@ export class KtxSqliteScanConnector implements KtxScanConnector {
       });
       child.on('error', (error) => settle(() => rejectPromise(error)));
       child.on('exit', (code, processSignal) => {
-        if (!settled) {
+        if (settled) return;
+        const missingResult = () =>
           settle(() =>
             rejectPromise(
               new Error(`SQLite read process exited before returning a result (code ${code}, signal ${processSignal}).`),
             ),
           );
+        // A clean exit can precede delivery of the child's queued IPC response.
+        if (code === 0 && processSignal === null) {
+          child.once('close', missingResult);
+        } else {
+          missingResult();
         }
       });
       if (signal?.aborted) {
