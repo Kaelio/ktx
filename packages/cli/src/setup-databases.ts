@@ -64,12 +64,15 @@ const execFileAsync = promisify(execFileCallback);
 
 export type KtxSetupDatabaseDriver =
   | 'sqlite'
+  | 'duckdb'
   | 'postgres'
   | 'mysql'
   | 'clickhouse'
   | 'sqlserver'
   | 'bigquery'
-  | 'snowflake';
+  | 'snowflake'
+  | 'athena'
+  | 'mongodb';
 
 export interface KtxSetupDatabasesArgs {
   projectDir: string;
@@ -156,7 +159,10 @@ const DRIVER_OPTIONS: Array<{ value: KtxSetupDatabaseDriver; label: string }> = 
   { value: 'mysql', label: 'MySQL' },
   { value: 'clickhouse', label: 'ClickHouse' },
   { value: 'sqlserver', label: 'SQL Server' },
+  { value: 'athena', label: 'Amazon Athena' },
+  { value: 'mongodb', label: 'MongoDB' },
   { value: 'sqlite', label: 'SQLite' },
+  { value: 'duckdb', label: 'DuckDB' },
 ];
 
 const DRIVER_LABELS = Object.fromEntries(DRIVER_OPTIONS.map((option) => [option.value, option.label])) as Record<
@@ -172,12 +178,15 @@ const HISTORIC_SQL_DIALECT_BY_DRIVER: Partial<Record<KtxSetupDatabaseDriver, His
 
 const DEFAULT_CONNECTION_IDS: Record<KtxSetupDatabaseDriver, string> = {
   sqlite: 'sqlite-local',
+  duckdb: 'duckdb-local',
   postgres: 'postgres-warehouse',
   mysql: 'mysql-warehouse',
   clickhouse: 'clickhouse-warehouse',
   sqlserver: 'sqlserver-warehouse',
   bigquery: 'bigquery-warehouse',
   snowflake: 'snowflake-warehouse',
+  athena: 'athena-warehouse',
+  mongodb: 'mongodb-source',
 };
 
 interface ScopeDiscoverySpec {
@@ -231,6 +240,13 @@ const SCOPE_DISCOVERY_SPECS: Partial<Record<KtxSetupDatabaseDriver, ScopeDiscove
     configArrayField: 'databases',
     suggest: defaultSuggest,
   },
+  mongodb: {
+    noun: 'database',
+    nounPlural: 'databases',
+    promptLabel: 'MongoDB databases',
+    configArrayField: 'databases',
+    suggest: defaultSuggest,
+  },
   sqlserver: {
     noun: 'schema',
     nounPlural: 'schemas',
@@ -253,6 +269,13 @@ const SCOPE_DISCOVERY_SPECS: Partial<Record<KtxSetupDatabaseDriver, ScopeDiscove
     promptLabel: 'Snowflake schemas',
     configArrayField: 'schema_names',
     configSingleField: 'schema_name',
+    suggest: defaultSuggest,
+  },
+  athena: {
+    noun: 'database',
+    nounPlural: 'databases',
+    promptLabel: 'Glue databases',
+    configArrayField: 'databases',
     suggest: defaultSuggest,
   },
 };
@@ -310,7 +333,7 @@ function unique(values: string[]): string[] {
 }
 
 function assertSafeDatabaseConnectionId(connectionId: string): void {
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(connectionId)) {
+  if (!/^[a-zA-Z0-9_][a-zA-Z0-9_-]*$/.test(connectionId)) {
     throw new Error(`Unsafe connection id: ${connectionId}`);
   }
 }
@@ -748,6 +771,41 @@ async function buildUrlConnectionConfig(input: {
   }
 }
 
+async function buildMongoConnectionConfig(input: {
+  connectionId: string;
+  args: KtxSetupDatabasesArgs;
+  prompts: KtxSetupDatabasesPromptAdapter;
+  existingConnection?: KtxProjectConnectionConfig;
+}): Promise<KtxProjectConnectionConfig | null | 'back'> {
+  if (input.args.inputMode === 'disabled' && !input.args.databaseUrl) return null;
+
+  const rawUrl =
+    input.args.databaseUrl ??
+    (await promptText(
+      input.prompts,
+      'MongoDB connection URL\nFor example mongodb+srv://user:pass@cluster.example.net/app.', // pragma: allowlist secret
+      stringConfigField(input.existingConnection, 'url'),
+    ));
+  if (rawUrl === undefined) return 'back';
+  if (!rawUrl) return null;
+
+  const url = normalizeInputReference(rawUrl);
+  const scope = scriptedScopeConfigForDriver('mongodb', input.args.databaseSchemas);
+
+  if (url.startsWith('env:') || url.startsWith('file:')) {
+    return { driver: 'mongodb', url, ...scope };
+  }
+  if (urlHasCredentials(url)) {
+    const ref = await writeProjectLocalSecretReference({
+      projectDir: input.args.projectDir,
+      fileName: `${input.connectionId}-url`,
+      value: url,
+    });
+    return { driver: 'mongodb', url: ref, ...scope };
+  }
+  return { driver: 'mongodb', url, ...scope };
+}
+
 async function buildConnectionConfig(input: {
   driver: KtxSetupDatabaseDriver;
   connectionId: string;
@@ -768,9 +826,29 @@ async function buildConnectionConfig(input: {
     if (path === undefined) return 'back';
     return path ? { driver: 'sqlite', path } : null;
   }
+  if (driver === 'duckdb') {
+    if (args.inputMode === 'disabled' && !args.databaseUrl) return null;
+    const path =
+      args.databaseUrl ??
+      (await promptText(
+        prompts,
+        'DuckDB database file\nEnter a relative or absolute path, for example ./warehouse.duckdb.',
+        stringConfigField(input.existingConnection, 'path'),
+      ));
+    if (path === undefined) return 'back';
+    return path ? { driver: 'duckdb', path } : null;
+  }
   if (driver === 'postgres' || driver === 'mysql' || driver === 'clickhouse' || driver === 'sqlserver') {
     return await buildUrlConnectionConfig({
       driver,
+      connectionId: input.connectionId,
+      args,
+      prompts,
+      existingConnection: input.existingConnection,
+    });
+  }
+  if (driver === 'mongodb') {
+    return await buildMongoConnectionConfig({
       connectionId: input.connectionId,
       args,
       prompts,
@@ -817,25 +895,32 @@ async function buildConnectionConfig(input: {
       stringConfigField(input.existingConnection, 'database'),
     );
     if (database === undefined) return 'back';
-    const username = await promptText(
-      prompts,
-      'Snowflake username',
-      stringConfigField(input.existingConnection, 'username'),
-    );
-    if (username === undefined) return 'back';
     const authChoice = await prompts.select({
       message: 'Snowflake authentication method',
       options: [
         { value: 'password', label: 'Password' },
         { value: 'rsa', label: 'Key-pair (RSA / JWT)' },
+        { value: 'oauth', label: 'OAuth token' },
+        { value: 'pat', label: 'Programmatic access token' },
+        { value: 'externalbrowser', label: 'Browser SSO' },
         { value: 'back', label: 'Back' },
       ],
     });
     if (authChoice === 'back') return 'back';
-    const authMethod: 'password' | 'rsa' = authChoice === 'rsa' ? 'rsa' : 'password';
+    const authMethod = authChoice as 'password' | 'rsa' | 'oauth' | 'pat' | 'externalbrowser';
+    const usernameRequired = authMethod === 'password' || authMethod === 'rsa';
+    const username = await promptText(
+      prompts,
+      usernameRequired
+        ? 'Snowflake username'
+        : 'Snowflake username (optional)\nPress Enter to skip — identity is carried by the token or resolved by the IDP.',
+      stringConfigField(input.existingConnection, 'username'),
+    );
+    if (username === undefined) return 'back';
     let passwordRef: string | null = null;
     let privateKeyInput: string | undefined;
     let passphraseRef: string | null = null;
+    let tokenRef: string | null = null;
     if (authMethod === 'password') {
       const ref = await promptCredential({
         prompts,
@@ -846,7 +931,7 @@ async function buildConnectionConfig(input: {
       });
       if (ref === 'back') return 'back'; // pragma: allowlist secret
       passwordRef = ref;
-    } else {
+    } else if (authMethod === 'rsa') {
       privateKeyInput = await promptText(
         prompts,
         'Path to Snowflake private key (PEM)\nFor example ~/.ssh/snowflake_rsa_key.p8, or $ENV_VAR / env:NAME / file:/abs/path.',
@@ -862,7 +947,18 @@ async function buildConnectionConfig(input: {
       });
       if (phr === 'back') return 'back';
       passphraseRef = phr;
+    } else if (authMethod === 'oauth' || authMethod === 'pat') {
+      const ref = await promptCredential({
+        prompts,
+        message: authMethod === 'oauth' ? 'Snowflake OAuth token' : 'Snowflake programmatic access token (PAT)',
+        projectDir: args.projectDir,
+        connectionId: input.connectionId,
+        secretName: 'token', // pragma: allowlist secret
+      });
+      if (ref === 'back') return 'back';
+      tokenRef = ref;
     }
+    // externalbrowser needs no credential prompt — the SDK opens a browser for SSO/MFA.
     const role = await promptText(
       prompts,
       'Snowflake role (optional)\nPress Enter to skip.',
@@ -883,21 +979,88 @@ async function buildConnectionConfig(input: {
         ...(role ? { role } : {}),
       };
     }
-    const resolvedPrivateKey = privateKeyInput
-      ? normalizeFileReference(privateKeyInput)
-      : stringConfigField(input.existingConnection, 'privateKey');
-    if (!account || !warehouse || !database || !username || !resolvedPrivateKey) return null;
-    const resolvedPassphrase = passphraseRef ?? stringConfigField(input.existingConnection, 'passphrase');
+    if (authMethod === 'rsa') {
+      const resolvedPrivateKey = privateKeyInput
+        ? normalizeFileReference(privateKeyInput)
+        : stringConfigField(input.existingConnection, 'privateKey');
+      if (!account || !warehouse || !database || !username || !resolvedPrivateKey) return null;
+      const resolvedPassphrase = passphraseRef ?? stringConfigField(input.existingConnection, 'passphrase');
+      return {
+        driver: 'snowflake',
+        authMethod: 'rsa',
+        account,
+        warehouse,
+        database,
+        username,
+        privateKey: resolvedPrivateKey,
+        ...(resolvedPassphrase ? { passphrase: resolvedPassphrase } : {}),
+        ...(role ? { role } : {}),
+      };
+    }
+    if (authMethod === 'oauth' || authMethod === 'pat') {
+      const resolvedToken = tokenRef ?? stringConfigField(input.existingConnection, 'token');
+      if (!account || !warehouse || !database || !resolvedToken) return null;
+      return {
+        driver: 'snowflake',
+        authMethod,
+        account,
+        warehouse,
+        database,
+        ...(username ? { username } : {}),
+        token: resolvedToken,
+        ...(role ? { role } : {}),
+      };
+    }
+    if (!account || !warehouse || !database) return null;
     return {
       driver: 'snowflake',
-      authMethod: 'rsa',
+      authMethod: 'externalbrowser',
       account,
       warehouse,
       database,
-      username,
-      privateKey: resolvedPrivateKey,
-      ...(resolvedPassphrase ? { passphrase: resolvedPassphrase } : {}),
+      ...(username ? { username } : {}),
       ...(role ? { role } : {}),
+    };
+  }
+  if (driver === 'athena') {
+    if (args.inputMode === 'disabled' && !args.databaseUrl) return null;
+    const region = await promptText(
+      prompts,
+      'AWS region\nFor example us-east-1.',
+      stringConfigField(input.existingConnection, 'region'),
+    );
+    if (region === undefined) return 'back';
+    if (!region) return null;
+
+    const s3StagingDir = await promptText(
+      prompts,
+      'S3 staging directory\nAthena writes query results here. For example s3://my-bucket/athena-results/.',
+      stringConfigField(input.existingConnection, 's3_staging_dir'),
+    );
+    if (s3StagingDir === undefined) return 'back';
+    if (!s3StagingDir) return null;
+
+    const workgroup = await promptText(
+      prompts,
+      'Athena workgroup (optional)\nPress Enter to use the default workgroup "primary".',
+      stringConfigField(input.existingConnection, 'workgroup'),
+    );
+    if (workgroup === undefined) return 'back';
+
+    const catalog = await promptText(
+      prompts,
+      'Glue Data Catalog name (optional)\nPress Enter to use the default "AwsDataCatalog".',
+      stringConfigField(input.existingConnection, 'catalog'),
+    );
+    if (catalog === undefined) return 'back';
+
+    return {
+      driver: 'athena',
+      region,
+      s3_staging_dir: s3StagingDir,
+      ...(workgroup ? { workgroup } : {}),
+      ...(catalog ? { catalog } : {}),
+      ...scriptedScopeConfigForDriver('athena', args.databaseSchemas),
     };
   }
   throw new Error(`Unsupported database driver: ${driver}`);
@@ -1364,9 +1527,11 @@ async function maybeConfigureDatabaseScope(input: {
   const project = await loadKtxProject({ projectDir: input.projectDir });
   const connection = project.config.connections[input.connectionId];
   const driver = normalizeDriver(connection?.driver);
-  if (!driver || driver === 'sqlite') return okValidateResult();
+  const spec = driver ? SCOPE_DISCOVERY_SPECS[driver] : undefined;
+  // Drivers with no scope spec are single-namespace (sqlite, duckdb): there is no
+  // schema to choose, so skip the scope picker and ingest every table.
+  if (!driver || !spec) return okValidateResult();
 
-  const spec = SCOPE_DISCOVERY_SPECS[driver];
   const existingTables = connection?.enabled_tables;
   const hasExistingTables = Array.isArray(existingTables) && existingTables.length > 0;
   const existingScope = spec ? configuredScopeValues(connection, spec) : [];

@@ -1,4 +1,4 @@
-import { tool } from 'ai';
+import { tool, type Tool } from 'ai';
 import { z } from 'zod';
 import { historicSqlEvidencePath, serializeHistoricSqlEvidence } from './evidence.js';
 import { patternOutputSchema, tableUsageOutputSchema } from './skill-schemas.js';
@@ -90,13 +90,13 @@ function evidenceEnvelope(input: EmitHistoricSqlEvidenceInput, connectionId: str
   };
 }
 
-export function createEmitHistoricSqlEvidenceTool(defaultContext?: EmitHistoricSqlEvidenceToolContext) {
+export function createEmitHistoricSqlEvidenceTool(defaultContext?: EmitHistoricSqlEvidenceToolContext): Tool<z.infer<typeof emitHistoricSqlEvidenceInputSchema>, string> {
   return tool({
     description:
       'Record typed historic-SQL evidence for deterministic projection. Use this instead of wiki_write, sl_write_source, sl_edit_source, or context_candidate_write during historic-SQL WorkUnits.',
     inputSchema: emitHistoricSqlEvidenceInputSchema,
     execute: async (input, options): Promise<string> => {
-      const context = (options.experimental_context as EmitHistoricSqlEvidenceToolContext | undefined) ?? defaultContext;
+      const context = (options.context as EmitHistoricSqlEvidenceToolContext | undefined) ?? defaultContext;
       const ingest = context?.session?.ingest;
       const configService = context?.session?.configService;
       if (!ingest || ingest.sourceKey !== 'historic-sql' || !configService || !context?.connectionId) {

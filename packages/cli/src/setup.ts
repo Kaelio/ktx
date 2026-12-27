@@ -31,6 +31,7 @@ import {
   type KtxSetupLlmBackend,
   type KtxSetupModelDeps,
   isKtxSetupLlmConfigReady,
+  requestedSetupLlmBackend,
   runKtxSetupAnthropicModelStep,
 } from './setup-models.js';
 import { type KtxSetupProjectDeps, runKtxSetupProjectStep } from './setup-project.js';
@@ -91,6 +92,7 @@ export type KtxSetupArgs =
       anthropicApiKeyFile?: string;
       vertexProject?: string;
       vertexLocation?: string;
+      vertexModel?: string;
       skipLlm: boolean;
       embeddingBackend?: 'openai' | 'sentence-transformers';
       embeddingApiKeyEnv?: string;
@@ -126,6 +128,9 @@ export type KtxSetupArgs =
       metabaseDatabaseId?: number;
       notionCrawlMode?: 'all_accessible' | 'selected_roots';
       notionRootPageIds?: string[];
+      gdriveServiceAccountKeyRef?: string;
+      gdriveFolderId?: string;
+      gdriveRecursive?: boolean;
       runInitialSourceIngest?: boolean;
       skipSources?: boolean;
       showEntryMenu?: boolean;
@@ -167,7 +172,7 @@ export interface KtxSetupDeps {
   setupUi?: KtxSetupUiAdapter;
 }
 
-const SOURCE_DRIVERS = new Set(['dbt', 'metricflow', 'metabase', 'looker', 'lookml', 'notion']);
+const SOURCE_DRIVERS = new Set(['dbt', 'metricflow', 'metabase', 'looker', 'lookml', 'notion', 'gdrive']);
 const KTX_DOCS_URL = 'https://docs.kaelio.com/ktx';
 
 type KtxSetupEntryAction = 'setup' | 'new-project' | 'agents' | 'status' | 'demo' | 'exit';
@@ -189,12 +194,12 @@ type TelemetrySetupStep =
   | 'agents'
   | 'demo-tour';
 
-export interface KtxSetupEntryMenuPromptAdapter {
+interface KtxSetupEntryMenuPromptAdapter {
   select(options: { message: string; options: KtxSetupPromptOption[] }): Promise<string>;
   cancel(message: string): void;
 }
 
-export interface KtxSetupEntryMenuDeps {
+interface KtxSetupEntryMenuDeps {
   prompts?: KtxSetupEntryMenuPromptAdapter;
 }
 
@@ -407,12 +412,13 @@ async function readIngestContextStatus(project: KtxLocalProject): Promise<KtxSet
   };
 }
 
-export interface ReadKtxSetupStatusOptions {
+interface ReadKtxSetupStatusOptions {
   cliVersion?: string;
   env?: NodeJS.ProcessEnv;
   readRuntimeStatus?: typeof readManagedPythonRuntimeStatus;
 }
 
+/** @internal */
 export async function readKtxSetupStatus(
   projectDir: string,
   options: ReadKtxSetupStatusOptions = {},
@@ -521,6 +527,7 @@ function formatContextBuilt(status: KtxSetupContextStatusSummary): string {
   return `${status.status.replaceAll('_', ' ')}${runSuffix}`;
 }
 
+/** @internal */
 export function formatKtxSetupStatus(status: KtxSetupStatus): string {
   if (!status.project.ready) {
     return [
@@ -561,6 +568,7 @@ export function formatKtxSetupStatus(status: KtxSetupStatus): string {
   return `${lines.join('\n')}\n`;
 }
 
+/** @internal */
 export function formatKtxSetupCompletionSummary(
   status: KtxSetupStatus,
   options: { agentNextActions?: string } = {},
@@ -712,7 +720,7 @@ async function runKtxSetupInner(args: KtxSetupArgs, io: KtxCliIo, deps: KtxSetup
     const currentStatus = await readKtxSetupStatus(projectResult.projectDir, { cliVersion: args.cliVersion });
     let readyAction: string | undefined;
 
-    if (args.inputMode !== 'disabled' && !agentsRequested) {
+    if (args.inputMode !== 'disabled' && !agentsRequested && !requestedSetupLlmBackend(args)) {
       const completion = classifyKtxSetupCompletion(currentStatus);
       if (completion === 'ready') {
         setupUi.note(formatNextStepLines().join('\n'), 'ktx is ready', io);
@@ -788,6 +796,7 @@ async function runKtxSetupInner(args: KtxSetupArgs, io: KtxCliIo, deps: KtxSetup
             ...(args.anthropicApiKeyFile ? { anthropicApiKeyFile: args.anthropicApiKeyFile } : {}),
             ...(args.vertexProject ? { vertexProject: args.vertexProject } : {}),
             ...(args.vertexLocation ? { vertexLocation: args.vertexLocation } : {}),
+            ...(args.vertexModel !== undefined ? { vertexModel: args.vertexModel } : {}),
             forcePrompt: forcePromptSteps.has('models') || runOnly === 'models',
             showPromptInstructions,
             skipLlm: args.skipLlm || !shouldRunModels,
@@ -873,6 +882,11 @@ async function runKtxSetupInner(args: KtxSetupArgs, io: KtxCliIo, deps: KtxSetup
             ...(args.metabaseDatabaseId !== undefined ? { metabaseDatabaseId: args.metabaseDatabaseId } : {}),
             ...(args.notionCrawlMode ? { notionCrawlMode: args.notionCrawlMode } : {}),
             ...(args.notionRootPageIds ? { notionRootPageIds: args.notionRootPageIds } : {}),
+            ...(args.gdriveServiceAccountKeyRef
+              ? { gdriveServiceAccountKeyRef: args.gdriveServiceAccountKeyRef }
+              : {}),
+            ...(args.gdriveFolderId ? { gdriveFolderId: args.gdriveFolderId } : {}),
+            ...(args.gdriveRecursive !== undefined ? { gdriveRecursive: args.gdriveRecursive } : {}),
             runInitialSourceIngest: args.runInitialSourceIngest ?? false,
             skipSources: args.skipSources === true || !shouldRunSources || skipSourcesFromDatabaseMenu,
           },

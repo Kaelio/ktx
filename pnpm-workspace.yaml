@@ -3,14 +3,8 @@ packages:
   - "docs-site"
 
 overrides:
-  "@types/node": ^24.3.0
-  "brace-expansion@>=5.0.0 <5.0.6": 5.0.6
-  fast-uri: 3.1.2
-  fast-xml-builder: 1.1.7
-  hono: 4.12.21
-  ip-address: 10.1.1
-  postcss: 8.5.10
-  ws: 8.20.1
+  "@types/node": ^24.19.5
+  "lookml-parser>glob": ^14.0.6
 
 dedupePeerDependents: false
 preferWorkspacePackages: true
@@ -21,6 +15,5 @@ shamefullyHoist: false
 verifyDepsBeforeRun: false
 allowBuilds:
   better-sqlite3: true
-  esbuild: true
   sharp: true
 minimumReleaseAge: 10080

@@ -1,23 +1,23 @@
 [project]
 name = "ktx-daemon"
-version = "0.12.0"
+version = "0.17.1"
 description = "Portable compute package for ktx semantic-layer operations"
 readme = "README.md"
 requires-python = ">=3.13"
 license = "Apache-2.0"
 dependencies = [
-  "fastapi>=0.136.3",
+  "fastapi>=0.168.3",
   "ktx-sl",
   "lkml>=1.3.7",
-  "numpy>=2.4.6",
-  "orjson>=3.11.9",
-  "pandas>=3.0.3",
-  "posthog>=7.16.1",
-  "psycopg[binary]>=3.3.4",
-  "pydantic>=2.13.4",
+  "numpy>=2.5.5",
+  "orjson>=3.13.0",
+  "pandas>=3.1.2",
+  "posthog>=8.19.1",
+  "psycopg[binary]>=3.3.10",
+  "pydantic>=2.14.4",
   "requests>=2.34.2",
-  "sqlglot>=30",
-  "uvicorn[standard]>=0.48.0",
+  "sqlglot>=30.41.0",
+  "uvicorn[standard]>=0.58.0",
 ]
 
 [project.scripts]
@@ -25,8 +25,8 @@ ktx-daemon = "ktx_daemon.__main__:main"
 
 [project.optional-dependencies]
 local-embeddings = [
-  "sentence-transformers>=5.1.1",
-  "torch>=2.2.0",
+  "sentence-transformers>=6.3.0",
+  "torch>=2.16.0",
 ]
 
 [project.urls]
@@ -43,8 +43,8 @@ packages = ["src/ktx_daemon"]
 
 [dependency-groups]
 dev = [
-  "httpx>=0.28.1",
-  "pytest>=9.0.2",
+  "httpx>=0.29.0",
+  "pytest>=9.2.0",
 ]
 
 [tool.uv.sources]

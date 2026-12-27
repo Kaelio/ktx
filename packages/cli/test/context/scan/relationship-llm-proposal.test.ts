@@ -9,6 +9,7 @@ function llmRuntime(output?: unknown): KtxLlmRuntimePort {
     generateText: vi.fn(),
     generateObject: vi.fn(async () => output) as KtxLlmRuntimePort['generateObject'],
     runAgentLoop: vi.fn(),
+    subprocessForkSpec: () => null,
   };
 }
 
@@ -106,6 +107,28 @@ function profile(): KtxRelationshipProfileArtifact {
 }
 
 describe('relationship LLM proposals', () => {
+  it('only proposes comparable columns for a BigQuery binary key', async () => {
+    const binary = { nativeType: 'BYTES', normalizedType: 'VARBINARY', dimensionType: 'string' } as const;
+    const schemaWithBytes = {
+      ...schema(),
+      tables: [
+        table('customers', [column('customers', 'id', { ...binary, nativeType: 'BYTES(16)' })]),
+        table('orders', [
+          column('orders', 'id', binary),
+          column('orders', 'buyer_ref', { nativeType: 'STRING', normalizedType: 'VARCHAR', dimensionType: 'string' }),
+        ]),
+      ],
+    };
+    const fkCandidates = ['id', 'buyer_ref'].map((fromColumn) => ({
+      fromTable: 'orders', fromColumn, toTable: 'customers', toColumn: 'id', rationale: 'Buyer reference', confidence: 0.9,
+    }));
+    const result = await proposeKtxRelationshipCandidatesWithLlm({
+      connectionId: 'warehouse', schema: schemaWithBytes, profile: { ...profile(), driver: 'bigquery' },
+      llmRuntime: llmRuntime({ pkCandidates: [], fkCandidates }),
+    });
+    expect(result.candidates.map((candidate) => candidate.from.columns)).toEqual([['id']]);
+  });
+
   it('maps valid structured FK proposals into review candidates with rationale evidence', async () => {
     const runtime = llmRuntime({
       pkCandidates: [{ table: 'customers', column: 'id', confidence: 0.94, rationale: 'Unique customer identifier.' }],
@@ -202,6 +225,7 @@ describe('relationship LLM proposals', () => {
           throw new Error('model unavailable');
         }),
         runAgentLoop: vi.fn(),
+        subprocessForkSpec: () => null,
       },
     });
     expect(failed).toMatchObject({ candidates: [], llmCalls: 1, summary: 'failed' });

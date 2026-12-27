@@ -1,8 +1,10 @@
-import type { KtxDialect } from '../connections/dialects.js';
+import type { KtxSqlDialect } from '../connections/dialects.js';
+import { isBigQueryArray } from '../connections/bigquery-types.js';
 import type { KtxEnrichedColumn, KtxEnrichedSchema, KtxEnrichedTable } from './enrichment-types.js';
-import { mapWithConcurrency } from './relationship-validation.js';
+import { type KtxRelationshipDetectionBudget, mapWithBudget } from './relationship-detection-budget.js';
 import type {
   KtxConnectionDriver,
+  KtxProgressPort,
   KtxQueryResult,
   KtxReadOnlyQueryInput,
   KtxScanContext,
@@ -56,7 +58,8 @@ export interface KtxRelationshipProfileCache {
 
 export interface ProfileKtxRelationshipSchemaInput {
   connectionId: string;
-  dialect: KtxDialect;
+  driver: KtxConnectionDriver;
+  dialect: KtxSqlDialect | null;
   schema: KtxEnrichedSchema;
   executor: KtxRelationshipReadOnlyExecutor | null;
   ctx: KtxScanContext;
@@ -64,6 +67,8 @@ export interface ProfileKtxRelationshipSchemaInput {
   profileSampleRows?: number;
   profileConcurrency?: number;
   cache?: KtxRelationshipProfileCache;
+  budget?: KtxRelationshipDetectionBudget;
+  progress?: KtxProgressPort;
 }
 
 export function createKtxRelationshipProfileCache(): KtxRelationshipProfileCache {
@@ -123,7 +128,7 @@ function columnKey(table: KtxEnrichedTable, column: KtxEnrichedColumn): string {
 
 function tableProfileCacheKey(input: {
   connectionId: string;
-  dialect: KtxDialect;
+  dialect: KtxSqlDialect;
   ctx: KtxScanContext;
   table: KtxTableRef;
   sampleValuesPerColumn: number;
@@ -149,7 +154,7 @@ function sqlSuffix(fragment: string): string {
   return fragment ? ` ${fragment}` : '';
 }
 
-function sampledTableSql(dialect: KtxDialect, tableSql: string, limit: number): string {
+function sampledTableSql(dialect: KtxSqlDialect, tableSql: string, limit: number): string {
   const top = dialect.getTopClause(limit);
   if (top) {
     return `(SELECT ${top} * FROM ${tableSql}) AS relationship_profile_sample`;
@@ -158,7 +163,7 @@ function sampledTableSql(dialect: KtxDialect, tableSql: string, limit: number): 
 }
 
 function sampleValuesSql(input: {
-  dialect: KtxDialect;
+  dialect: KtxSqlDialect;
   tableSql: string;
   columnSql: string;
   limit: number;
@@ -175,14 +180,14 @@ function sampleValuesSql(input: {
 }
 
 function columnProfileSelectSql(input: {
-  dialect: KtxDialect;
+  dialect: KtxSqlDialect;
   tableSql: string;
   profileTableSql: string;
   column: KtxEnrichedColumn;
   sampleValuesPerColumn: number;
 }): string {
   const columnSql = input.dialect.quoteIdentifier(input.column.name);
-  const textLengthSql = input.dialect.textLengthExpression(columnSql);
+  const textLengthSql = input.dialect.textLengthExpression(columnSql, input.column.nativeType);
   const samplesSql = input.dialect.getSampleValueAggregation(
     sampleValuesSql({
       dialect: input.dialect,
@@ -190,6 +195,7 @@ function columnProfileSelectSql(input: {
       columnSql,
       limit: input.sampleValuesPerColumn,
     }),
+    input.column.nativeType,
   );
   return [
     'SELECT',
@@ -218,7 +224,7 @@ function splitSampleValues(value: unknown): string[] {
 
 async function queryCount(input: {
   connectionId: string;
-  dialect: KtxDialect;
+  dialect: KtxSqlDialect;
   table: KtxTableRef;
   executor: KtxRelationshipReadOnlyExecutor;
   ctx: KtxScanContext;
@@ -233,7 +239,7 @@ async function queryCount(input: {
 
 async function queryTableProfile(input: {
   connectionId: string;
-  dialect: KtxDialect;
+  dialect: KtxSqlDialect;
   table: KtxEnrichedTable;
   executor: KtxRelationshipReadOnlyExecutor;
   ctx: KtxScanContext;
@@ -244,7 +250,8 @@ async function queryTableProfile(input: {
   columns: Record<string, KtxRelationshipColumnProfile>;
   queryCount: number;
 }> {
-  if (input.table.columns.length === 0) {
+  const profileColumns = input.table.columns.filter((column) => !isBigQueryArray(input.dialect.type, column.nativeType));
+  if (profileColumns.length === 0) {
     const rowCount = await queryCount({
       connectionId: input.connectionId,
       dialect: input.dialect,
@@ -261,7 +268,7 @@ async function queryTableProfile(input: {
 
   const tableSql = input.dialect.formatTableName(input.table.ref);
   const profileTableSql = sampledTableSql(input.dialect, tableSql, input.profileSampleRows);
-  const sql = input.table.columns
+  const sql = profileColumns
     .map((column) =>
       columnProfileSelectSql({
         dialect: input.dialect,
@@ -273,10 +280,10 @@ async function queryTableProfile(input: {
     )
     .join(' UNION ALL ');
   const result = await input.executor.executeReadOnly(
-    { connectionId: input.connectionId, sql, maxRows: input.table.columns.length },
+    { connectionId: input.connectionId, sql, maxRows: profileColumns.length },
     input.ctx,
   );
-  const columnsByName = new Map(input.table.columns.map((column) => [column.name, column]));
+  const columnsByName = new Map(profileColumns.map((column) => [column.name, column]));
   const profiles: Record<string, KtxRelationshipColumnProfile> = {};
   let tableRowCount = 0;
 
@@ -320,10 +327,10 @@ type TableProfileResult =
 export async function profileKtxRelationshipSchema(
   input: ProfileKtxRelationshipSchemaInput,
 ): Promise<KtxRelationshipProfileArtifact> {
-  if (!input.executor) {
+  if (!input.executor || !input.dialect) {
     return {
       connectionId: input.connectionId,
-      driver: input.dialect.type,
+      driver: input.driver,
       sqlAvailable: false,
       queryCount: 0,
       tables: [],
@@ -337,17 +344,22 @@ export async function profileKtxRelationshipSchema(
   const columns: Record<string, KtxRelationshipColumnProfile> = {};
   const warnings: string[] = [];
   const executor = input.executor;
+  const dialect = input.dialect;
 
   const enabledTables = input.schema.tables.filter((candidate) => candidate.enabled);
-  const tableResults = await mapWithConcurrency<KtxEnrichedTable, TableProfileResult>(
-    enabledTables,
-    input.profileConcurrency ?? 4,
-    async (table) => {
+  const { results: tableResults } = await mapWithBudget<KtxEnrichedTable, TableProfileResult>({
+    inputs: enabledTables,
+    concurrency: input.profileConcurrency ?? 4,
+    budget: input.budget,
+    onStart: async (index, total) => {
+      await input.progress?.update((index + 1) / total, `Profiling table ${index + 1}/${total}`, { transient: true });
+    },
+    mapOne: async (table) => {
       const sampleValuesPerColumn = input.sampleValuesPerColumn ?? 5;
       const profileSampleRows = input.profileSampleRows ?? 10000;
       const cacheKey = tableProfileCacheKey({
         connectionId: input.connectionId,
-        dialect: input.dialect,
+        dialect,
         ctx: input.ctx,
         table: table.ref,
         sampleValuesPerColumn,
@@ -361,7 +373,7 @@ export async function profileKtxRelationshipSchema(
       try {
         const tableProfile = await queryTableProfile({
           connectionId: input.connectionId,
-          dialect: input.dialect,
+          dialect,
           table,
           executor,
           ctx: input.ctx,
@@ -385,9 +397,12 @@ export async function profileKtxRelationshipSchema(
         return { cached: cachedFailure, queryCount: 0 };
       }
     },
-  );
+  });
 
   for (const result of tableResults) {
+    if (!result) {
+      continue;
+    }
     if ('tableProfile' in result) {
       queryTotal += result.tableProfile.queryCount;
       tables.push(result.tableProfile.table);
@@ -403,7 +418,7 @@ export async function profileKtxRelationshipSchema(
 
   return {
     connectionId: input.connectionId,
-    driver: input.dialect.type,
+    driver: input.driver,
     sqlAvailable: true,
     queryCount: queryTotal,
     tables,

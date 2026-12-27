@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { FieldPacket, RowDataPacket } from 'mysql2/promise';
+import { KtxQueryError } from '../../../src/errors.js';
 import { createMysqlLiveDatabaseIntrospection } from '../../../src/connectors/mysql/live-database-introspection.js';
 import { isKtxMysqlConnectionConfig, KtxMysqlScanConnector, mysqlConnectionPoolConfigFromConfig, prepareMysqlReadOnlyQuery, type KtxMysqlConnectionConfig, type KtxMysqlPoolFactory } from '../../../src/connectors/mysql/connector.js';
 import { tableRefSet } from '../../../src/context/scan/table-ref.js';
@@ -83,6 +84,12 @@ function fakePoolFactory(): KtxMysqlPoolFactory {
         ],
         [{ name: 'column_name' }, { name: 'estimated_cardinality' }],
       );
+    }
+    if (sql === 'SELECT VERSION() AS version') {
+      return mysqlResult([{ version: '8.4.7' }], [{ name: 'version' }]);
+    }
+    if (/^\s*SET SESSION max_execution_time/i.test(sql)) {
+      return mysqlResult([], []);
     }
     throw new Error(`Unexpected SQL: ${sql} params=${JSON.stringify(params)}`);
   });
@@ -172,6 +179,12 @@ function multiSchemaMysqlPoolFactory(
       expect(params).toEqual(['analytics', 'mart']);
       return mysqlResult([], []);
     }
+    if (sql === 'SELECT VERSION() AS version') {
+      return mysqlResult([{ version: '8.4.7' }], [{ name: 'version' }]);
+    }
+    if (/^\s*SET SESSION max_execution_time/i.test(sql)) {
+      return mysqlResult([], []);
+    }
     throw new Error(`Unexpected SQL: ${sql} params=${JSON.stringify(params)}`);
   });
   return {
@@ -220,6 +233,15 @@ describe('KtxMysqlScanConnector', () => {
       password: 'secret', // pragma: allowlist secret
       ssl: { rejectUnauthorized: false },
     });
+  });
+
+  it('keeps BIGINT values beyond 2^53 exact instead of rounding them', () => {
+    expect(
+      mysqlConnectionPoolConfigFromConfig({
+        connectionId: 'warehouse',
+        connection: { driver: 'mysql', host: 'db.example.test', database: 'analytics', username: 'reader' },
+      }),
+    ).toMatchObject({ supportBigNumbers: true, bigNumberStrings: false });
   });
 
   it('defaults and validates MySQL maxConnections', () => {
@@ -595,5 +617,61 @@ describe('KtxMysqlScanConnector', () => {
       ],
       foreignKeys: [],
     });
+  });
+
+  it.each([
+    {
+      server: 'MySQL',
+      version: '8.4.7',
+      errno: 3024,
+      deadline: { sql: 'SET SESSION max_execution_time = ?', params: [5_000] },
+    },
+    {
+      server: 'MariaDB',
+      version: '11.4.9-MariaDB-ubu2404',
+      errno: 1969,
+      deadline: { sql: 'SET SESSION max_statement_time = ?', params: [5] },
+    },
+  ])('applies the resolved deadline on $server and maps errno $errno to KtxQueryError', async ({ version, errno, deadline }) => {
+    const issued: Array<{ sql: string; params?: unknown }> = [];
+    const timeoutError = Object.assign(new Error('Query execution was interrupted'), { errno });
+    const poolFactory: KtxMysqlPoolFactory = {
+      createPool: vi.fn(() => ({
+        getConnection: vi.fn(async () => ({
+          query: vi.fn(async (sql: string, params?: unknown) => {
+            issued.push({ sql, params });
+            if (sql === 'SELECT VERSION() AS version') {
+              return mysqlResult([{ version }], [{ name: 'version' }]);
+            }
+            if (sql.startsWith('SET SESSION')) {
+              return mysqlResult([], []);
+            }
+            throw timeoutError;
+          }),
+          release: vi.fn(),
+        })),
+        end: vi.fn(async () => undefined),
+      })),
+    };
+    const connector = new KtxMysqlScanConnector({
+      connectionId: 'warehouse',
+      connection: {
+        driver: 'mysql',
+        host: 'db.example.test',
+        database: 'analytics',
+        username: 'reader',
+        password: 'test-password', // pragma: allowlist secret
+        query_timeout_ms: 5_000,
+      },
+      poolFactory,
+    });
+
+    const execution = connector.executeReadOnly(
+      { connectionId: 'warehouse', sql: 'select count(*) from orders' },
+      { runId: 'scan-run-1' },
+    );
+    await expect(execution).rejects.toBeInstanceOf(KtxQueryError);
+    await expect(execution).rejects.toThrow('query exceeded 5s');
+    expect(issued.filter(({ sql }) => sql.startsWith('SET SESSION'))).toEqual([deadline]);
   });
 });

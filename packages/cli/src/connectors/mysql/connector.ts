@@ -1,5 +1,6 @@
 import mysql, { type FieldPacket, type Pool, type RowDataPacket } from 'mysql2/promise';
-import { getDialectForDriver } from '../../context/connections/dialects.js';
+import { getSqlDialectForDriver } from '../../context/connections/dialects.js';
+import { resolveQueryDeadlineMs, queryDeadlineExceededError } from '../../context/connections/query-deadline.js';
 import { resolveStringReference } from '../shared/string-reference.js';
 import { assertReadOnlySql, limitSqlForExecution } from '../../context/connections/read-only-sql.js';
 import {
@@ -55,6 +56,9 @@ export interface KtxMysqlPoolConfig {
   password?: string;
   connectionLimit: number;
   waitForConnections: true;
+  supportBigNumbers: true;
+  bigNumberStrings: false;
+  allowPublicKeyRetrieval: true;
   ssl?: { rejectUnauthorized: boolean };
 }
 
@@ -282,6 +286,14 @@ function isDeniedError(error: unknown): boolean {
   );
 }
 
+// Raised when the session deadline is exceeded: 3024 (ER_QUERY_TIMEOUT) on MySQL,
+// 1969 (ER_STATEMENT_TIMEOUT) on MariaDB.
+const TIMEOUT_ERRNOS: readonly unknown[] = [3024, 1969];
+
+function isMysqlTimeoutError(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && TIMEOUT_ERRNOS.includes((error as { errno?: unknown }).errno);
+}
+
 function pushConstraintWarnings(
   warnings: KtxScanWarning[],
   schemas: readonly string[],
@@ -368,6 +380,13 @@ export function mysqlConnectionPoolConfigFromConfig(input: {
     password: stringConfigValue(merged, 'password', env),
     connectionLimit: maxConnections,
     waitForConnections: true,
+    // mysql2 parses BIGINT into a JS number by default, silently rounding values beyond 2^53
+    // (e.g. snowflake-style 17-digit IDs). Keep safe integers as numbers and return larger
+    // values as exact strings, matching the DuckDB connector's jsonSafeBigint behavior.
+    supportBigNumbers: true,
+    bigNumberStrings: false,
+    // Without TLS, mysql2 refuses MySQL 8's default caching_sha2_password login unless this is set.
+    allowPublicKeyRetrieval: true,
     ...(ssl ? { ssl: { rejectUnauthorized: ssl.rejectUnauthorized ?? false } } : {}),
   };
 }
@@ -391,8 +410,10 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
   private readonly poolFactory: KtxMysqlPoolFactory;
   private readonly endpointResolver?: KtxMysqlEndpointResolver;
   private readonly now: () => Date;
-  private readonly dialect = getDialectForDriver('mysql');
+  private readonly deadlineMs: number;
+  private readonly dialect = getSqlDialectForDriver('mysql');
   private pool: KtxMysqlPool | null = null;
+  private isMariaDb: boolean | null = null;
   private resolvedEndpoint: KtxMysqlResolvedEndpoint | null = null;
 
   constructor(options: KtxMysqlScanConnectorOptions) {
@@ -406,6 +427,7 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
     this.poolFactory = options.poolFactory ?? new DefaultMysqlPoolFactory();
     this.endpointResolver = options.endpointResolver;
     this.now = options.now ?? (() => new Date());
+    this.deadlineMs = resolveQueryDeadlineMs(this.connection);
     this.id = `mysql:${options.connectionId}`;
   }
 
@@ -763,6 +785,7 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
     const pool = await this.poolForQuery();
     const connection = await pool.getConnection();
     try {
+      await this.setSessionDeadline(connection);
       const [rows, fields] = await connection.query(assertReadOnlySql(sql), queryParams(params));
       const headers = fields.map((field) => field.name);
       const headerTypes = fields.map((field) => String(field.type ?? 'unknown'));
@@ -772,8 +795,27 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
         rows: rows.map((row) => headers.map((header) => row[header])),
         totalRows: rows.length,
       };
+    } catch (error) {
+      if (isMysqlTimeoutError(error)) {
+        throw queryDeadlineExceededError(this.deadlineMs, { cause: error });
+      }
+      throw error;
     } finally {
       connection.release();
+    }
+  }
+
+  // The session setting bounds our SELECT/WITH queries server-side. MySQL takes
+  // max_execution_time in ms; MariaDB only has max_statement_time, in seconds.
+  private async setSessionDeadline(connection: KtxMysqlConnection): Promise<void> {
+    if (this.isMariaDb === null) {
+      const [rows] = await connection.query('SELECT VERSION() AS version');
+      this.isMariaDb = /mariadb/i.test(String(rows[0]?.version));
+    }
+    if (this.isMariaDb) {
+      await connection.query('SET SESSION max_statement_time = ?', [this.deadlineMs / 1000]);
+    } else {
+      await connection.query('SET SESSION max_execution_time = ?', [this.deadlineMs]);
     }
   }
 

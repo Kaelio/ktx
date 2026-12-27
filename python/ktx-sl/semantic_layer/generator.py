@@ -15,7 +15,11 @@ from semantic_layer.models import (
     ResolvedPlan,
     SourceDefinition,
 )
-from semantic_layer.parser import ExpressionParser, quote_reserved_identifiers
+from semantic_layer.parser import (
+    ExpressionParser,
+    parse_predicate,
+    quote_reserved_identifiers,
+)
 
 # DIALECT CONVENTION:
 #   User-authored SQL fragments (measure `expr`, segment `expr`, filter,
@@ -123,7 +127,7 @@ class SqlGenerator:
             where_clauses = [
                 self._qualify_filter(f, sources, plan) for f in plan.where_filters
             ]
-            parts.append("WHERE " + " AND ".join(where_clauses))
+            parts.append("WHERE " + self._and_join(where_clauses))
 
         # GROUP BY (skip for dimension-only queries — DISTINCT handles dedup)
         dim_exprs = self._build_group_by_exprs(plan, sources)
@@ -136,7 +140,7 @@ class SqlGenerator:
                 self._expand_having_filter(f, plan, sources)
                 for f in plan.having_filters
             ]
-            parts.append("HAVING " + " AND ".join(having_clauses))
+            parts.append("HAVING " + self._and_join(having_clauses))
 
         # ORDER BY
         if plan.order_by:
@@ -315,7 +319,7 @@ class SqlGenerator:
                     f, plan, measure_cte_map, derived_inline_map
                 )
                 having_clauses.append(resolved_f)
-            parts.append("WHERE " + " AND ".join(having_clauses))
+            parts.append("WHERE " + self._and_join(having_clauses))
 
         # ORDER BY
         if plan.order_by:
@@ -389,7 +393,7 @@ class SqlGenerator:
                 where_clauses = [
                     self._qualify_filter(f, sources, plan) for f in relevant_where
                 ]
-                parts.append("  WHERE " + " AND ".join(where_clauses))
+                parts.append("  WHERE " + self._and_join(where_clauses))
 
         # GROUP BY dimension keys
         if dim_keys:
@@ -667,15 +671,14 @@ class SqlGenerator:
         """Apply a measure-level filter by injecting CASE WHEN into each aggregate."""
         try:
             tree = sqlglot.parse_one(
-                f"SELECT {quote_reserved_identifiers(expr)}", read=self.dialect
+                f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
+                read=self.dialect,
             )
             select_expr = tree.expressions[0]
             if isinstance(select_expr, exp.Alias):
                 select_expr = select_expr.this
 
-            filter_cond = sqlglot.parse_one(
-                f"SELECT {filter_sql}", read=self.dialect
-            ).expressions[0]
+            filter_cond = parse_predicate(filter_sql, self.dialect)
 
             def _make_case(inner_node):
                 return exp.Case(
@@ -721,7 +724,8 @@ class SqlGenerator:
     def _translate_custom_funcs(self, expr: str) -> str:
         """Translate custom functions: median(), percentile(), count_distinct()."""
         tree = sqlglot.parse_one(
-            f"SELECT {quote_reserved_identifiers(expr)}", read=self.dialect
+            f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
+            read=self.dialect,
         )
 
         has_custom = False
@@ -765,7 +769,8 @@ class SqlGenerator:
     def _extract_outer_aggregate(self, expr: str) -> tuple[str | None, str | None]:
         """Use AST to extract the outer aggregate function name and inner expression."""
         tree = sqlglot.parse_one(
-            f"SELECT {quote_reserved_identifiers(expr)}", read=self.dialect
+            f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
+            read=self.dialect,
         )
         select_expr = tree.expressions[0]
         if isinstance(select_expr, exp.Alias):
@@ -781,12 +786,20 @@ class SqlGenerator:
                 return func_name, inner
         return None, None
 
+    def _parse_operand(self, expr: str) -> exp.Expression:
+        """Parse an expression to inline into another, e.g. `a - b` into `x / c`."""
+        node = sqlglot.parse_one(f"SELECT {expr}", read=self.dialect).expressions[0]
+        if isinstance(node, (exp.Binary, exp.Predicate, exp.Not)):
+            return exp.paren(node, copy=False)
+        return node
+
     def _substitute_measure_refs(self, expr: str, replacements: dict[str, str]) -> str:
         """Replace bare measure name references in an expression using AST transform."""
         if not replacements:
             return expr
         tree = sqlglot.parse_one(
-            f"SELECT {quote_reserved_identifiers(expr)}", read=self.dialect
+            f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
+            read=self.dialect,
         )
 
         def _replace(node):
@@ -795,10 +808,7 @@ class SqlGenerator:
                 and not node.table
                 and node.name in replacements
             ):
-                replacement_sql = replacements[node.name]
-                return sqlglot.parse_one(
-                    f"SELECT {replacement_sql}", read=self.dialect
-                ).expressions[0]
+                return self._parse_operand(replacements[node.name])
             return node
 
         transformed = tree.transform(_replace)
@@ -855,13 +865,26 @@ class SqlGenerator:
             return self._time_trunc(dim.granularity, field)
         return field
 
+    _WEEKDAYS = frozenset(
+        {"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"}
+    )
+
+    def _bigquery_date_part(self, granularity: str) -> str:
+        # BigQuery spells a week starting on a given weekday as WEEK(MONDAY),
+        # not the bare WEEK_MONDAY that other systems accept.
+        if granularity.startswith("week_"):
+            weekday = granularity[len("week_") :]
+            if weekday in self._WEEKDAYS:
+                return f"WEEK({weekday.upper()})"
+        return granularity.upper()
+
     def _time_trunc(self, granularity: str, field: str) -> str:
         """Generate dialect-appropriate time truncation expression."""
         g = granularity.lower()
         if self.dialect == "sqlite":
             return self._sqlite_time_trunc(g, field)
         if self.dialect == "bigquery":
-            return f"DATE_TRUNC({field}, {g.upper()})"
+            return f"DATE_TRUNC({field}, {self._bigquery_date_part(g)})"
         if self.dialect == "mysql":
             return self._mysql_time_trunc(g, field)
         return f"DATE_TRUNC('{g}', {field})"
@@ -1073,10 +1096,7 @@ class SqlGenerator:
 
         # AST-based rewriting for robustness
         try:
-            tree = sqlglot.parse_one(
-                f"SELECT {quote_reserved_identifiers(filter_expr)}",
-                read=self.dialect,
-            )
+            condition = parse_predicate(filter_expr, self.dialect)
 
             def _rewrite(node):
                 if isinstance(node, (exp.AggFunc, exp.Anonymous)):
@@ -1099,8 +1119,8 @@ class SqlGenerator:
                         ).expressions[0]
                 return node
 
-            transformed = tree.transform(_rewrite)
-            return transformed.expressions[0].sql(dialect=self.dialect)
+            transformed = condition.transform(_rewrite)
+            return transformed.sql(dialect=self.dialect)
         except Exception:
             logger.debug(
                 "AST-based HAVING rewrite failed for locality filter, falling back to regex: %s",
@@ -1258,7 +1278,8 @@ class SqlGenerator:
         """Qualify bare column references in a computed column expression with the source name."""
         try:
             tree = sqlglot.parse_one(
-                f"SELECT {quote_reserved_identifiers(expr)}", read=self.dialect
+                f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
+                read=self.dialect,
             )
 
             def _qualify(node: exp.Expression) -> exp.Expression:
@@ -1292,9 +1313,7 @@ class SqlGenerator:
             return expr
 
         try:
-            tree = sqlglot.parse_one(
-                f"SELECT {quote_reserved_identifiers(expr)}", read=self.dialect
-            )
+            condition = parse_predicate(expr, self.dialect)
 
             changed = False
 
@@ -1309,9 +1328,9 @@ class SqlGenerator:
                         ).expressions[0]
                 return node
 
-            transformed = tree.transform(_replace)
+            transformed = condition.transform(_replace)
             if changed:
-                return transformed.expressions[0].sql(dialect=self.dialect)
+                return transformed.sql(dialect=self.dialect)
         except Exception:
             logger.debug("AST-based computed column expansion failed for: %s", expr)
 
@@ -1320,6 +1339,17 @@ class SqlGenerator:
     def _qualify_expr(self, expr: str, sources: dict[str, SourceDefinition]) -> str:
         """Expand computed column references in expressions."""
         return self._expand_computed_columns(expr, sources)
+
+    def _and_join(self, clauses: list[str]) -> str:
+        """Combine filters with AND, keeping `a OR b` as one condition."""
+        if len(clauses) == 1:
+            return clauses[0]
+        return " AND ".join(
+            f"({c})"
+            if isinstance(parse_predicate(c, self.dialect), (exp.Or, exp.Xor))
+            else c
+            for c in clauses
+        )
 
     def _qualify_filter(
         self, f: str, sources: dict[str, SourceDefinition], plan: ResolvedPlan
@@ -1357,13 +1387,7 @@ class SqlGenerator:
 
         # Use AST to find and replace column references matching measure names
         try:
-            tree = sqlglot.parse_one(
-                f"SELECT * WHERE {quote_reserved_identifiers(f)}",
-                dialect=self.dialect,
-            )
-            where = tree.find(exp.Where)
-            if not where:
-                return f
+            condition = parse_predicate(f, self.dialect)
 
             changed = False
 
@@ -1376,19 +1400,13 @@ class SqlGenerator:
                         qualified = f"{table}.{col_name}"
                         if qualified in measure_expr_map:
                             changed = True
-                            return sqlglot.parse_one(
-                                f"SELECT {measure_expr_map[qualified]}",
-                                read=self.dialect,
-                            ).expressions[0]
+                            return self._parse_operand(measure_expr_map[qualified])
                     elif col_name in measure_expr_map:
                         changed = True
-                        return sqlglot.parse_one(
-                            f"SELECT {measure_expr_map[col_name]}",
-                            read=self.dialect,
-                        ).expressions[0]
+                        return self._parse_operand(measure_expr_map[col_name])
                 return node
 
-            new_where = where.this.transform(_replace)
+            new_where = condition.transform(_replace)
             if changed:
                 return new_where.sql(dialect=self.dialect)
         except Exception:
@@ -1412,7 +1430,7 @@ class SqlGenerator:
         try:
             # Quote reserved-word identifiers so target dialect parsers do not
             # confuse them with keywords (e.g. Snowflake's SAMPLE, QUALIFY).
-            quoted_outer = quote_reserved_identifiers(outer_sql)
+            quoted_outer = quote_reserved_identifiers(outer_sql, self.dialect)
             results = sqlglot.transpile(
                 quoted_outer, read=self.dialect, write=self.dialect
             )

@@ -1,10 +1,12 @@
-import type { KtxDialect } from '../connections/dialects.js';
+import type { KtxSqlDialect } from '../connections/dialects.js';
+import { incompatibleBigQueryKeyTypes } from '../connections/bigquery-types.js';
 import type { KtxEnrichedColumn, KtxEnrichedSchema, KtxEnrichedTable, KtxRelationshipType } from './enrichment-types.js';
+import type { KtxRelationshipDetectionBudget } from './relationship-detection-budget.js';
 import {
   type KtxRelationshipProfileArtifact,
   type KtxRelationshipReadOnlyExecutor,
 } from './relationship-profiling.js';
-import type { KtxQueryResult, KtxScanContext, KtxTableRef } from './types.js';
+import type { KtxProgressPort, KtxQueryResult, KtxScanContext, KtxTableRef } from './types.js';
 
 type KtxCompositeRelationshipStatus = 'accepted' | 'review' | 'rejected';
 
@@ -56,7 +58,7 @@ export interface KtxCompositeRelationshipCandidate {
 
 export interface DiscoverKtxCompositeRelationshipsInput {
   connectionId: string;
-  dialect: KtxDialect;
+  dialect: KtxSqlDialect;
   schema: KtxEnrichedSchema;
   profiles: KtxRelationshipProfileArtifact;
   executor: KtxRelationshipReadOnlyExecutor | null;
@@ -66,6 +68,8 @@ export interface DiscoverKtxCompositeRelationshipsInput {
   minPrimaryKeyUniqueness?: number;
   minSourceCoverage?: number;
   maxViolationRatio?: number;
+  budget?: KtxRelationshipDetectionBudget;
+  progress?: KtxProgressPort;
 }
 
 export interface DiscoverKtxCompositeRelationshipsResult {
@@ -227,11 +231,11 @@ function sqlSuffix(fragment: string): string {
   return fragment ? ` ${fragment}` : '';
 }
 
-function aliasedTupleSelect(dialect: KtxDialect, columns: readonly string[]): string {
+function aliasedTupleSelect(dialect: KtxSqlDialect, columns: readonly string[]): string {
   return columns.map((column, index) => `${dialect.quoteIdentifier(column)} AS c${index}`).join(', ');
 }
 
-function nonNullPredicate(dialect: KtxDialect, columns: readonly string[]): string {
+function nonNullPredicate(dialect: KtxSqlDialect, columns: readonly string[]): string {
   return columns.map((column) => `${dialect.quoteIdentifier(column)} IS NOT NULL`).join(' AND ');
 }
 
@@ -242,7 +246,7 @@ function tupleEquality(columns: number): string {
 }
 
 function buildTupleDistinctSql(input: {
-  dialect: KtxDialect;
+  dialect: KtxSqlDialect;
   table: KtxTableRef;
   columns: readonly string[];
 }): string {
@@ -257,7 +261,7 @@ function buildTupleDistinctSql(input: {
 }
 
 function buildCompositeCoverageSql(input: {
-  dialect: KtxDialect;
+  dialect: KtxSqlDialect;
   childTable: KtxTableRef;
   childColumns: readonly string[];
   parentTable: KtxTableRef;
@@ -322,7 +326,7 @@ function hasAcceptedSubset(
 
 async function detectCompositePrimaryKeys(input: {
   connectionId: string;
-  dialect: KtxDialect;
+  dialect: KtxSqlDialect;
   table: KtxEnrichedTable;
   profiles: KtxRelationshipProfileArtifact;
   executor: KtxRelationshipReadOnlyExecutor;
@@ -414,19 +418,27 @@ function columnsByName(table: KtxEnrichedTable): Map<string, KtxEnrichedColumn> 
   return new Map(table.columns.map((column) => [column.name, column]));
 }
 
-function compatibleTuple(sourceColumns: readonly KtxEnrichedColumn[], targetColumns: readonly KtxEnrichedColumn[]): boolean {
+function compatibleTuple(
+  dialect: KtxSqlDialect,
+  sourceColumns: readonly KtxEnrichedColumn[],
+  targetColumns: readonly KtxEnrichedColumn[],
+): boolean {
   if (sourceColumns.length !== targetColumns.length) {
     return false;
   }
   return sourceColumns.every((source, index) => {
     const target = targetColumns[index];
-    return Boolean(target) && source.dimensionType === target.dimensionType;
+    return (
+      target !== undefined &&
+      source.dimensionType === target.dimensionType &&
+      !incompatibleBigQueryKeyTypes(dialect.type, source.nativeType, target.nativeType)
+    );
   });
 }
 
 async function validateCompositeRelationship(input: {
   connectionId: string;
-  dialect: KtxDialect;
+  dialect: KtxSqlDialect;
   sourceTable: KtxEnrichedTable;
   sourceColumns: readonly KtxEnrichedColumn[];
   targetKey: KtxCompositePrimaryKeyCandidate;
@@ -536,7 +548,13 @@ export async function discoverKtxCompositeRelationships(
   const primaryKeys: KtxCompositePrimaryKeyCandidate[] = [];
   let queryCount = 0;
 
-  for (const table of tables) {
+  for (const [index, table] of tables.entries()) {
+    if (input.budget?.check()) {
+      break;
+    }
+    await input.progress?.update((index + 1) / tables.length, `Probing composite keys ${index + 1}/${tables.length}`, {
+      transient: true,
+    });
     const result = await detectCompositePrimaryKeys({
       connectionId: input.connectionId,
       dialect: input.dialect,
@@ -554,6 +572,9 @@ export async function discoverKtxCompositeRelationships(
 
   const relationships: KtxCompositeRelationshipCandidate[] = [];
   for (const targetKey of primaryKeys) {
+    if (input.budget?.check()) {
+      break;
+    }
     const targetTable = tableByName.get(targetKey.table.name);
     if (!targetTable) {
       continue;
@@ -568,6 +589,9 @@ export async function discoverKtxCompositeRelationships(
     }
 
     for (const sourceTable of tables) {
+      if (input.budget?.check()) {
+        break;
+      }
       if (sourceTable.id === targetTable.id) {
         continue;
       }
@@ -576,7 +600,7 @@ export async function discoverKtxCompositeRelationships(
         const column = sourceColumnByName.get(columnName);
         return column ? [column] : [];
       });
-      if (sourceColumns.length !== targetKey.columns.length || !compatibleTuple(sourceColumns, targetColumns)) {
+      if (!compatibleTuple(input.dialect, sourceColumns, targetColumns)) {
         continue;
       }
 

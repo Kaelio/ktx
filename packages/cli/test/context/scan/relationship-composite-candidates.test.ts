@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { getDialectForDriver } from '../../../src/context/connections/dialects.js';
+import { getSqlDialectForDriver } from '../../../src/context/connections/dialects.js';
 import { snapshotToKtxEnrichedSchema } from '../../../src/context/scan/local-enrichment.js';
 import { loadKtxRelationshipBenchmarkFixture, maskKtxRelationshipBenchmarkSnapshot } from '../../../src/context/scan/relationship-benchmarks.js';
 import { discoverKtxCompositeRelationships } from '../../../src/context/scan/relationship-composite-candidates.js';
@@ -32,6 +32,35 @@ class TestSqliteExecutor implements KtxRelationshipReadOnlyExecutor {
 }
 
 describe('composite relationship discovery detector', () => {
+  it.each([['BYTES', 1], ['STRING', 0]] as const)(
+    'compares a BigQuery composite BYTES(16) key with a %s child component',
+    async (childType, expectedRelationships) => {
+      const fixtureRoot = new URL('../../fixtures/relationship-benchmarks', import.meta.url);
+      const fixture = await loadKtxRelationshipBenchmarkFixture(join(fixtureRoot.pathname, 'composite_keys_no_declared_constraints'));
+      const snapshot = maskKtxRelationshipBenchmarkSnapshot(fixture.snapshot, 'declared_pks_and_declared_fks_removed');
+      const schema = snapshotToKtxEnrichedSchema(snapshot, new Map());
+      const executor = new TestSqliteExecutor(fixture.dataPath!);
+      const ctx = { runId: 'mixed-key-types' };
+      try {
+        const profiles = await profileKtxRelationshipSchema({
+          connectionId: snapshot.connectionId, driver: snapshot.driver, dialect: getSqlDialectForDriver(snapshot.driver), schema, executor, ctx,
+        });
+        for (const table of schema.tables) {
+          const key = table.columns.find((item) => item.name === 'order_id')!;
+          key.nativeType = table.ref.name === 'order_lines' ? 'BYTES(16)' : childType;
+          key.normalizedType = getSqlDialectForDriver('bigquery').mapDataType(key.nativeType);
+          key.dimensionType = 'string';
+        }
+        const result = await discoverKtxCompositeRelationships({
+          connectionId: snapshot.connectionId, dialect: getSqlDialectForDriver('bigquery'), schema, profiles, executor, ctx,
+        });
+        expect(result.relationships).toHaveLength(expectedRelationships);
+      } finally {
+        executor.close();
+      }
+    },
+  );
+
   it('infers composite primary keys and validates composite foreign keys from row evidence', async () => {
     const fixtureRoot = new URL('../../fixtures/relationship-benchmarks', import.meta.url);
     const fixture = await loadKtxRelationshipBenchmarkFixture(
@@ -42,7 +71,8 @@ describe('composite relationship discovery detector', () => {
     const executor = new TestSqliteExecutor(fixture.dataPath ?? '');
     const profiles = await profileKtxRelationshipSchema({
       connectionId: snapshot.connectionId,
-      dialect: getDialectForDriver(snapshot.driver),
+      driver: snapshot.driver,
+      dialect: getSqlDialectForDriver(snapshot.driver),
       schema,
       executor,
       ctx: { runId: 'test:composite-profile' },
@@ -50,7 +80,7 @@ describe('composite relationship discovery detector', () => {
 
     const result = await discoverKtxCompositeRelationships({
       connectionId: snapshot.connectionId,
-      dialect: getDialectForDriver(snapshot.driver),
+      dialect: getSqlDialectForDriver(snapshot.driver),
       schema,
       profiles,
       executor,

@@ -2,11 +2,13 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { getDialectForDriver } from '../../../src/context/connections/dialects.js';
+import { getSqlDialectForDriver } from '../../../src/context/connections/dialects.js';
 import type { KtxEnrichedColumn, KtxEnrichedSchema, KtxEnrichedTable } from '../../../src/context/scan/enrichment-types.js';
 import { snapshotToKtxEnrichedSchema } from '../../../src/context/scan/local-enrichment.js';
 import { loadKtxRelationshipBenchmarkFixture, maskKtxRelationshipBenchmarkSnapshot } from '../../../src/context/scan/relationship-benchmarks.js';
+import { generateKtxRelationshipDiscoveryCandidates } from '../../../src/context/scan/relationship-candidates.js';
 import { createKtxRelationshipProfileCache, profileKtxRelationshipSchema } from '../../../src/context/scan/relationship-profiling.js';
+import { validateKtxRelationshipDiscoveryCandidates } from '../../../src/context/scan/relationship-validation.js';
 import type { KtxQueryResult, KtxReadOnlyQueryInput, KtxScanContext } from '../../../src/context/scan/types.js';
 
 class InMemorySqliteExecutor {
@@ -99,6 +101,50 @@ describe('relationship profiling', () => {
     executor = null;
   });
 
+  it('profiles BigQuery binary keys in bytes and validates the native foreign key', async () => {
+    executor = new InMemorySqliteExecutor();
+    executor.db.function('byte_length', (value: Buffer) => value.length);
+    executor.db.function('to_hex', (value: Buffer) => value.toString('hex'));
+    executor.db.exec(`
+      CREATE TABLE accounts (id BLOB, previous_keys TEXT);
+      CREATE TABLE users (account_id BLOB);
+      INSERT INTO accounts VALUES (X'ff000000000000000000000000000001', '[]');
+      INSERT INTO users SELECT id FROM accounts;
+    `);
+    const columnType = { nativeType: 'BYTES(16)', normalizedType: 'VARBINARY', dimensionType: 'string' } as const;
+    const testSchema = schema([
+      table('accounts', [
+        column('accounts', 'id', { ...columnType, primaryKey: true }),
+        column('accounts', 'previous_keys', { nativeType: 'ARRAY<BYTES(16)>', normalizedType: 'ARRAY<BYTES(16)>', dimensionType: 'string' }),
+      ]),
+      table('users', [column('users', 'account_id', columnType)]),
+    ]);
+    const input = {
+      connectionId: 'warehouse', dialect: getSqlDialectForDriver('bigquery'), executor, ctx: { runId: 'binary-keys' },
+    };
+    const profiles = await profileKtxRelationshipSchema({ ...input, driver: 'bigquery', schema: testSchema });
+
+    expect(profiles.warnings).toEqual([]);
+    expect(profiles.columns['accounts.previous_keys']).toBeUndefined();
+    expect(profiles.columns['accounts.id']).toMatchObject({
+      distinctCount: 1, minTextLength: 16, maxTextLength: 16, sampleValues: ['ff000000000000000000000000000001'],
+    });
+    const candidates = generateKtxRelationshipDiscoveryCandidates(testSchema, { profiles });
+    const coverageQueries = vi.spyOn(executor, 'executeReadOnly');
+    const validated = await validateKtxRelationshipDiscoveryCandidates({
+      ...input, candidates, profiles, tableCount: testSchema.tables.length,
+    });
+    expect(validated).toContainEqual(expect.objectContaining({
+      from: expect.objectContaining({ columns: ['account_id'] }),
+      to: expect.objectContaining({ columns: ['id'] }),
+      status: 'accepted',
+      validation: expect.objectContaining({ overlap: 1, sourceCoverage: 1 }),
+    }));
+    const sql = coverageQueries.mock.calls[0]?.[0].sql;
+    expect(sql).toContain('SELECT DISTINCT `account_id` AS value');
+    expect(sql).toContain('SELECT DISTINCT `id` AS value');
+  });
+
   it('keeps profiling on the batched table path', async () => {
     const source = await readFile(new URL('../../../src/context/scan/relationship-profiling.ts', import.meta.url), 'utf-8');
 
@@ -121,7 +167,8 @@ describe('relationship profiling', () => {
 
     const result = await profileKtxRelationshipSchema({
       connectionId: 'warehouse',
-      dialect: getDialectForDriver('sqlite'),
+      driver: 'sqlite',
+      dialect: getSqlDialectForDriver('sqlite'),
       schema: schema([
         table('accounts', [
           column('accounts', 'id', { primaryKey: false, nullable: false }),
@@ -183,7 +230,8 @@ describe('relationship profiling', () => {
 
     const result = await profileKtxRelationshipSchema({
       connectionId: 'warehouse',
-      dialect: getDialectForDriver('sqlite'),
+      driver: 'sqlite',
+      dialect: getSqlDialectForDriver('sqlite'),
       schema: schema([
         table('accounts', [
           column('accounts', 'id', { nullable: false }),
@@ -226,7 +274,8 @@ describe('relationship profiling', () => {
 
     const profiles = await profileKtxRelationshipSchema({
       connectionId: 'warehouse',
-      dialect: getDialectForDriver('sqlite'),
+      driver: 'sqlite',
+      dialect: getSqlDialectForDriver('sqlite'),
       schema: schema([
         table('accounts', [
           column('accounts', 'id', { nullable: false }),
@@ -277,7 +326,8 @@ describe('relationship profiling', () => {
 
     const first = await profileKtxRelationshipSchema({
       connectionId: 'warehouse',
-      dialect: getDialectForDriver('sqlite'),
+      driver: 'sqlite',
+      dialect: getSqlDialectForDriver('sqlite'),
       schema: relationshipSchema,
       executor,
       ctx: { runId: 'profile-cache-run' },
@@ -285,7 +335,8 @@ describe('relationship profiling', () => {
     });
     const second = await profileKtxRelationshipSchema({
       connectionId: 'warehouse',
-      dialect: getDialectForDriver('sqlite'),
+      driver: 'sqlite',
+      dialect: getSqlDialectForDriver('sqlite'),
       schema: relationshipSchema,
       executor,
       ctx: { runId: 'profile-cache-run' },
@@ -293,7 +344,8 @@ describe('relationship profiling', () => {
     });
     const third = await profileKtxRelationshipSchema({
       connectionId: 'warehouse',
-      dialect: getDialectForDriver('sqlite'),
+      driver: 'sqlite',
+      dialect: getSqlDialectForDriver('sqlite'),
       schema: relationshipSchema,
       executor,
       ctx: { runId: 'profile-cache-fresh-run' },
@@ -322,7 +374,8 @@ describe('relationship profiling', () => {
     try {
       const result = await profileKtxRelationshipSchema({
         connectionId: fixture.snapshot.connectionId,
-        dialect: getDialectForDriver(fixture.snapshot.driver),
+        driver: fixture.snapshot.driver,
+        dialect: getSqlDialectForDriver(fixture.snapshot.driver),
         schema: snapshotToKtxEnrichedSchema(maskedSnapshot, new Map()),
         executor: scaleExecutor,
         ctx: { runId: 'scale-stress-profile-query-count' },
@@ -367,7 +420,8 @@ describe('relationship profiling', () => {
 
     await profileKtxRelationshipSchema({
       connectionId: 'warehouse',
-      dialect: getDialectForDriver('sqlite'),
+      driver: 'sqlite',
+      dialect: getSqlDialectForDriver('sqlite'),
       schema: schemaWithTables(['accounts', 'orders', 'payments', 'refunds']),
       executor,
       ctx: { runId: 'profile-concurrency' },
@@ -403,7 +457,8 @@ describe('relationship profiling', () => {
 
     const result = await profileKtxRelationshipSchema({
       connectionId: 'warehouse',
-      dialect: getDialectForDriver('sqlite'),
+      driver: 'sqlite',
+      dialect: getSqlDialectForDriver('sqlite'),
       schema: schemaWithTables(['accounts', 'orders']),
       executor,
       ctx: { runId: 'profile-error-isolated' },

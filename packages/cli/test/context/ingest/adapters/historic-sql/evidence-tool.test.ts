@@ -31,7 +31,7 @@ describe('emit_historic_sql_evidence tool', () => {
         toolCallId: 'call-1',
         messages: [],
         abortSignal: new AbortController().signal,
-        experimental_context: {
+        context: {
           connectionId: 'warehouse',
           session: {
             ingest: { runId: 'run-1', jobId: 'job-1', syncId: 'sync-1', sourceKey: 'historic-sql' },
@@ -82,7 +82,7 @@ describe('emit_historic_sql_evidence tool', () => {
           toolCallId: 'call-1',
           messages: [],
           abortSignal: new AbortController().signal,
-          experimental_context: {
+          context: {
             connectionId: 'warehouse',
             session: {
               ingest: { runId: 'run-1', jobId: 'job-1', syncId: 'sync-1', sourceKey: 'historic-sql' },
@@ -115,7 +115,7 @@ describe('emit_historic_sql_evidence tool', () => {
           toolCallId: 'call-1',
           messages: [],
           abortSignal: new AbortController().signal,
-          experimental_context: {
+          context: {
             connectionId: 'warehouse',
             session: {
               ingest: { runId: 'run-1', jobId: 'job-1', syncId: 'sync-1', sourceKey: 'notion' },

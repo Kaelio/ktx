@@ -1,5 +1,7 @@
 import { createPrivateKey } from 'node:crypto';
-import { getDialectForDriver } from '../../context/connections/dialects.js';
+import { getSqlDialectForDriver } from '../../context/connections/dialects.js';
+import { resolveQueryDeadlineMs, queryDeadlineExceededError } from '../../context/connections/query-deadline.js';
+import { jsonSafeBigint } from '../shared/duckdb-json-safe.js';
 import { resolveStringReference } from '../shared/string-reference.js';
 import { assertReadOnlySql, limitSqlForExecution } from '../../context/connections/read-only-sql.js';
 import { tryConstraintQuery } from '../../context/scan/constraint-discovery.js';
@@ -33,7 +35,7 @@ import { configureSnowflakeSdkLogger } from './sdk-logger.js';
 
 export interface KtxSnowflakeConnectionConfig {
   driver?: string;
-  authMethod?: 'password' | 'rsa';
+  authMethod?: 'password' | 'rsa' | 'oauth' | 'pat' | 'externalbrowser';
   account?: string;
   warehouse?: string;
   database?: string;
@@ -43,23 +45,28 @@ export interface KtxSnowflakeConnectionConfig {
   password?: string;
   privateKey?: string;
   passphrase?: string;
+  token?: string;
   role?: string;
   maxConnections?: number;
   [key: string]: unknown;
 }
 
 export interface KtxSnowflakeResolvedConnectionConfig {
-  authMethod: 'password' | 'rsa';
+  authMethod: 'password' | 'rsa' | 'oauth' | 'pat' | 'externalbrowser';
   account: string;
   warehouse: string;
   database: string;
   schemas: string[];
-  username: string;
+  username?: string;
   password?: string;
   privateKey?: string;
   passphrase?: string;
+  token?: string;
+  /** Re-reads the token source (env var or file) so a rotated short-lived token is picked up on each new pooled connection. */
+  refreshToken?: () => string;
   role?: string;
   maxConnections: number;
+  deadlineMs: number;
 }
 
 export interface KtxSnowflakeRawColumnMetadata {
@@ -181,6 +188,22 @@ function isDeniedError(error: unknown): boolean {
   return false;
 }
 
+// Snowflake cancels with code 604 and a "reached its statement ... timeout"
+// message once STATEMENT_TIMEOUT_IN_SECONDS elapses.
+function isSnowflakeTimeoutError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+  const code = (error as { code?: unknown }).code;
+  const message = (error as { message?: unknown }).message;
+  return (
+    code === 604 ||
+    code === '604' ||
+    code === '000604' ||
+    (typeof message === 'string' && /reached its (statement|warehouse) .*timeout/i.test(message))
+  );
+}
+
 function normalizeSnowflakeValue(value: unknown, columnType?: string): unknown {
   if (columnType && DATE_TYPES.some((type) => columnType.toUpperCase().includes(type))) {
     if (typeof value === 'number') {
@@ -189,6 +212,10 @@ function normalizeSnowflakeValue(value: unknown, columnType?: string): unknown {
     if (value instanceof Date) {
       return value.toISOString();
     }
+  }
+  // With jsTreatIntegerAsBigInt, whole numbers arrive as big-integer objects.
+  if (columnType === 'fixed' && typeof value === 'object' && value !== null) {
+    return jsonSafeBigint(BigInt(String(value)));
   }
   if (typeof value === 'string') {
     const trimmed = value.trim();
@@ -247,6 +274,12 @@ export function snowflakeConnectionConfigFromConfig(input: {
   }
   const env = input.env ?? process.env;
   const authMethod = input.connection?.authMethod ?? 'password';
+  const knownAuthMethods = ['password', 'rsa', 'oauth', 'pat', 'externalbrowser'];
+  if (!knownAuthMethods.includes(authMethod)) {
+    throw new Error(
+      `connections.${input.connectionId}.authMethod "${authMethod}" is not supported; use one of ${knownAuthMethods.join(', ')}`,
+    );
+  }
   const account = stringConfigValue(input.connection, 'account', env);
   const warehouse = stringConfigValue(input.connection, 'warehouse', env);
   const database = stringConfigValue(input.connection, 'database', env);
@@ -260,8 +293,11 @@ export function snowflakeConnectionConfigFromConfig(input: {
   if (!database) {
     throw new Error(`Native Snowflake connector requires connections.${input.connectionId}.database`);
   }
-  if (!username) {
-    throw new Error(`Native Snowflake connector requires connections.${input.connectionId}.username`);
+  // username is required for password/rsa; optional for oauth/pat/externalbrowser.
+  if (authMethod === 'password' || authMethod === 'rsa') {
+    if (!username) {
+      throw new Error(`Native Snowflake connector requires connections.${input.connectionId}.username`);
+    }
   }
   assertSafeSnowflakeIdentifier(warehouse, 'warehouse');
   assertSafeSnowflakeIdentifier(database, 'database');
@@ -275,13 +311,14 @@ export function snowflakeConnectionConfigFromConfig(input: {
     warehouse,
     database,
     schemas: resolvedSchemas,
-    username,
+    ...(username ? { username } : {}),
     maxConnections: positiveIntegerConfigValue({
       connection: input.connection,
       key: 'maxConnections',
       connectionId: input.connectionId,
       defaultValue: 4,
     }),
+    deadlineMs: resolveQueryDeadlineMs(input.connection),
   };
   const role = stringConfigValue(input.connection, 'role', env);
   if (role) {
@@ -297,7 +334,19 @@ export function snowflakeConnectionConfigFromConfig(input: {
     if (!resolved.privateKey) {
       throw new Error(`Native Snowflake connector requires connections.${input.connectionId}.privateKey for RSA auth`);
     }
-  } else {
+  } else if (authMethod === 'oauth' || authMethod === 'pat') {
+    const connection = input.connection;
+    const connectionId = input.connectionId;
+    const refreshToken = (): string => {
+      const token = stringConfigValue(connection, 'token', env);
+      if (!token) {
+        throw new Error(`Native Snowflake connector requires connections.${connectionId}.token for ${authMethod} auth`);
+      }
+      return token;
+    };
+    resolved.token = refreshToken();
+    resolved.refreshToken = refreshToken;
+  } else if (authMethod !== 'externalbrowser') {
     resolved.password = stringConfigValue(input.connection, 'password', env);
     if (!resolved.password) {
       throw new Error(`Native Snowflake connector requires connections.${input.connectionId}.password`);
@@ -339,13 +388,23 @@ class SnowflakeSdkDriver implements KtxSnowflakeDriver {
 
   async query(sql: string, params?: unknown): Promise<KtxQueryResult> {
     const binds = Array.isArray(params) ? toSnowflakeBinds(params) : undefined;
+    const statementTimeoutSeconds = Math.ceil(this.resolved.deadlineMs / 1000);
     try {
       const pool = await this.getPool();
-      const result = await pool.use(async (connection: snowflake.Connection) =>
-        this.executeSnowflakeQuery(connection, sql, binds),
-      );
+      const result = await pool.use(async (connection: snowflake.Connection) => {
+        // Bound the statement server-side; Snowflake cancels and frees the
+        // warehouse slot when STATEMENT_TIMEOUT_IN_SECONDS is reached.
+        await this.executeSnowflakeQuery(
+          connection,
+          `ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = ${statementTimeoutSeconds}`,
+        );
+        return this.executeSnowflakeQuery(connection, sql, binds);
+      });
       return { ...result, totalRows: result.rows.length, rowCount: result.rows.length };
     } catch (error) {
+      if (isSnowflakeTimeoutError(error)) {
+        throw queryDeadlineExceededError(this.resolved.deadlineMs, { cause: error });
+      }
       const message = error instanceof Error ? error.message : String(error);
       if (/timeout/i.test(message) && /pool|acquire/i.test(message)) {
         throw new Error(
@@ -458,14 +517,25 @@ class SnowflakeSdkDriver implements KtxSnowflakeDriver {
 
   private async getPool(): Promise<ReturnType<typeof snowflake.createPool>> {
     if (!this.pool) {
-      this.pool = snowflake.createPool(await this.resolveConnectionOptions(), {
-        min: 0,
-        max: this.resolved.maxConnections,
-        evictionRunIntervalMillis: 30_000,
-        acquireTimeoutMillis: 60_000,
-      });
+      this.pool = snowflake.createPool(await this.resolveConnectionOptions(), this.poolPolicy());
     }
     return this.pool;
+  }
+
+  private poolPolicy(): { min: number; max: number; evictionRunIntervalMillis: number; idleTimeoutMillis?: number; acquireTimeoutMillis: number } {
+    if (this.resolved.authMethod !== 'externalbrowser') {
+      return { min: 0, max: this.resolved.maxConnections, evictionRunIntervalMillis: 30_000, acquireTimeoutMillis: 60_000 };
+    }
+    // externalbrowser opens a system browser for SSO/MFA (default 120s per attempt, see
+    // WAIT_FOR_BROWSER_ACTION_TIMEOUT in the SDK). Keep at least one connection warm and
+    // avoid idle eviction so a scan doesn't force a repeat login mid-run, and give acquire
+    // more headroom than the SDK's own browser timeout so the pool never gives up first.
+    return {
+      min: 1,
+      max: this.resolved.maxConnections,
+      evictionRunIntervalMillis: 0,
+      acquireTimeoutMillis: 150_000,
+    };
   }
 
   private async resolveConnectionOptions(): Promise<snowflake.ConnectionOptions> {
@@ -486,11 +556,32 @@ class SnowflakeSdkDriver implements KtxSnowflakeDriver {
       role: this.resolved.role,
       clientSessionKeepAlive: true,
       clientSessionKeepAliveHeartbeatFrequency: 900,
+      // By default the SDK rounds whole numbers beyond 2^53.
+      jsTreatIntegerAsBigInt: true,
       ...patch?.sdkOptions,
     };
-    return this.resolved.authMethod === 'rsa'
-      ? { ...baseConfig, authenticator: 'SNOWFLAKE_JWT', privateKey: this.decryptPrivateKey() }
-      : { ...baseConfig, password: this.resolved.password };
+    if (this.resolved.authMethod === 'rsa') {
+      return { ...baseConfig, authenticator: 'SNOWFLAKE_JWT', privateKey: this.decryptPrivateKey() };
+    }
+    if (this.resolved.authMethod === 'oauth' || this.resolved.authMethod === 'pat') {
+      const authenticator = this.resolved.authMethod === 'oauth' ? 'OAUTH' : 'PROGRAMMATIC_ACCESS_TOKEN';
+      const refreshToken = this.resolved.refreshToken;
+      const fallbackToken = this.resolved.token;
+      return {
+        ...baseConfig,
+        authenticator,
+        // The pool reuses this options object for every new physical connection it opens
+        // (min: 0 plus idle eviction means that can happen well after construction), so
+        // re-read a short-lived token each time rather than baking in the value from setup.
+        get token() {
+          return refreshToken ? refreshToken() : fallbackToken;
+        },
+      };
+    }
+    if (this.resolved.authMethod === 'externalbrowser') {
+      return { ...baseConfig, authenticator: 'EXTERNALBROWSER' };
+    }
+    return { ...baseConfig, password: this.resolved.password };
   }
 
   private async executeSnowflakeQuery(
@@ -547,7 +638,7 @@ export class KtxSnowflakeScanConnector implements KtxScanConnector {
 
   private readonly resolved: KtxSnowflakeResolvedConnectionConfig;
   private readonly driverFactory: KtxSnowflakeDriverFactory;
-  private readonly dialect = getDialectForDriver('snowflake');
+  private readonly dialect = getSqlDialectForDriver('snowflake');
   private readonly now: () => Date;
   private driverInstance: KtxSnowflakeDriver | null = null;
 

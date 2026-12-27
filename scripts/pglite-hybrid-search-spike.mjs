@@ -156,7 +156,7 @@ async function main() {
   const importTimer = await timed('dynamic import @electric-sql/pglite', async () => {
     const [{ PGlite }, { vector }, { pg_trgm }] = await Promise.all([
       import('@electric-sql/pglite'),
-      import('@electric-sql/pglite/vector'),
+      import('@electric-sql/pglite-pgvector'),
       import('@electric-sql/pglite/contrib/pg_trgm'),
     ]);
     return { PGlite, vector, pg_trgm };

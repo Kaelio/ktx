@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { KtxCoreConfig } from '../../../src/context/core/config.js';
 import { GitService } from '../../../src/context/core/git.service.js';
 
@@ -83,14 +83,27 @@ describe('GitService', () => {
       expect(config).toMatch(/\[maintenance]\n\s+autoDetach = false/);
     });
 
-    it('initializes when release automation sets GIT_ASKPASS', async () => {
-      const releaseEnvDir = await mkdtemp(join(tmpdir(), 'git-service-release-env-'));
-      const previousAskPass = process.env.GIT_ASKPASS;
-      process.env.GIT_ASKPASS = 'echo';
+    it.each([
+      ['release automation sets GIT_ASKPASS', { GIT_ASKPASS: 'echo' }],
+      ['ktx runs under `git -c`', { GIT_CONFIG_PARAMETERS: "'core.pager'='less'" }],
+      [
+        'the shell injects git config',
+        {
+          GIT_CONFIG_COUNT: '1',
+          GIT_CONFIG_KEY_0: 'url.https://example.com/.insteadOf',
+          GIT_CONFIG_VALUE_0: 'git@example.com:',
+        },
+      ],
+      ['the shell overrides the SSH command', { GIT_SSH_COMMAND: 'ssh -v' }],
+    ])('initializes when %s', async (_name, env) => {
+      const configDir = await mkdtemp(join(tmpdir(), 'git-service-env-'));
+      for (const [key, value] of Object.entries(env)) {
+        vi.stubEnv(key, value);
+      }
 
       try {
-        const releaseEnvService = new GitService({
-          storage: { configDir: releaseEnvDir, homeDir: releaseEnvDir },
+        const envService = new GitService({
+          storage: { configDir, homeDir: configDir },
           git: {
             userName: 'Test User',
             userEmail: 'test@example.com',
@@ -100,14 +113,10 @@ describe('GitService', () => {
           },
         });
 
-        await expect(releaseEnvService.onModuleInit()).resolves.toBeUndefined();
+        await expect(envService.onModuleInit()).resolves.toBeUndefined();
       } finally {
-        if (previousAskPass === undefined) {
-          delete process.env.GIT_ASKPASS;
-        } else {
-          process.env.GIT_ASKPASS = previousAskPass;
-        }
-        await rm(releaseEnvDir, { recursive: true, force: true });
+        vi.unstubAllEnvs();
+        await rm(configDir, { recursive: true, force: true });
       }
     });
   });

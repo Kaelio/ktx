@@ -1,4 +1,4 @@
-import type { LanguageModel, TelemetrySettings, ToolCallRepairFunction, ToolSet } from 'ai';
+import type { LanguageModel, TelemetryOptions, ToolCallRepairFunction, ToolSet } from 'ai';
 
 export const KTX_MODEL_ROLES = ['default', 'triage', 'candidateExtraction', 'curator', 'reconcile', 'repair'] as const;
 
@@ -43,7 +43,7 @@ export interface KtxLlmConfig {
   modelSlots: { default: string } & Partial<Record<KtxModelRole, string>>;
   promptCaching?: Partial<KtxPromptCachingConfig>;
   telemetry?: {
-    experimentalTelemetry?: TelemetrySettings;
+    experimentalTelemetry?: TelemetryOptions;
     onTokenUsage?: (event: KtxTokenUsageEvent) => void;
   };
 }
@@ -57,7 +57,7 @@ export interface KtxLlmProvider {
   ): { anthropic: { cacheControl: { type: 'ephemeral'; ttl: KtxPromptCacheTtl } } } | undefined;
   repairToolCallHandler(options?: { source?: string }): ToolCallRepairFunction<ToolSet>;
   thinkingProviderOptions(role: KtxModelRole, budgetTokens: number): KtxProviderOptions;
-  telemetryConfig(): TelemetrySettings | undefined;
+  telemetryConfig(): TelemetryOptions | undefined;
   promptCachingConfig(): KtxPromptCachingConfig;
   activeBackend(): KtxLlmBackend;
 }

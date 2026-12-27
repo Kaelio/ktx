@@ -6,6 +6,7 @@ import {
   type SDKResultMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
+import type { KtxModelRole } from '../../llm/types.js';
 import { createAbortError, isAbortError, throwIfAborted } from '../core/abort.js';
 import { createKtxClaudeCodeEnv } from './claude-code-env.js';
 import { resolveClaudeCodeModel } from './claude-code-models.js';
@@ -13,6 +14,7 @@ import type { RateLimitGovernor, RateLimitSignal } from './rate-limit-governor.j
 import { createClaudeSdkTools, mcpToolIds } from './runtime-tools.js';
 import type {
   KtxGenerateObjectInput,
+  KtxGenerateStructuredJsonInput,
   KtxGenerateTextInput,
   KtxLlmRuntimePort,
   KtxRuntimeToolSet,
@@ -20,10 +22,11 @@ import type {
   RunLoopParams,
   RunLoopResult,
   RunLoopStopReason,
+  SubprocessRuntimeForkSpec,
 } from './runtime-port.js';
 
 type QueryResult = AsyncIterable<SDKMessage> & {
-  interrupt?: () => void | Promise<void>;
+  interrupt?: () => unknown;
 };
 
 type QueryFn = (params: Parameters<typeof defaultQuery>[0]) => QueryResult;
@@ -74,8 +77,8 @@ const KTX_MCP_SERVER_NAME = 'ktx';
 
 // SDK-internal pseudo-tool that the Claude Code CLI announces in its
 // system/init message whenever outputFormat: { type: 'json_schema' } is set.
-// Structured output is returned via result.structured_output (not through
-// canUseTool), so the tool only needs to be whitelisted for generateObject's
+// Structured output is returned via result.structured_output (not through a
+// permission check), so the tool only needs to be whitelisted for generateObject's
 // init isolation check; generateText / runAgentLoop never see it.
 const STRUCTURED_OUTPUT_TOOL_NAME = 'StructuredOutput';
 
@@ -127,7 +130,8 @@ function assertInitIsolation(
   const activeMcpServerNames = message.mcp_servers.map((server) => server.name);
   const unexpectedMcpServers = activeMcpServerNames.filter((name) => !expectedMcpServerNames.has(name));
   const missingMcpServers = [...expectedMcpServerNames].filter((name) => !activeMcpServerNames.includes(name));
-  const unexpectedPlugins = message.plugins.map((plugin) => plugin.name);
+  // Plugins compiled into the Claude Code binary report the path "builtin"; host plugins report a directory.
+  const unexpectedPlugins = message.plugins.filter((plugin) => plugin.path !== 'builtin').map((plugin) => plugin.name);
   if (
     unexpectedTools.length > 0 ||
     missingTools.length > 0 ||
@@ -253,7 +257,6 @@ function baseOptions(input: {
   tools?: KtxRuntimeToolSet;
 }): Options {
   const toolIds = mcpToolIds(input.tools ?? {});
-  const allowedToolIds = new Set(toolIds);
   const expectedServerNames = [...expectedMcpServerNames(input.tools)];
   return {
     cwd: input.projectDir,
@@ -267,14 +270,7 @@ function baseOptions(input: {
     strictMcpConfig: true,
     allowedTools: toolIds,
     disallowedTools: BUILTIN_TOOLS,
-    canUseTool: async (toolName, _toolInput, options) =>
-      allowedToolIds.has(toolName)
-        ? { behavior: 'allow', toolUseID: options.toolUseID }
-        : {
-            behavior: 'deny',
-            message: `ktx claude-code runtime only permits current ktx MCP tools; denied ${toolName}.`,
-            toolUseID: options.toolUseID,
-          },
+    // dontAsk denies every tool that allowedTools does not list.
     permissionMode: 'dontAsk',
     persistSession: false,
     env: createKtxClaudeCodeEnv(input.env),
@@ -389,9 +385,15 @@ export class ClaudeCodeKtxLlmRuntime implements KtxLlmRuntimePort {
     return result.result;
   }
 
-  async generateObject<TOutput, TSchema extends z.ZodType<TOutput>>(
-    input: KtxGenerateObjectInput<TOutput, TSchema>,
-  ): Promise<TOutput> {
+  // Structured generation has no tools, so generateObject and
+  // generateStructuredJson (the kill-boundary child path) share this one query.
+  private async runStructuredQuery(input: {
+    role: KtxModelRole;
+    prompt: string;
+    system?: string;
+    jsonSchema: Record<string, unknown>;
+    abortSignal?: AbortSignal;
+  }): Promise<SDKResultMessage> {
     const options = {
       ...baseOptions({
         projectDir: this.deps.projectDir,
@@ -403,19 +405,30 @@ export class ClaudeCodeKtxLlmRuntime implements KtxLlmRuntimePort {
         // 5 leaves headroom without enabling unbounded loops; the json_schema
         // constraint still forces the final answer to be the schema.
         maxTurns: 5,
-        tools: input.tools,
       }),
-      outputFormat: { type: 'json_schema' as const, schema: jsonSchema(input.schema as z.ZodType) },
+      outputFormat: { type: 'json_schema' as const, schema: input.jsonSchema },
     };
-    const startedAt = Date.now();
-    const result = await collectResultWithRateLimitRetry({
+    return collectResultWithRateLimitRetry({
       query: this.runQuery,
       prompt: [input.system, input.prompt].filter(Boolean).join('\n\n'),
       options,
-      allowedToolIds: new Set([...mcpToolIds(input.tools ?? {}), STRUCTURED_OUTPUT_TOOL_NAME]),
-      expectedMcpServerNames: expectedMcpServerNames(input.tools),
+      allowedToolIds: new Set([STRUCTURED_OUTPUT_TOOL_NAME]),
+      expectedMcpServerNames: new Set(),
       rateLimitGovernor: this.deps.rateLimitGovernor,
-      abortSignal: input.abortSignal,
+      ...(input.abortSignal ? { abortSignal: input.abortSignal } : {}),
+    });
+  }
+
+  async generateObject<TOutput, TSchema extends z.ZodType<TOutput>>(
+    input: KtxGenerateObjectInput<TOutput, TSchema>,
+  ): Promise<TOutput> {
+    const startedAt = Date.now();
+    const result = await this.runStructuredQuery({
+      role: input.role,
+      prompt: input.prompt,
+      ...(input.system !== undefined ? { system: input.system } : {}),
+      jsonSchema: jsonSchema(input.schema as z.ZodType),
+      ...(input.abortSignal ? { abortSignal: input.abortSignal } : {}),
     });
     input.onMetrics?.({ totalMs: Date.now() - startedAt, usage: claudeTokenUsage(result) });
     const error = resultError(result);
@@ -426,6 +439,28 @@ export class ClaudeCodeKtxLlmRuntime implements KtxLlmRuntimePort {
       throw new Error(`Claude Code query failed (${result.subtype})`);
     }
     return (input.schema as z.ZodType<TOutput>).parse(result.structured_output);
+  }
+
+  async generateStructuredJson(input: KtxGenerateStructuredJsonInput): Promise<unknown> {
+    const result = await this.runStructuredQuery({
+      role: input.role,
+      prompt: input.prompt,
+      ...(input.system !== undefined ? { system: input.system } : {}),
+      jsonSchema: input.jsonSchema,
+      ...(input.abortSignal ? { abortSignal: input.abortSignal } : {}),
+    });
+    const error = resultError(result);
+    if (error) {
+      throw error;
+    }
+    if (result.subtype !== 'success') {
+      throw new Error(`Claude Code query failed (${result.subtype})`);
+    }
+    return result.structured_output;
+  }
+
+  subprocessForkSpec(): SubprocessRuntimeForkSpec {
+    return { backend: 'claude-code', projectDir: this.deps.projectDir, modelSlots: this.deps.modelSlots };
   }
 
   async runAgentLoop(params: RunLoopParams): Promise<RunLoopResult> {
