@@ -258,6 +258,13 @@ async function buildLlmStatus(
     }
     return { backend, model, status: 'warn', detail: 'vertex project not configured', fix: 'Rerun `ktx setup`' };
   }
+  if (backend === 'bedrock') {
+    const region = config.provider.bedrock?.region;
+    if (region && region.length > 0) {
+      return { backend, model, status: 'ok', detail: `region=${region}` };
+    }
+    return { backend, model, status: 'warn', detail: 'bedrock region not configured', fix: 'Rerun `ktx setup`' };
+  }
   if (backend === 'gateway') {
     const ref = config.provider.gateway?.api_key;
     const resolved = resolveRef(ref, env);

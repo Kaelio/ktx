@@ -93,6 +93,8 @@ export type KtxSetupArgs =
       vertexProject?: string;
       vertexLocation?: string;
       vertexModel?: string;
+      bedrockRegion?: string;
+      bedrockModel?: string;
       skipLlm: boolean;
       embeddingBackend?: 'openai' | 'sentence-transformers';
       embeddingApiKeyEnv?: string;
@@ -794,6 +796,8 @@ async function runKtxSetupInner(args: KtxSetupArgs, io: KtxCliIo, deps: KtxSetup
             ...(args.vertexProject ? { vertexProject: args.vertexProject } : {}),
             ...(args.vertexLocation ? { vertexLocation: args.vertexLocation } : {}),
             ...(args.vertexModel !== undefined ? { vertexModel: args.vertexModel } : {}),
+            ...(args.bedrockRegion ? { bedrockRegion: args.bedrockRegion } : {}),
+            ...(args.bedrockModel !== undefined ? { bedrockModel: args.bedrockModel } : {}),
             forcePrompt: forcePromptSteps.has('models') || runOnly === 'models',
             showPromptInstructions,
             skipLlm: args.skipLlm || !shouldRunModels,

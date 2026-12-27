@@ -47,6 +47,7 @@
     "search:pglite-sl-prototype": "node ../../scripts/pglite-sl-search-prototype.mjs"
   },
   "dependencies": {
+    "@ai-sdk/amazon-bedrock": "4.0.221",
     "@ai-sdk/anthropic": "3.0.143",
     "@ai-sdk/devtools": "0.0.18",
     "@ai-sdk/google-vertex": "^4.0.236",
