@@ -17,3 +17,10 @@ allowBuilds:
   better-sqlite3: true
   sharp: true
 minimumReleaseAge: 10080
+# First releases that support the Claude 5.6 models.
+minimumReleaseAgeExclude:
+  - "@ai-sdk/anthropic@4.0.127"
+  - "@ai-sdk/google-vertex@5.0.171"
+  - "@ai-sdk/google@4.0.148"
+  - "@ai-sdk/openai-compatible@3.0.111"
+  - "@ai-sdk/provider-utils@5.0.98"

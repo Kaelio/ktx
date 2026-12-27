@@ -531,7 +531,7 @@ describe('CodexKtxLlmRuntime', () => {
 
     const result = await runCodexAuthProbe({
       projectDir: '/tmp/project',
-      model: 'gpt-5.5',
+      model: 'gpt-6.2-sol',
       runner: fakeRunner,
     });
 
