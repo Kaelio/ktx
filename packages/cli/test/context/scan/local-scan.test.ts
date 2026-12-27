@@ -1779,7 +1779,7 @@ describe('local scan', () => {
     expect(manifestRaw).toContain('Deterministic description');
   });
 
-  it('detects relationships again once the scan uses the configured LLM', async () => {
+  it('runs the LLM stages again once the scan uses the configured LLM or another model', async () => {
     project.config.llm = { ...project.config.llm, models: { default: 'test-model' } };
     const snapshot: KtxSchemaSnapshot = {
       connectionId: 'warehouse',
@@ -1842,19 +1842,24 @@ describe('local scan', () => {
     expect(again.report.enrichmentState.resumedStages).toEqual(['relationships']);
 
     project.config.scan.enrichment = { ...project.config.scan.enrichment, mode: 'llm' };
-    const withLlm = await scan('scan-with-llm', {
+    const enrichmentProviders: KtxLocalScanEnrichmentProviders = {
       llmRuntime: deterministicLlmRuntime(),
       embedding: {
         dimensions: 1,
         maxBatchSize: 64,
         embedBatch: async (texts) => texts.map(() => [0.5]),
       },
-    });
+    };
+    const withLlm = await scan('scan-with-llm', enrichmentProviders);
     expect(withLlm.report.enrichmentState).toEqual({
       resumedStages: [],
       completedStages: ['descriptions', 'embeddings', 'relationships'],
       failedStages: [],
     });
+
+    project.config.llm.models.candidateExtraction = 'other-model';
+    const withOtherModel = await scan('scan-with-other-model', enrichmentProviders);
+    expect(withOtherModel.report.enrichmentState.resumedStages).toEqual(['embeddings']);
   });
 
   it('resumes completed local enrichment stages when an enriched scan run is retried', async () => {

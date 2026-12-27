@@ -251,7 +251,8 @@ function createLocalScanEnrichmentStateStore(options: RunLocalScanOptions): Sqli
 
 function localScanLlmIdentity(llmConfig: KtxProjectLlmConfig): KtxScanLlmIdentity {
   return {
-    model: llmConfig.models.default ?? null,
+    // The role that writes descriptions and proposes relationships.
+    model: llmConfig.models.candidateExtraction ?? llmConfig.models.default ?? null,
     baseUrlConfigured: Boolean(llmConfig.provider.gateway?.base_url),
   };
 }

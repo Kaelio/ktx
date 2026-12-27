@@ -947,9 +947,10 @@ describe('local scan enrichment', () => {
   });
 
   it.each([
-    { reason: 'was cancelled', signal: AbortSignal.abort(), error: undefined },
-    { reason: 'lost its LLM call', signal: undefined, error: new Error('429 rate limited') },
-  ])('does not replay a relationship stage that $reason', async ({ signal, error }) => {
+    { reason: 'was cancelled', signal: AbortSignal.abort() },
+    { reason: 'lost its LLM call', llmError: new Error('429 rate limited') },
+    { reason: 'could not read a table', queryError: new Error('connection reset') },
+  ])('does not replay a relationship stage that $reason', async ({ signal, llmError, queryError }) => {
     const executor = new InMemorySqliteExecutor();
     try {
       executor.db.exec(`
@@ -967,8 +968,11 @@ describe('local scan enrichment', () => {
       };
       const stateStore = memoryEnrichmentStateStore();
       const providers = createDeterministicLocalScanEnrichmentProviders();
-      if (error) {
-        vi.spyOn(providers.llmRuntime, 'generateObject').mockRejectedValueOnce(error);
+      if (llmError) {
+        vi.spyOn(providers.llmRuntime, 'generateObject').mockRejectedValueOnce(llmError);
+      }
+      if (queryError) {
+        vi.spyOn(scanConnector, 'executeReadOnly').mockRejectedValueOnce(queryError);
       }
       const run = (runId: string, runSignal?: AbortSignal) =>
         runLocalScanEnrichment({
@@ -984,7 +988,8 @@ describe('local scan enrichment', () => {
 
       const first = await run('gap-run-1', signal);
       expect(first.relationshipPartial).toEqual(signal ? { reason: 'aborted' } : null);
-      expect(first.summary.llmRelationshipValidation === 'failed').toBe(error !== undefined);
+      expect(first.summary.llmRelationshipValidation === 'failed').toBe(llmError !== undefined);
+      expect(first.relationshipProfile?.warnings).toHaveLength(queryError ? 1 : 0);
 
       const second = await run('gap-run-2');
       expect(second.state.resumedStages).not.toContain('relationships');
