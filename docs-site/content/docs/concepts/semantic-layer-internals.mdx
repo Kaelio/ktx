@@ -296,12 +296,12 @@ Measures duplicate, numbers go wrong, and the agent doesn't notice.
 **ktx**'s planner detects the shape by grouping measures by their owning
 source. If more than one source contributes raw measures, the generator
 switches to aggregate locality: each fact is pre-aggregated at its own
-grain inside a CTE, and the CTEs are joined back to the dimension at the
-end.
+grain inside a CTE, and the CTEs are merged on the shared dimension values at
+the end. Rows with no dimension value form one group across all facts.
 
 | Naive SQL shape | Semantic-layer SQL shape |
 |-----------------|--------------------------|
-| Join facts and dimensions first, then aggregate | Aggregate each fact at its own grain, then join |
+| Join facts and dimensions first, then aggregate | Aggregate each fact at its own grain, then merge |
 | Put every filter in one outer `WHERE` clause | Keep measure filters with the measure source |
 | Trust the shortest textual join path | Prefer typed safe paths, reject disconnected sources |
 | Let dimension grain differ across facts | Raise when an asymmetric dimension would fan out another measure |

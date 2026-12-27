@@ -84,7 +84,7 @@ Add multiple measure sources that fan out from a shared dimension hub:
 ```
 
 ```bash
-# This triggers aggregate locality (separate CTEs per fact table, FULL JOIN)
+# This triggers aggregate locality (separate CTEs per fact table, then merged)
 uv run python -m semantic_layer.cli --model /tmp/chasm.yaml \
   -q '{"measures":["sum(fact_a.val)","sum(fact_b.val)"],"dimensions":["hub.segment"]}'
 ```

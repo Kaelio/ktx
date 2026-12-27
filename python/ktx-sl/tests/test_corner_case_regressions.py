@@ -147,8 +147,8 @@ def test_duplicate_predefined_names_expand_having_filters_in_locality_mode():
         }
     )
 
-    # In multi-CTE mode, HAVING refs are wrapped in COALESCE for FULL JOIN NULL safety
-    assert "WHERE COALESCE(orders_agg.orders_revenue, 0) > 100" in result.sql
+    # In multi-CTE mode, HAVING refs are wrapped in COALESCE for NULL safety
+    assert "WHERE COALESCE(merged_facts.orders_revenue, 0) > 100" in result.sql
     assert_valid_sql(result.sql)
 
 

@@ -209,7 +209,7 @@ class SqlGenerator:
                     f"any measure source ({', '.join(source_names)}) without traversing one_to_many edges"
                 )
 
-        # Shared dimensions: reachable from ALL CTEs (used for JOIN condition)
+        # Shared dimensions: reachable from ALL CTEs (the merge key)
         shared_dim_aliases = None
         for group in plan.measure_groups:
             aliases = {dk["alias"] for dk in per_cte_dims[group.source_name]}
@@ -218,9 +218,8 @@ class SqlGenerator:
             else:
                 shared_dim_aliases &= aliases
         shared_dim_aliases = shared_dim_aliases or set()
-        shared_dims = [dk for dk in all_dim_keys if dk["alias"] in shared_dim_aliases]
 
-        # Validate grain consistency: asymmetric dims cause FULL JOIN fanout
+        # Validate grain consistency: asymmetric dims cause fanout
         if len(plan.measure_groups) > 1:
             for group in plan.measure_groups:
                 cte_dim_aliases = {
@@ -241,84 +240,57 @@ class SqlGenerator:
                                 f"'{group.source_name}' groups by {sorted(cte_dim_aliases)} "
                                 f"but '{other_group.source_name}' cannot reach "
                                 f"{sorted(missing_from_other)}. "
-                                f"FULL JOIN on shared dimensions ({sorted(shared_dim_aliases)}) "
+                                f"Combining on shared dimensions ({sorted(shared_dim_aliases)}) "
                                 f"would fan out '{other_group.source_name}' measures across "
                                 f"the extra dimensions, producing incorrect results. "
                                 f"Remove the asymmetric dimensions or query each measure "
                                 f"source separately."
                             )
 
-        # Collect all names that could collide with CTE aliases
-        reserved_names: set[str] = set(sources.keys())
-        for name in plan.sources_used:
-            src = sources.get(name)
-            if src and src.is_sql_source:
-                reserved_names.add(name)
-        assigned_aliases: set[str] = set()
-
         # Pre-aggregation CTEs for each measure group
+        assigned_aliases: set[str] = set(sources) | set(plan.sources_used)
         cte_aliases: list[str] = []
         for group in plan.measure_groups:
-            alias = f"{group.source_name}_agg"
-            # Resolve collisions with existing source/CTE names
-            if alias in reserved_names or alias in assigned_aliases:
-                suffix = 1
-                while (
-                    f"{group.source_name}_agg_{suffix}" in reserved_names
-                    or f"{group.source_name}_agg_{suffix}" in assigned_aliases
-                ):
-                    suffix += 1
-                alias = f"{group.source_name}_agg_{suffix}"
+            alias = self._unique_cte_alias(f"{group.source_name}_agg", assigned_aliases)
             cte_aliases.append(alias)
-            assigned_aliases.add(alias)
             cte_dim_keys = per_cte_dims[group.source_name]
             cte_sql = self._build_agg_cte(group, plan, sources, cte_dim_keys)
             cte_parts.append(f"{alias} AS (\n{cte_sql}\n)")
 
+        # Fold the per-fact aggregates into one relation, two at a time
+        dim_aliases = [dk["alias"] for dk in all_dim_keys]
+        result_alias = cte_aliases[0]
+        result_measures = [m.name for m in plan.measure_groups[0].measures]
+        for alias, group in zip(cte_aliases[1:], plan.measure_groups[1:]):
+            group_measures = [m.name for m in group.measures]
+            merge_sql = self._build_merge_cte(
+                (result_alias, result_measures),
+                (alias, group_measures),
+                dim_aliases,
+                plan.include_empty,
+            )
+            result_alias = self._unique_cte_alias("merged_facts", assigned_aliases)
+            result_measures = result_measures + group_measures
+            cte_parts.append(f"{result_alias} AS (\n{merge_sql}\n)")
+
         if cte_parts:
             parts.append("WITH " + ",\n".join(cte_parts))
 
-        # Final SELECT combining CTEs
+        # Final SELECT
         select_cols, derived_inline_map = self._build_locality_select(
-            plan, cte_aliases, all_dim_keys, per_cte_dims
+            plan, result_alias, dim_aliases
         )
         parts.append("SELECT\n  " + ",\n  ".join(select_cols))
-
-        # FROM + JOINs between CTEs
-        cte_join_type = "FULL JOIN" if plan.include_empty else "JOIN"
-        if cte_aliases:
-            parts.append(f"FROM {cte_aliases[0]}")
-            for i, alias in enumerate(cte_aliases[1:], 1):
-                join_conditions = []
-                for dk in shared_dims:
-                    if i == 1:
-                        lhs = f"{cte_aliases[0]}.{dk['alias']}"
-                    else:
-                        coalesce_args = ", ".join(
-                            f"{cte_aliases[j]}.{dk['alias']}" for j in range(i)
-                        )
-                        lhs = f"COALESCE({coalesce_args})"
-                    join_conditions.append(f"{lhs} = {alias}.{dk['alias']}")
-                if join_conditions:
-                    parts.append(
-                        f"{cte_join_type} {alias} ON " + " AND ".join(join_conditions)
-                    )
-                else:
-                    parts.append(f"CROSS JOIN {alias}")
+        parts.append(f"FROM {result_alias}")
 
         # HAVING filters applied as WHERE on outer query (no GROUP BY at this level)
         if plan.having_filters:
-            measure_cte_map: dict[str, str] = {}
-            for i, plan_group in enumerate(plan.measure_groups):
-                for m in plan_group.measures:
-                    measure_cte_map[m.name] = cte_aliases[i]
-
-            having_clauses = []
-            for f in plan.having_filters:
-                resolved_f = self._resolve_having_for_locality(
-                    f, plan, measure_cte_map, derived_inline_map
+            having_clauses = [
+                self._resolve_having_for_locality(
+                    f, plan, result_alias, derived_inline_map
                 )
-                having_clauses.append(resolved_f)
+                for f in plan.having_filters
+            ]
             parts.append("WHERE " + self._and_join(having_clauses))
 
         # ORDER BY
@@ -401,9 +373,69 @@ class SqlGenerator:
             parts.append(f"  GROUP BY {group_by}")
 
         # HAVING filters are NOT placed here — they go on the outer query
-        # after the FULL JOIN to ensure correct semantics across CTEs
+        # after the merge to ensure correct semantics across CTEs
 
         return "\n".join(parts)
+
+    @staticmethod
+    def _unique_cte_alias(base: str, taken: set[str]) -> str:
+        """Return `base`, suffixed if needed, and record it in `taken`."""
+        alias = base
+        suffix = 1
+        while alias in taken:
+            alias = f"{base}_{suffix}"
+            suffix += 1
+        taken.add(alias)
+        return alias
+
+    @staticmethod
+    def _build_merge_cte(
+        left: tuple[str, list[str]],
+        right: tuple[str, list[str]],
+        dim_aliases: list[str],
+        include_empty: bool,
+    ) -> str:
+        """Combine two aggregates, each unique per dimension tuple, into one.
+
+        Window partitions match NULL dimension values, which join equality does
+        not, and FIRST_VALUE accepts measure types that MAX rejects. Only two
+        inputs are unioned because Postgres types a column that is NULL in the
+        first two branches as text.
+        """
+        measures = left[1] + right[1]
+        branches = []
+        for side, (alias, own_measures) in enumerate((left, right)):
+            cols = [f"{alias}.{d}" for d in dim_aliases]
+            cols += [
+                f"{alias}.{m}" if m in own_measures else f"NULL AS {m}"
+                for m in measures
+            ]
+            cols.append(f"{side} AS ktx_side")
+            branches.append(f"      SELECT {', '.join(cols)} FROM {alias}")
+
+        partition = f"PARTITION BY {', '.join(dim_aliases)} " if dim_aliases else ""
+        left_first = f"OVER ({partition}ORDER BY ktx_side)"
+        right_first = f"OVER ({partition}ORDER BY ktx_side DESC)"
+        paired_cols = [
+            *dim_aliases,
+            *(f"FIRST_VALUE({m}) {left_first} AS {m}" for m in left[1]),
+            *(f"FIRST_VALUE({m}) {right_first} AS {m}" for m in right[1]),
+            f"ROW_NUMBER() {left_first} AS ktx_row",
+            f"COUNT(*) OVER ({partition.strip()}) AS ktx_sides",
+        ]
+        where = "ktx_row = 1" if include_empty else "ktx_row = 1 AND ktx_sides = 2"
+        return "\n".join(
+            [
+                "  SELECT\n    " + ",\n    ".join([*dim_aliases, *measures]),
+                "  FROM (",
+                "    SELECT\n      " + ",\n      ".join(paired_cols),
+                "    FROM (",
+                "\n      UNION ALL\n".join(branches),
+                "    ) AS facts",
+                "  ) AS paired_facts",
+                f"  WHERE {where}",
+            ]
+        )
 
     def _build_dim_key_exprs(
         self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]
@@ -421,70 +453,42 @@ class SqlGenerator:
     def _build_locality_select(
         self,
         plan: ResolvedPlan,
-        cte_aliases: list[str],
-        dim_keys: list[dict],
-        per_cte_dims: dict[str, list[dict]] | None = None,
-    ) -> list[str]:
-        """Build SELECT columns for the final query combining pre-aggregated CTEs."""
-        cols: list[str] = []
+        result_alias: str,
+        dim_aliases: list[str],
+    ) -> tuple[list[str], dict[str, str]]:
+        """Build SELECT columns for the final query over the combined aggregates."""
+        cols = [f"{result_alias}.{alias} AS {alias}" for alias in dim_aliases]
 
-        # Build mapping from CTE alias to source name
-        cte_source_names = [g.source_name for g in plan.measure_groups]
+        measure_source_map: dict[str, str] = {}
+        for group in plan.measure_groups:
+            for m in group.measures:
+                cols.append(f"{result_alias}.{m.name}")
+                measure_source_map[m.name] = group.source_name
 
-        # Dimensions: COALESCE across CTEs that have the dim
-        for dk in dim_keys:
-            if per_cte_dims:
-                available_ctes = [
-                    alias
-                    for alias, src_name in zip(cte_aliases, cte_source_names)
-                    if any(
-                        d["alias"] == dk["alias"]
-                        for d in per_cte_dims.get(src_name, [])
-                    )
-                ]
-            else:
-                available_ctes = cte_aliases
-
-            if len(available_ctes) > 1:
-                coalesce_args = ", ".join(f"{a}.{dk['alias']}" for a in available_ctes)
-                cols.append(f"COALESCE({coalesce_args}) AS {dk['alias']}")
-            elif len(available_ctes) == 1:
-                cols.append(f"{available_ctes[0]}.{dk['alias']} AS {dk['alias']}")
-            else:
-                cols.append(f"NULL AS {dk['alias']}")
-
-        # Non-derived measures from CTEs
-        measure_cte_map: dict[str, str] = {}
-        for i, plan_group in enumerate(plan.measure_groups):
-            alias = cte_aliases[i]
-            for m in plan_group.measures:
-                cols.append(f"{alias}.{m.name}")
-                measure_cte_map[m.name] = alias
-
-        # Derived measures — wrap cross-CTE refs in COALESCE for FULL JOIN NULL safety.
+        # Derived measures — wrap cross-fact refs in COALESCE: a fact without the group is NULL.
         # Process in order (topological) so that derived-of-derived gets inlined.
         derived_inline_map: dict[str, str] = {}  # measure_name → fully inlined expr
         for m in plan.measures:
             if m.is_derived:
-                # Collect all transitive CTE aliases used by this derived measure
-                dep_ctes: set[str | None] = set()
+                # Collect all fact sources used by this derived measure
+                dep_facts: set[str] = set()
                 for d in m.depends_on:
-                    if d in measure_cte_map:
-                        dep_ctes.add(measure_cte_map.get(d))
+                    if d in measure_source_map:
+                        dep_facts.add(measure_source_map[d])
                     elif d in derived_inline_map:
-                        # Derived dep — inherit its CTE references
-                        # (cross-CTE if the inlined dep already has multiple CTEs)
-                        dep_ctes.add("__derived__")
-                use_coalesce = len(dep_ctes - {None}) > 1
+                        # Derived dep — inherit its fact references
+                        # (cross-fact if the inlined dep already spans facts)
+                        dep_facts.add("__derived__")
+                use_coalesce = len(dep_facts) > 1
                 # Detect which deps are used as divisors
                 divisor_deps = self._find_divisor_deps(m.expr, m.depends_on)
                 replacements = {}
                 for dep_name in m.depends_on:
-                    if dep_name in measure_cte_map:
-                        ref = f"{measure_cte_map[dep_name]}.{dep_name}"
+                    if dep_name in measure_source_map:
+                        ref = f"{result_alias}.{dep_name}"
                         if use_coalesce:
                             if dep_name in divisor_deps:
-                                ref = f"NULLIF(COALESCE({measure_cte_map[dep_name]}.{dep_name}, 0), 0)"
+                                ref = f"NULLIF(COALESCE({ref}, 0), 0)"
                             else:
                                 ref = f"COALESCE({ref}, 0)"
                         replacements[dep_name] = ref
@@ -1066,7 +1070,7 @@ class SqlGenerator:
         self,
         filter_expr: str,
         plan: ResolvedPlan,
-        measure_cte_map: dict[str, str],
+        result_alias: str,
         derived_expr_map: dict[str, str] | None = None,
     ) -> str:
         """Rewrite HAVING filter to reference CTE output columns.
@@ -1084,15 +1088,12 @@ class SqlGenerator:
                 if derived_expr_map and m.name in derived_expr_map:
                     replacement_map[m.name.lower()] = f"({derived_expr_map[m.name]})"
                 continue
-            cte_alias = measure_cte_map.get(m.name)
-            if not cte_alias:
-                continue
-            # In multi-CTE (FULL JOIN) mode, NULL from unmatched rows should
+            # With several facts, NULL from a fact without the group should
             # be treated as 0 so that filters like "count(x) = 0" work.
             if len(plan.measure_groups) > 1:
-                cte_ref = f"COALESCE({cte_alias}.{m.name}, 0)"
+                cte_ref = f"COALESCE({result_alias}.{m.name}, 0)"
             else:
-                cte_ref = f"{cte_alias}.{m.name}"
+                cte_ref = f"{result_alias}.{m.name}"
             replacement_map[m.expr.lower()] = cte_ref
             if m.qualified_ref:
                 replacement_map[m.qualified_ref.lower()] = cte_ref

@@ -182,7 +182,7 @@ class TestChasmTrapEndToEnd:
             assert result.resolved_plan.has_fan_out
             assert "orders_agg" in result.sql
             assert "tickets_agg" in result.sql
-            assert "FULL JOIN" in result.sql.upper()
+            assert "UNION ALL" in result.sql
             sqlglot.parse(result.sql)
 
 
@@ -839,7 +839,7 @@ class TestStructuredSuggest:
 
 
 class TestGlobalAggregatesChasm:
-    def test_cross_source_global_aggregates_use_cross_join_locality(self):
+    def test_cross_source_global_aggregates_merge_without_grouping(self):
         import tempfile
 
         tmpdir = tempfile.mkdtemp()
@@ -902,8 +902,7 @@ class TestGlobalAggregatesChasm:
         assert result.resolved_plan.has_fan_out
         assert "orders_agg" in result.sql
         assert "tickets_agg" in result.sql
-        assert "CROSS JOIN" in result.sql.upper()
-        assert "FULL JOIN" not in result.sql.upper()
+        assert "UNION ALL" in result.sql
         assert "GROUP BY" not in result.sql.upper()
         sqlglot.parse(result.sql)
 
@@ -985,7 +984,7 @@ class TestGlobalAggregatesChasm:
         assert plan.has_fan_out
         assert "orders_agg" in sql
         assert "tickets_agg" in sql
-        assert "FULL JOIN" in sql.upper()
+        assert "UNION ALL" in sql
         assert "support_cost_pct" in sql
         assert "ORDER BY support_cost_pct DESC" in sql
         sqlglot.parse(sql)
