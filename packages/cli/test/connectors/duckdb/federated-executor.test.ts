@@ -52,6 +52,23 @@ describe('buildAttachStatements', () => {
     ]);
   });
 
+  it('keeps grouping in DuckDB for mysql members before attaching them', () => {
+    const stmts = buildAttachStatements(
+      [
+        member('my', 'mysql', { driver: 'mysql', url: 'mysql://u@h/db' }),
+        member('pg', 'postgres', { driver: 'postgres', url: 'postgresql://h/db' }),
+      ],
+      {},
+    );
+    expect(stmts.map((s) => s.split(' ').slice(0, 2).join(' '))).toEqual([
+      'INSTALL mysql;',
+      'INSTALL postgres;',
+      'SET mysql_enable_remote_pushdown',
+      'ATTACH \'host=h',
+      "ATTACH 'postgresql://h/db'",
+    ]);
+  });
+
   it('quotes a hyphenated connection id as a DuckDB identifier', () => {
     const stmts = buildAttachStatements(
       [member('postgres-warehouse', 'postgres', { driver: 'postgres', url: 'postgresql://h/db' })],

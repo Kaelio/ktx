@@ -8,7 +8,7 @@ import { LocalMemoryRunStore } from '../../../src/context/memory/local-memory-ru
 
 vi.mock('ai', () => ({
   generateText: vi.fn().mockResolvedValue({ text: '', toolCalls: [] }),
-  stepCountIs: (stepBudget: number) => stepBudget,
+  isStepCount: (stepBudget: number) => stepBudget,
   tool: (definition: unknown) => definition,
 }));
 

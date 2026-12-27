@@ -18,13 +18,11 @@ type PostHogClient = {
   }): void;
   captureException(
     error: unknown,
-    distinctId?: string,
-    additionalProperties?: Record<string, unknown>,
+    options: { distinctId: string; properties: Record<string, unknown> },
   ): void;
   captureExceptionImmediate(
     error: unknown,
-    distinctId?: string,
-    additionalProperties?: Record<string, unknown>,
+    options: { distinctId: string; properties: Record<string, unknown> },
   ): Promise<void>;
   shutdown(): Promise<void> | void;
 };
@@ -54,7 +52,12 @@ async function getPostHogClient(projectApiKey: string, host: string): Promise<Po
   }
 
   clientPromise ??= import('posthog-node')
-    .then(({ PostHog }) => new PostHog(projectApiKey, { host, flushAt: 1, flushInterval: 0, disableGeoip: false }))
+    .then(({ PostHog }) => {
+      const client = new PostHog(projectApiKey, { host, flushAt: 1, flushInterval: 0, disableGeoip: false });
+      // Without an error listener, posthog-node prints undelivered events to the user's terminal.
+      client.on('error', () => undefined);
+      return client;
+    })
     .catch(() => null);
 
   return await clientPromise;
@@ -156,11 +159,12 @@ export async function trackTelemetryException(input: {
   }
 
   try {
+    const options = { distinctId: input.distinctId, properties: input.properties };
     if (input.immediate) {
-      await client.captureExceptionImmediate(input.error, input.distinctId, input.properties);
+      await client.captureExceptionImmediate(input.error, options);
       return;
     }
-    client.captureException(input.error, input.distinctId, input.properties);
+    client.captureException(input.error, options);
   } catch {
     return;
   }

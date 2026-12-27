@@ -19,17 +19,16 @@ const shutdown = vi.fn(async () => {});
 vi.mock('posthog-node', () => ({
   PostHog: vi.fn(function PostHog() {
     return {
+      on: vi.fn(),
       captureException: (
         error: unknown,
-        distinctId?: string,
-        properties?: Record<string, unknown>,
+        { distinctId, properties }: { distinctId?: string; properties?: Record<string, unknown> },
       ) => {
         captures.push({ error, distinctId, properties });
       },
       captureExceptionImmediate: async (
         error: unknown,
-        distinctId?: string,
-        properties?: Record<string, unknown>,
+        { distinctId, properties }: { distinctId?: string; properties?: Record<string, unknown> },
       ) => {
         immediateCaptures.push({ error, distinctId, properties });
       },

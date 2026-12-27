@@ -5,6 +5,9 @@ const withMDX = createMDX();
 /** @type {import('next').NextConfig} */
 const config = {
   basePath: "/ktx",
+  // Both write a generated AGENTS.md next to this file on `next dev`.
+  agentRules: false,
+  experimental: { agentUpgrade: false },
   async rewrites() {
     return {
       beforeFiles: [

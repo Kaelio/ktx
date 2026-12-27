@@ -21,7 +21,7 @@ async function executeTool<Input>(tool: Tool<Input, string>, input: NoInfer<Inpu
   if (!tool.execute) {
     throw new Error('tool is not executable');
   }
-  return (await tool.execute(input, { toolCallId: 'tool-call-1', messages: [] })) as string;
+  return (await tool.execute(input, { toolCallId: 'tool-call-1', messages: [], context: {} })) as string;
 }
 
 describe('reconciliation emit tools', () => {

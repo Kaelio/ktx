@@ -69,9 +69,13 @@ export function mcpToolIds(tools: KtxRuntimeToolSet = {}): string[] {
 }
 
 export function createRuntimeToolDescriptorFromAiTool(name: string, aiSdkTool: Tool): KtxRuntimeToolDescriptor {
+  const { description } = aiSdkTool;
+  if (typeof description === 'function') {
+    throw new Error(`ktx runtime tool "${name}" must use a static description`);
+  }
   return {
     name,
-    description: aiSdkTool.description ?? '',
+    description: description ?? '',
     inputSchema: aiSdkTool.inputSchema as KtxRuntimeToolDescriptor['inputSchema'],
     execute: async (input) => {
       if (typeof aiSdkTool.execute !== 'function') {

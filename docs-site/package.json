@@ -10,21 +10,21 @@
     "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
-    "@xyflow/react": "^12.10.2",
-    "fumadocs-core": "16.8.10",
-    "fumadocs-mdx": "15.0.7",
-    "fumadocs-ui": "16.8.10",
-    "html-to-image": "1.11.11",
-    "next": "^16",
-    "react": "19.2.6",
-    "react-dom": "19.2.6"
+    "@xyflow/react": "^13.1.0",
+    "fumadocs-core": "17.0.3",
+    "fumadocs-ui": "17.0.3",
+    "html-to-image": "1.11.13",
+    "next": "^16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   },
   "devDependencies": {
-    "@tailwindcss/postcss": "^4",
-    "@types/node": "^25.9.1",
-    "@types/react": "^19",
-    "@types/react-dom": "^19",
-    "tailwindcss": "^4",
-    "typescript": "^6.0"
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "fumadocs-mdx": "16.1.6",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.1.2"
   }
 }

@@ -955,7 +955,7 @@ try {
   requireStdout('ktx status setup', doctor, /ktx status/);
   requireStdout('ktx status setup', doctor, /No project here yet\\./);
   requireStdout('ktx status setup', doctor, /ktx setup/);
-  requireStdout('ktx status setup', doctor, /Node 22\\+/);
+  requireStdout('ktx status setup', doctor, /Node 22\\.22\\+/);
   assert.equal(doctor.stderr, '', 'ktx status setup wrote unexpected stderr');
 } finally {
   await rm(root, { recursive: true, force: true });

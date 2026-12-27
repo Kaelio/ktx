@@ -58,6 +58,7 @@ export interface KtxMysqlPoolConfig {
   waitForConnections: true;
   supportBigNumbers: true;
   bigNumberStrings: false;
+  allowPublicKeyRetrieval: true;
   ssl?: { rejectUnauthorized: boolean };
 }
 
@@ -381,6 +382,8 @@ export function mysqlConnectionPoolConfigFromConfig(input: {
     // values as exact strings, matching the DuckDB connector's jsonSafeBigint behavior.
     supportBigNumbers: true,
     bigNumberStrings: false,
+    // Without TLS, mysql2 refuses MySQL 8's default caching_sha2_password login unless this is set.
+    allowPublicKeyRetrieval: true,
     ...(ssl ? { ssl: { rejectUnauthorized: ssl.rejectUnauthorized ?? false } } : {}),
   };
 }

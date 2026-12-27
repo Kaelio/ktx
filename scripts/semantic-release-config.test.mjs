@@ -161,4 +161,23 @@ describe('semantic-release config', () => {
       ],
     );
   });
+
+  it('renders release notes with the installed changelog preset', async () => {
+    const { generateNotes } = await import('@semantic-release/release-notes-generator');
+    const config = createReleaseConfig({ KTX_RELEASE_KIND: 'stable', GITHUB_REF_NAME: 'main' });
+    const [, options] = config.plugins.find(
+      (plugin) => Array.isArray(plugin) && plugin[0] === '@semantic-release/release-notes-generator',
+    );
+
+    const notes = await generateNotes(options, {
+      cwd: process.cwd(),
+      options: { repositoryUrl: 'https://github.com/Kaelio/ktx' },
+      lastRelease: { gitTag: 'v1.0.0' },
+      nextRelease: { gitTag: 'v1.0.1', version: '1.0.1' },
+      commits: [{ hash: 'a'.repeat(40), message: 'fix(mysql): keep logins working (#1)' }],
+    });
+
+    assert.match(notes, /### Bug Fixes/);
+    assert.match(notes, /keep logins working/);
+  });
 });
