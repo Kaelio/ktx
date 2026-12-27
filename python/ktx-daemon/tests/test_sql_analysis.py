@@ -242,7 +242,9 @@ def test_validate_read_only_sql_reports_parse_errors() -> None:
     assert "Invalid expression" in response.error
 
 
-def test_analyze_sql_batch_scopes_ctes_lexically_and_preserves_qualified_tables() -> None:
+def test_analyze_sql_batch_scopes_ctes_lexically_and_preserves_qualified_tables() -> (
+    None
+):
     response = analyze_sql_batch_response(
         AnalyzeSqlBatchRequest(
             dialect="postgres",
@@ -306,4 +308,3 @@ def test_validate_read_only_sql_rejects_select_into_and_locking_clauses() -> Non
     assert into_response.error == "SQL contains read/write operation: Into"
     assert lock_response.ok is False
     assert lock_response.error == "SQL contains read/write operation: Lock"
-
