@@ -668,14 +668,14 @@ describe('projectManifestEntry', () => {
       {
         table: 'main.events',
         columns: [
-          { name: 'a_b', type: 'string' },
+          { name: 'A_B', type: 'string' },
           { name: 'a.b', type: 'string', pk: true },
         ],
       },
       manifestIdentifierQuoterForConnectionType('POSTGRESQL'),
     );
 
-    expect(source.columns.map((c) => c.name)).toEqual(['a_b', 'a_b_2']);
+    expect(source.columns.map((c) => c.name)).toEqual(['A_B', 'a_b_2']);
     expect(source.grain).toEqual(['a_b_2']);
     expect(() => toResolvedWire(source)).not.toThrow();
   });

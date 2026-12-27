@@ -136,6 +136,11 @@ _DOTTED_IDENT_RE = re.compile(r"\b(\w+)\.(\w+)\b")
 # Matches single-quoted SQL string literals (including escaped quotes '')
 _STRING_LITERAL_RE = re.compile(r"'(?:[^']|'')*'")
 
+# The same plus quoted identifiers, where a dot is part of the name. Brackets quote
+# only on T-SQL; elsewhere they are arrays and subscripts.
+_QUOTED_RE = re.compile(rf'{_STRING_LITERAL_RE.pattern}|"[^"]*"|`[^`]*`')
+_QUOTED_TSQL_RE = re.compile(rf"{_QUOTED_RE.pattern}|\[[^\]]*\]")
+
 
 @dataclass
 class ParsedExpression:
@@ -172,26 +177,24 @@ def quote_reserved_identifiers(expr: str, dialect: str = "postgres") -> str:
 
     Quoted with `dialect`'s identifier character, because the caller parses the
     result in that dialect: a double-quoted identifier on BigQuery/MySQL is a
-    string literal, not an identifier. String literals are masked before
-    processing to prevent matching dotted identifiers inside quoted strings like
-    'group.value'.
+    string literal, not an identifier. Quoted text is masked before processing to
+    prevent matching dotted identifiers inside string literals like 'group.value'
+    and inside quoted names like "group.value".
     """
     quote = _identifier_quote(dialect)
 
-    # Mask string literals to avoid matching inside them
+    # Mask quoted text to avoid matching inside it
     literals: list[str] = []
 
     def _mask_literal(m: re.Match) -> str:
         literals.append(m.group(0))
         return f"__SL_LIT_{len(literals) - 1}__"
 
-    masked = _STRING_LITERAL_RE.sub(_mask_literal, expr)
+    quoted = _QUOTED_TSQL_RE if quote == "[" else _QUOTED_RE
+    masked = quoted.sub(_mask_literal, expr)
 
     def _quote_match(m: re.Match) -> str:
         source, col = m.group(1), m.group(2)
-        start = m.start()
-        if start > 0 and masked[start - 1] == quote:
-            return m.group(0)
         needs_quote = False
         source_q = source
         col_q = col
@@ -207,7 +210,7 @@ def quote_reserved_identifiers(expr: str, dialect: str = "postgres") -> str:
 
     result = _DOTTED_IDENT_RE.sub(_quote_match, masked)
 
-    # Restore string literals
+    # Restore quoted text
     for i, lit in enumerate(literals):
         result = result.replace(f"__SL_LIT_{i}__", lit)
 

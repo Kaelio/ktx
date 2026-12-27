@@ -106,8 +106,6 @@ export function toResolvedWire(source: SemanticLayerSource): ResolvedSemanticLay
 }
 
 export class SemanticLayerService {
-  private readonly manifestQuoters = new Map<string, ManifestIdentifierQuoter | null>();
-
   constructor(
     private readonly configService: KtxFileStorePort,
     private readonly connections: SlConnectionCatalogPort,
@@ -118,19 +116,12 @@ export class SemanticLayerService {
   // An unknown or unresolvable connection projects without a quoter: its
   // sources stay searchable, and querying it fails earlier at executeQuery.
   private async manifestQuoterFor(connectionId: string): Promise<ManifestIdentifierQuoter | null> {
-    const cached = this.manifestQuoters.get(connectionId);
-    if (cached !== undefined) {
-      return cached;
-    }
-    let connectionType: string | undefined;
     try {
-      connectionType = (await this.connections.getConnectionById(connectionId))?.connectionType;
+      const connection = await this.connections.getConnectionById(connectionId);
+      return manifestIdentifierQuoterForConnectionType(connection?.connectionType);
     } catch {
-      connectionType = undefined;
+      return null;
     }
-    const quoter = manifestIdentifierQuoterForConnectionType(connectionType);
-    this.manifestQuoters.set(connectionId, quoter);
-    return quoter;
   }
 
   /**
@@ -1170,19 +1161,20 @@ export function manifestIdentifierQuoterForConnectionType(
 
 // A physical column name may contain '.', but the contract reads a dot in `name`
 // as a table qualification (#337), so dotted names get a deterministic '_' alias.
+// Aliases are unique ignoring case, because overlays look columns up that way.
 function manifestColumnRenames(physicalNames: readonly string[]): Map<string, string> {
   const renames = new Map<string, string>();
-  const taken = new Set(physicalNames.filter((name) => !name.includes('.')));
+  const taken = new Set(physicalNames.filter((name) => !name.includes('.')).map((name) => name.toLowerCase()));
   for (const name of physicalNames) {
     if (!name.includes('.') || renames.has(name)) {
       continue;
     }
     const base = name.replace(/\./g, '_');
     let candidate = base;
-    for (let suffix = 2; taken.has(candidate); suffix += 1) {
+    for (let suffix = 2; taken.has(candidate.toLowerCase()); suffix += 1) {
       candidate = `${base}_${suffix}`;
     }
-    taken.add(candidate);
+    taken.add(candidate.toLowerCase());
     renames.set(name, candidate);
   }
   return renames;

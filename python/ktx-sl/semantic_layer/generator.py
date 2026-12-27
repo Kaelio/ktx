@@ -1262,13 +1262,13 @@ class SqlGenerator:
                 if col.expr is None:
                     continue
                 qualified = self._qualify_bare_refs_in_expr(
-                    col.expr, src_name, col_names
+                    col.expr, src_name, col_names, {*sources, *self._alias_map}
                 )
                 result[f"{src_name}.{col.name}"] = f"({qualified})"
         return result
 
     def _qualify_bare_refs_in_expr(
-        self, expr: str, source_name: str, col_names: set[str]
+        self, expr: str, source_name: str, col_names: set[str], tables: set[str]
     ) -> str:
         """Qualify bare column references in a computed column expression with the source name."""
         try:
@@ -1278,6 +1278,20 @@ class SqlGenerator:
             )
 
             reserved = source_name.lower() in _SQL_RESERVED
+            source = exp.to_identifier(source_name, quoted=reserved or None)
+
+            # On BigQuery `a`.`b` is a path into a STRUCT, unless `a` is a table.
+            root = tree.expressions[0]
+            head = root
+            while isinstance(head, exp.Dot):
+                head = head.this
+            if (
+                self.dialect == "bigquery"
+                and isinstance(head, exp.Column)
+                and head.table
+                and head.parts[0].name not in tables
+            ):
+                return f"{source.sql(self.dialect)}.{root.sql(self.dialect)}"
 
             def _qualify(node: exp.Expression) -> exp.Expression:
                 # Declared names have no dot, so a dotted identifier is a physical column.
@@ -1286,10 +1300,7 @@ class SqlGenerator:
                     and not node.table
                     and (node.name in col_names or "." in node.name)
                 ):
-                    return exp.Column(
-                        this=node.this.copy(),
-                        table=exp.to_identifier(source_name, quoted=reserved or None),
-                    )
+                    return exp.Column(this=node.this.copy(), table=source.copy())
                 return node
 
             transformed = tree.transform(_qualify)

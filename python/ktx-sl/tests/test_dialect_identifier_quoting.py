@@ -163,6 +163,9 @@ def test_dotted_column_shared_by_joined_sources_is_not_ambiguous(source):
         ("mysql", "`net.amount`", "`net.amount`"),
         ("clickhouse", "`net.amount`", '"net.amount"'),
         ("tsql", "[net.amount]", "[net.amount]"),
+        ("clickhouse", "`order.amount`", '"order.amount"'),
+        ("postgres", '"sales order.total"', '"sales order.total"'),
+        ("tsql", "[sales order.total]", "[sales order.total]"),
     ],
 )
 def test_dotted_column_stays_one_identifier(dialect, expr, emitted):
@@ -174,12 +177,18 @@ def test_dotted_column_stays_one_identifier(dialect, expr, emitted):
     assert f"sales.{emitted}" in sql
 
 
-@pytest.mark.parametrize("path", ["address.city", "hits.page.path"])
+@pytest.mark.parametrize("path", ["address.city", "hits.page.path", "a.b.c.d.e"])
 def test_dotted_column_is_nested_field_access_on_bigquery(path):
     quoted = ".".join(f"`{field}`" for field in path.split("."))
     sql = (
         _dotted_column_engine("bigquery", quoted)
-        .query({"measures": ["count(sales.id)"], "dimensions": ["sales.net_amount"]})
+        .query(
+            {
+                "measures": ["count(sales.id)"],
+                "dimensions": ["sales.net_amount", "customers.net_amount"],
+            }
+        )
         .sql
     )
-    assert quoted in sql
+    assert f"sales.{quoted}" in sql
+    assert f"customers.{quoted}" in sql
