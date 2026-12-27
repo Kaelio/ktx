@@ -229,6 +229,15 @@ describe('KtxMysqlScanConnector', () => {
     });
   });
 
+  it('keeps BIGINT values beyond 2^53 exact instead of rounding them', () => {
+    expect(
+      mysqlConnectionPoolConfigFromConfig({
+        connectionId: 'warehouse',
+        connection: { driver: 'mysql', host: 'db.example.test', database: 'analytics', username: 'reader' },
+      }),
+    ).toMatchObject({ supportBigNumbers: true, bigNumberStrings: false });
+  });
+
   it('defaults and validates MySQL maxConnections', () => {
     const baseConnection: KtxMysqlConnectionConfig = {
       driver: 'mysql',

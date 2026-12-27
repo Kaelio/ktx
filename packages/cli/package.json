@@ -1,6 +1,6 @@
 {
   "name": "@kaelio/ktx",
-  "version": "0.16.0",
+  "version": "0.17.1",
   "description": "Standalone ktx context layer for data agents",
   "author": {
     "name": "Kaelio",
@@ -47,9 +47,9 @@
     "search:pglite-sl-prototype": "node ../../scripts/pglite-sl-search-prototype.mjs"
   },
   "dependencies": {
-    "@ai-sdk/anthropic": "3.0.78",
+    "@ai-sdk/anthropic": "3.0.143",
     "@ai-sdk/devtools": "0.0.18",
-    "@ai-sdk/google-vertex": "^4.0.134",
+    "@ai-sdk/google-vertex": "^4.0.236",
     "@anthropic-ai/claude-agent-sdk": "0.3.146",
     "@aws-sdk/client-athena": "^3.1068.0",
     "@aws-sdk/client-glue": "^3.1068.0",
@@ -70,7 +70,7 @@
     "better-sqlite3": "^12.10.0",
     "commander": "14.0.3",
     "fflate": "^0.8.3",
-    "handlebars": "^4.7.9",
+    "handlebars": "^4.7.10",
     "ink": "^7.0.3",
     "lookml-parser": "7.1.0",
     "minimatch": "^10.2.5",

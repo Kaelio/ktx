@@ -1,4 +1,5 @@
 import type { KtxSqlDialect } from '../connections/dialects.js';
+import { isBigQueryArray } from '../connections/bigquery-types.js';
 import type { KtxEnrichedColumn, KtxEnrichedSchema, KtxEnrichedTable } from './enrichment-types.js';
 import { type KtxRelationshipDetectionBudget, mapWithBudget } from './relationship-detection-budget.js';
 import type {
@@ -186,7 +187,7 @@ function columnProfileSelectSql(input: {
   sampleValuesPerColumn: number;
 }): string {
   const columnSql = input.dialect.quoteIdentifier(input.column.name);
-  const textLengthSql = input.dialect.textLengthExpression(columnSql);
+  const textLengthSql = input.dialect.textLengthExpression(columnSql, input.column.nativeType);
   const samplesSql = input.dialect.getSampleValueAggregation(
     sampleValuesSql({
       dialect: input.dialect,
@@ -194,6 +195,7 @@ function columnProfileSelectSql(input: {
       columnSql,
       limit: input.sampleValuesPerColumn,
     }),
+    input.column.nativeType,
   );
   return [
     'SELECT',
@@ -248,7 +250,8 @@ async function queryTableProfile(input: {
   columns: Record<string, KtxRelationshipColumnProfile>;
   queryCount: number;
 }> {
-  if (input.table.columns.length === 0) {
+  const profileColumns = input.table.columns.filter((column) => !isBigQueryArray(input.dialect.type, column.nativeType));
+  if (profileColumns.length === 0) {
     const rowCount = await queryCount({
       connectionId: input.connectionId,
       dialect: input.dialect,
@@ -265,7 +268,7 @@ async function queryTableProfile(input: {
 
   const tableSql = input.dialect.formatTableName(input.table.ref);
   const profileTableSql = sampledTableSql(input.dialect, tableSql, input.profileSampleRows);
-  const sql = input.table.columns
+  const sql = profileColumns
     .map((column) =>
       columnProfileSelectSql({
         dialect: input.dialect,
@@ -277,10 +280,10 @@ async function queryTableProfile(input: {
     )
     .join(' UNION ALL ');
   const result = await input.executor.executeReadOnly(
-    { connectionId: input.connectionId, sql, maxRows: input.table.columns.length },
+    { connectionId: input.connectionId, sql, maxRows: profileColumns.length },
     input.ctx,
   );
-  const columnsByName = new Map(input.table.columns.map((column) => [column.name, column]));
+  const columnsByName = new Map(profileColumns.map((column) => [column.name, column]));
   const profiles: Record<string, KtxRelationshipColumnProfile> = {};
   let tableRowCount = 0;
 

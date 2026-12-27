@@ -693,14 +693,70 @@ class TestTwoTierLoading:
         }
         _write_yaml(tmp_path / "orders.yaml", overlay)
 
-        # Customers still needs to exist since the customers manifest entry has
-        # a join back to orders that is NOT disabled
-        _write_yaml(tmp_path / "customers.yaml", {"name": "customers"})
-
         loader = SourceLoader(tmp_path)
         sources = loader.load_all()
 
         assert len(sources["orders"].joins) == 0
+        assert all(join.to != "orders" for join in sources["customers"].joins)
+
+    def test_overlay_disable_joins_matches_quoted_qualified_identifiers(
+        self, tmp_path: Path
+    ):
+        schema_dir = tmp_path / "_schema"
+        _write_yaml(schema_dir / "public.yaml", _manifest_tables())
+        _write_yaml(
+            tmp_path / "orders.yaml",
+            {
+                "name": "orders",
+                "disable_joins": ['public.customers."id" = "orders".customer_id'],
+            },
+        )
+
+        sources = SourceLoader(tmp_path).load_all()
+
+        assert len(sources["orders"].joins) == 0
+        assert all(join.to != "orders" for join in sources["customers"].joins)
+
+    def test_overlay_disable_joins_keeps_redeclared_join(self, tmp_path: Path):
+        schema_dir = tmp_path / "_schema"
+        _write_yaml(schema_dir / "public.yaml", _manifest_tables())
+        _write_yaml(
+            tmp_path / "orders.yaml",
+            {
+                "name": "orders",
+                "disable_joins": ["orders.customer_id = customers.id"],
+                "joins": [
+                    {
+                        "to": "customers",
+                        "on": "orders.customer_id = customers.id",
+                        "relationship": "one_to_one",
+                    }
+                ],
+            },
+        )
+
+        sources = SourceLoader(tmp_path).load_all()
+
+        assert [(j.to, j.relationship) for j in sources["orders"].joins] == [
+            ("customers", "one_to_one")
+        ]
+        assert all(join.to != "orders" for join in sources["customers"].joins)
+
+    def test_overlay_disable_joins_matches_swapped_operands(self, tmp_path: Path):
+        schema_dir = tmp_path / "_schema"
+        _write_yaml(schema_dir / "public.yaml", _manifest_tables())
+        _write_yaml(
+            tmp_path / "customers.yaml",
+            {
+                "name": "customers",
+                "disable_joins": ["customers.id = orders.customer_id"],
+            },
+        )
+
+        sources = SourceLoader(tmp_path).load_all()
+
+        assert len(sources["orders"].joins) == 0
+        assert all(join.to != "orders" for join in sources["customers"].joins)
 
     def test_overlay_rejects_invalid(self, tmp_path: Path):
         schema_dir = tmp_path / "_schema"

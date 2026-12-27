@@ -1052,6 +1052,7 @@ export class KtxDescriptionGenerator {
                     connectionId: input.connectionId,
                     table: tableRef,
                     column: column.name,
+                    nativeType: column.type,
                     limit: 50,
                   },
                   input.context,

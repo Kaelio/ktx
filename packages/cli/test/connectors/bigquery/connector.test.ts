@@ -1,3 +1,4 @@
+import { BigQuery } from '@google-cloud/bigquery';
 import { describe, expect, it, vi } from 'vitest';
 import { KtxQueryError } from '../../../src/errors.js';
 import { bigQueryConnectionConfigFromConfig, isKtxBigQueryConnectionConfig, type KtxBigQueryClient, KtxBigQueryScanConnector, type KtxBigQueryClientFactory, type KtxBigQueryDataset, type KtxBigQueryQueryJob, type KtxBigQueryTableRef, prepareBigQueryReadOnlyQuery } from '../../../src/connectors/bigquery/connector.js';
@@ -36,7 +37,7 @@ function fakeClientFactory(options: { primaryKeyError?: Error } = {}): KtxBigQue
         },
       ];
     }
-    if (input.query.includes('SELECT DISTINCT CAST')) {
+    if (input.query.includes('SELECT DISTINCT') && input.query.includes('AS val')) {
       return [
         {
           getQueryResults: async (): ReturnType<KtxBigQueryQueryJob['getQueryResults']> => [
@@ -71,6 +72,8 @@ function fakeClientFactory(options: { primaryKeyError?: Error } = {}): KtxBigQue
             { name: 'id', type: 'INT64', mode: 'REQUIRED', description: 'Order id' },
             { name: 'status', type: 'STRING', mode: 'NULLABLE' },
             { name: 'payload', type: 'RECORD', mode: 'NULLABLE' },
+            { name: 'user_key', type: 'BYTES', mode: 'REQUIRED', maxLength: '16' },
+            { name: 'previous_keys', type: 'BYTES', mode: 'REPEATED', maxLength: '16' },
           ],
         },
       },
@@ -82,6 +85,7 @@ function fakeClientFactory(options: { primaryKeyError?: Error } = {}): KtxBigQue
       getDatasets: vi.fn(async (): ReturnType<KtxBigQueryClient['getDatasets']> => [[{ id: 'analytics' }, { id: 'staging' }]]),
       dataset: vi.fn(
         (datasetId: string): KtxBigQueryDataset => ({
+        table: () => tableRef,
         get: vi.fn(async () => [{ id: datasetId }]),
         getTables: vi.fn(async (): ReturnType<KtxBigQueryDataset['getTables']> => [[tableRef]]),
       }),
@@ -171,7 +175,7 @@ describe('KtxBigQueryScanConnector', () => {
         project_id: 'project-1',
         datasets: ['analytics'],
         table_count: 1,
-        total_columns: 3,
+        total_columns: 5,
       },
     });
     expect(snapshot.tables[0]).toMatchObject({
@@ -206,6 +210,24 @@ describe('KtxBigQueryScanConnector', () => {
         name: 'payload',
         nativeType: 'RECORD',
         normalizedType: 'JSON',
+        dimensionType: 'string',
+        nullable: true,
+        primaryKey: false,
+        comment: null,
+      },
+      {
+        name: 'user_key',
+        nativeType: 'BYTES(16)',
+        normalizedType: 'VARBINARY',
+        dimensionType: 'string',
+        nullable: false,
+        primaryKey: false,
+        comment: null,
+      },
+      {
+        name: 'previous_keys',
+        nativeType: 'ARRAY<BYTES(16)>',
+        normalizedType: 'ARRAY<BYTES(16)>',
         dimensionType: 'string',
         nullable: true,
         primaryKey: false,
@@ -385,6 +407,109 @@ describe('KtxBigQueryScanConnector', () => {
     await connector.cleanup();
   });
 
+  it('renders invalid UTF-8 bytes consistently in table samples, column samples and distinct values', async () => {
+    const hex = 'ff000000000000000000000000000001';
+    const bytes = Buffer.from(hex, 'hex');
+    const createQueryJob = vi.fn<KtxBigQueryClient['createQueryJob']>(async ({ query }) => {
+      let rows: Record<string, unknown>[];
+      if (query.includes('APPROX_COUNT_DISTINCT')) {
+        rows = [{ cardinality: 1 }];
+      } else if (query.includes('SELECT DISTINCT TO_HEX(`user_key`) AS val')) {
+        rows = [{ val: hex }];
+      } else if (query.includes('SELECT `user_key`') && query.includes('BYTE_LENGTH(`user_key`) > 0')) {
+        rows = [{ user_key: bytes }];
+      } else if (query.includes('SELECT `previous_keys`') && query.includes('ARRAY_LENGTH(`previous_keys`) > 0')) {
+        rows = [{ previous_keys: [bytes, Buffer.from([255])] }];
+      } else if (query.includes('SELECT * FROM')) {
+        rows = [{ user_key: bytes, previous_keys: [bytes, Buffer.from([255])] }];
+      } else {
+        throw new Error(`Unexpected binary sampling SQL: ${query}`);
+      }
+      return [{ getQueryResults: async () => [rows, undefined] }];
+    });
+    const client = fakeClientFactory().createClient({ projectId: 'project-1', credentials: {} });
+    const connector = new KtxBigQueryScanConnector({
+      connectionId: 'warehouse', connection, clientFactory: { createClient: () => ({ ...client, createQueryJob }) },
+    });
+    const table = { catalog: 'project-1', db: 'analytics', name: 'orders' };
+    const input = { connectionId: 'warehouse', table, limit: 5 };
+    const ctx = { runId: 'binary-sampling' };
+
+    await expect(connector.sampleTable(input, ctx)).resolves.toMatchObject({ rows: [[hex, `${hex}, ff`]] });
+    await expect(connector.sampleColumn({ ...input, column: 'user_key' }, ctx)).resolves.toMatchObject({ values: [hex] });
+    await expect(connector.getColumnDistinctValues(table, 'user_key', { limit: 5, maxCardinality: 5 }))
+      .resolves.toEqual({ cardinality: 1, values: [hex] });
+    expect(client.dataset).toHaveBeenCalledTimes(2);
+    await expect(connector.sampleColumn({ ...input, column: 'user_key', nativeType: 'BYTES(16)' }, ctx))
+      .resolves.toMatchObject({ values: [hex] });
+    await expect(connector.sampleColumn({ ...input, column: 'previous_keys', nativeType: 'ARRAY<BYTES(16)>' }, ctx))
+      .resolves.toMatchObject({ values: [`${hex}, ff`] });
+    expect(client.dataset).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps whole numbers beyond 2^53 exact', async () => {
+    const schema = {
+      fields: [
+        { name: 'id', type: 'INT64' },
+        { name: 'negative', type: 'INT64' },
+        { name: 'missing', type: 'INT64' },
+        { name: 'orders', type: 'INT64' },
+        { name: 'total', type: 'NUMERIC' },
+        { name: 'price', type: 'NUMERIC' },
+        { name: 'ids', type: 'INT64', mode: 'REPEATED' },
+        { name: 'item', type: 'RECORD', fields: [{ name: 'id', type: 'INT64' }] },
+      ],
+    };
+    const wireRow = {
+      f: [
+        { v: '40866386515853313' },
+        { v: '-9007199254740993' },
+        { v: null },
+        { v: '42' },
+        { v: '40866386515853313' },
+        { v: '12.5' },
+        { v: [{ v: '40866386515853313' }, { v: '7' }] },
+        { v: { f: [{ v: '40866386515853313' }] } },
+      ],
+    };
+    const client = fakeClientFactory().createClient({ projectId: 'project-1', credentials: {} });
+    // Rows go through the client library's own conversion, with the options the connector passes.
+    const createQueryJob = vi.fn(async (): ReturnType<KtxBigQueryClient['createQueryJob']> => [
+      {
+        getQueryResults: async (options): ReturnType<KtxBigQueryQueryJob['getQueryResults']> => [
+          BigQuery.mergeSchemaWithRows_(schema, [wireRow], {
+            wrapIntegers: options?.wrapIntegers ?? false,
+          }) as Array<Record<string, unknown>>,
+          undefined,
+          { schema },
+        ],
+      },
+    ]);
+    const connector = new KtxBigQueryScanConnector({
+      connectionId: 'warehouse',
+      connection,
+      clientFactory: { createClient: () => ({ ...client, createQueryJob }) },
+    });
+
+    const result = await connector.executeReadOnly(
+      { connectionId: 'warehouse', sql: 'select * from orders', maxRows: 1 },
+      { runId: 'exact-numbers' },
+    );
+
+    expect(result.rows).toEqual([
+      [
+        '40866386515853313',
+        '-9007199254740993',
+        null,
+        42,
+        '40866386515853313',
+        12.5,
+        '40866386515853313, 7',
+        '{"id":"40866386515853313"}',
+      ],
+    ]);
+  });
+
   it('limits introspection to tables in tableScope', async () => {
     const ordersGet = vi.fn(async (): ReturnType<KtxBigQueryTableRef['get']> => [
       {
@@ -403,6 +528,7 @@ describe('KtxBigQueryScanConnector', () => {
         getDatasets: vi.fn(async (): ReturnType<KtxBigQueryClient['getDatasets']> => [[{ id: 'analytics' }]]),
         dataset: vi.fn(
           (): KtxBigQueryDataset => ({
+            table: vi.fn(),
             get: vi.fn(async () => [{ id: 'analytics' }]),
             getTables: vi.fn(async (): ReturnType<KtxBigQueryDataset['getTables']> => [
               [
@@ -450,6 +576,7 @@ describe('KtxBigQueryScanConnector', () => {
         getDatasets: vi.fn(async (): ReturnType<KtxBigQueryClient['getDatasets']> => [[{ id: 'analytics' }]]),
         dataset: vi.fn(
           (): KtxBigQueryDataset => ({
+            table: vi.fn(),
             get: vi.fn(async () => [{ id: 'analytics' }]),
             getTables: vi.fn(async (): ReturnType<KtxBigQueryDataset['getTables']> => [
               [
@@ -512,6 +639,7 @@ describe('KtxBigQueryScanConnector', () => {
       createClient: vi.fn(() => ({
         getDatasets: vi.fn(async () => [[{ id: 'analytics' }, { id: 'mart' }]] as [{ id: string }[]]),
         dataset: vi.fn((datasetId: string) => ({
+          table: vi.fn(),
           get: vi.fn(async () => [{ id: datasetId }]),
           getTables: vi.fn(async () => [[]] as [never[]]),
         })),
@@ -651,6 +779,7 @@ describe('KtxBigQueryScanConnector', () => {
         getDatasets: vi.fn(async (): ReturnType<KtxBigQueryClient['getDatasets']> => [[{ id: 'analytics' }]]),
         dataset: vi.fn(
           (datasetId: string): KtxBigQueryDataset => ({
+            table: vi.fn(),
             get: vi.fn(async () => [{ id: datasetId }]),
             getTables: vi.fn(async (): ReturnType<KtxBigQueryDataset['getTables']> => [[]]),
           }),

@@ -56,6 +56,8 @@ export interface KtxMysqlPoolConfig {
   password?: string;
   connectionLimit: number;
   waitForConnections: true;
+  supportBigNumbers: true;
+  bigNumberStrings: false;
   ssl?: { rejectUnauthorized: boolean };
 }
 
@@ -374,6 +376,11 @@ export function mysqlConnectionPoolConfigFromConfig(input: {
     password: stringConfigValue(merged, 'password', env),
     connectionLimit: maxConnections,
     waitForConnections: true,
+    // mysql2 parses BIGINT into a JS number by default, silently rounding values beyond 2^53
+    // (e.g. snowflake-style 17-digit IDs). Keep safe integers as numbers and return larger
+    // values as exact strings, matching the DuckDB connector's jsonSafeBigint behavior.
+    supportBigNumbers: true,
+    bigNumberStrings: false,
     ...(ssl ? { ssl: { rejectUnauthorized: ssl.rejectUnauthorized ?? false } } : {}),
   };
 }
