@@ -325,7 +325,7 @@ class TestSnowflakeAggregateFunctions:
 
 
 class TestSnowflakeAggregateLocality:
-    def test_chasm_trap_full_join(self, chasm_engine):
+    def test_chasm_trap_merges_facts(self, chasm_engine):
         result = chasm_engine.query(
             {
                 "measures": ["sum(fact_a.val)", "sum(fact_b.val)"],
@@ -334,8 +334,7 @@ class TestSnowflakeAggregateLocality:
         )
         sql = result.sql
         assert_valid_snowflake_sql(sql)
-        assert "FULL JOIN" in sql.upper()
-        assert "COALESCE" in sql.upper()
+        assert "UNION ALL" in sql.upper()
         assert "fact_a_agg" in sql
         assert "fact_b_agg" in sql
 

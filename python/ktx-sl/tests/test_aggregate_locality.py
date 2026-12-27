@@ -158,11 +158,9 @@ class TestChasmTrapLocality:
         assert "tickets_agg" in sql
         assert sql.count("_agg") >= 2
 
-        # Verify FULL JOIN
-        assert "FULL JOIN" in sql.upper()
-
-        # Verify COALESCE for dimension keys
-        assert "COALESCE" in sql.upper()
+        # Verify the aggregates are merged by dimension key
+        assert sql.count("UNION ALL") == 1
+        assert "GROUP BY segment" in sql
 
         # Verify SQL is valid
         sqlglot.parse(sql)
@@ -178,8 +176,8 @@ class TestChasmTrapLocality:
 
         assert "orders_agg" in sql
         assert "tickets_agg" in sql
-        # Both dimensions should appear in COALESCE
-        assert sql.upper().count("COALESCE") >= 2
+        # Both dimensions form the merge key
+        assert "GROUP BY segment, region" in sql
         sqlglot.parse(sql)
 
     def test_pre_defined_measures_in_chasm(self):
@@ -459,8 +457,7 @@ class TestThreeWayChasmTrap:
         assert "orders_agg" in sql
         assert "tickets_agg" in sql
         assert "payments_agg" in sql
-        assert sql.upper().count("FULL JOIN") >= 2
-        assert sql.upper().count("COALESCE") >= 1
+        assert sql.count("UNION ALL") == 2
         sqlglot.parse(sql)
 
 
@@ -573,7 +570,7 @@ class TestFactSideDimensionsInChasm:
     """LIMIT 1: Fact-side dimensions in chasm trap (local to one CTE only)."""
 
     def test_fact_side_dimension_in_chasm_raises_error(self):
-        """Asymmetric dim from fact_a only → raises error (would cause FULL JOIN fanout)."""
+        """Asymmetric dim from fact_a only → raises error (would cause fanout)."""
         hub = SourceDefinition(
             name="hub",
             table="public.hub",
@@ -1220,8 +1217,8 @@ class TestDerivedChain3LevelLocality:
         # margin must NOT reference 'profit' as a bare alias
         assert "CAST(profit " not in sql
         # Should reference CTE columns with COALESCE
-        assert "COALESCE(sales_agg.revenue" in sql
-        assert "COALESCE(costs_agg.total_cost" in sql
+        assert "COALESCE(merged_facts.revenue" in sql
+        assert "COALESCE(merged_facts.total_cost" in sql
         # Denominator should use NULLIF
         assert "NULLIF" in sql
         sqlglot.parse(sql)
@@ -1721,7 +1718,7 @@ class TestMultiSourceMeasureExprInLocality:
 
 
 class TestHavingCountZeroInLocality:
-    """COALESCE wrapping in HAVING filters for multi-CTE FULL JOIN mode."""
+    """COALESCE wrapping in HAVING filters for multi-fact mode."""
 
     def test_count_zero_filter_uses_coalesce(self):
         """count(tickets.id) = 0 should use COALESCE so NULL → 0."""
@@ -1753,7 +1750,7 @@ class TestHavingCountZeroInLocality:
         sqlglot.parse(sql)
 
     def test_single_group_no_coalesce_in_having(self):
-        """Single measure group → no FULL JOIN → no COALESCE needed."""
+        """Single measure group → no merge → no COALESCE needed."""
         planner, gen, sources = _make_engine(_build_chasm_sources())
         query = SemanticQuery(
             measures=["sum(orders.amount)"],

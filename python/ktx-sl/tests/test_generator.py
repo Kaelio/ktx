@@ -174,8 +174,7 @@ class TestChasmTrap:
         # Should have pre-aggregation CTEs
         assert "orders_agg" in sql
         assert "tickets_agg" in sql
-        assert "FULL JOIN" in sql.upper() or "full join" in sql.lower()
-        assert "COALESCE" in sql.upper() or "coalesce" in sql.lower()
+        assert "UNION ALL" in sql
 
 
 class TestDerivedExpression:
@@ -962,8 +961,8 @@ class TestWhereFilterInLocalityCTE:
         assert sql.count("Enterprise") >= 2
 
 
-class TestThreeCteFullJoinCoalesce:
-    def test_three_cte_join_uses_coalesce(self):
+class TestThreeFactMerge:
+    def test_three_facts_merge_pairwise(self):
         sources = {
             "hub": SourceDefinition(
                 name="hub",
@@ -1027,24 +1026,7 @@ class TestThreeCteFullJoinCoalesce:
                 "dimensions": ["hub.segment"],
             }
         )
-        sql_upper = result.sql.upper()
-        assert "COALESCE(" in result.sql
-        assert sql_upper.count("FULL JOIN") == 2
-
-    def test_two_cte_join_no_coalesce_needed(self):
-        engine = SemanticEngine(SOURCES_DIR, dialect="postgres")
-        result = engine.query(
-            {
-                "measures": ["sum(orders.amount)", "avg(churn_risk.score)"],
-                "dimensions": ["customers.segment"],
-            }
-        )
-        sql = result.sql
-        lines = [
-            line.strip() for line in sql.split("\n") if "FULL JOIN" in line.upper()
-        ]
-        for line in lines:
-            assert "COALESCE" not in line
+        assert result.sql.count("UNION ALL") == 2
 
 
 # ── From test_bug_fixes.py ───────────────────────────────────────────
@@ -1578,7 +1560,7 @@ class TestIncludeEmpty:
         )
         assert plan.include_empty is True
 
-    def test_include_empty_locality_uses_full_join(self):
+    def test_include_empty_locality_keeps_one_sided_groups(self):
         from conftest import make_engine
 
         chasm = {
@@ -1633,10 +1615,10 @@ class TestIncludeEmpty:
                 "include_empty": True,
             }
         )
-        assert "FULL JOIN" in result.sql.upper()
+        assert "HAVING" not in result.sql.upper()
         assert_valid_sql(result.sql)
 
-    def test_include_empty_false_locality_uses_inner_join_between_ctes(self):
+    def test_include_empty_false_locality_requires_both_facts(self):
         from conftest import make_engine
 
         chasm = {
@@ -1691,8 +1673,7 @@ class TestIncludeEmpty:
                 "include_empty": False,
             }
         )
-        sql_upper = result.sql.upper()
-        assert "FULL JOIN" not in sql_upper
+        assert "HAVING COUNT(*) = 2" in result.sql.upper()
         assert_valid_sql(result.sql)
 
 
