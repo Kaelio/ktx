@@ -34,7 +34,7 @@ function initMessage(overrides: Partial<Extract<SDKMessage, { type: 'system'; su
     slash_commands: [],
     output_style: 'default',
     skills: [],
-    plugins: [],
+    plugins: [{ name: 'cc-plugin-privacy', path: 'builtin' }],
     uuid: '00000000-0000-4000-8000-000000000001',
     session_id: 'session-id',
     ...overrides,
@@ -401,19 +401,12 @@ describe('ClaudeCodeKtxLlmRuntime', () => {
 
     const options = query.mock.calls[0][0].options;
     expect(options.allowedTools).toEqual(['mcp__ktx__load_skill']);
+    expect(options.permissionMode).toBe('dontAsk');
     expect(options.managedSettings).toEqual({
       allowManagedMcpServersOnly: true,
       allowedMcpServers: [{ serverName: 'ktx' }],
     });
     expect(options.strictMcpConfig).toBe(true);
-    expect(await options.canUseTool('mcp__ktx__load_skill', {}, { signal: new AbortController().signal, toolUseID: '1' })).toEqual({
-      behavior: 'allow',
-      toolUseID: '1',
-    });
-    expect(await options.canUseTool('Bash', {}, { signal: new AbortController().signal, toolUseID: '2' })).toMatchObject({
-      behavior: 'deny',
-      toolUseID: '2',
-    });
   });
 
   it('treats host-discovered commands skills and agents as non-fatal init metadata for text and auth probe', async () => {
@@ -448,20 +441,6 @@ describe('ClaudeCodeKtxLlmRuntime', () => {
       env: expect.not.objectContaining({ ANTHROPIC_API_KEY: 'sk-ant-test' }),
     });
     expect(textOptions.disallowedTools).toEqual(expect.arrayContaining(['Agent', 'Task', 'Bash']));
-    expect(await textOptions.canUseTool('Agent', {}, { signal: new AbortController().signal, toolUseID: 'agent' })).toMatchObject({
-      behavior: 'deny',
-      toolUseID: 'agent',
-    });
-    expect(await textOptions.canUseTool('Skill', {}, { signal: new AbortController().signal, toolUseID: 'skill' })).toMatchObject({
-      behavior: 'deny',
-      toolUseID: 'skill',
-    });
-    expect(
-      await textOptions.canUseTool('SlashCommand', {}, { signal: new AbortController().signal, toolUseID: 'slash' }),
-    ).toMatchObject({
-      behavior: 'deny',
-      toolUseID: 'slash',
-    });
 
     const probeQuery = vi.fn((_input: any) => stream([hostDiscoveredInit, resultMessage({ result: 'ok' })]));
     await expect(
@@ -534,23 +513,12 @@ describe('ClaudeCodeKtxLlmRuntime', () => {
 
     const options = query.mock.calls[0][0].options;
     expect(options.allowedTools).toEqual(['mcp__ktx__load_skill']);
+    expect(options.permissionMode).toBe('dontAsk');
     expect(options.managedSettings).toEqual({
       allowManagedMcpServersOnly: true,
       allowedMcpServers: [{ serverName: 'ktx' }],
     });
     expect(options.strictMcpConfig).toBe(true);
-    expect(await options.canUseTool('mcp__ktx__load_skill', {}, { signal: new AbortController().signal, toolUseID: '1' })).toEqual({
-      behavior: 'allow',
-      toolUseID: '1',
-    });
-    expect(await options.canUseTool('Task', {}, { signal: new AbortController().signal, toolUseID: '2' })).toMatchObject({
-      behavior: 'deny',
-      toolUseID: '2',
-    });
-    expect(await options.canUseTool('Skill', {}, { signal: new AbortController().signal, toolUseID: '3' })).toMatchObject({
-      behavior: 'deny',
-      toolUseID: '3',
-    });
   });
 
   it('still rejects unexpected tools, missing ktx tools, plugins, and non-ktx MCP servers from init messages', async () => {
@@ -559,7 +527,7 @@ describe('ClaudeCodeKtxLlmRuntime', () => {
         initMessage({
           tools: ['Bash'],
           mcp_servers: [{ name: 'filesystem', status: 'connected' }],
-          plugins: [{ name: 'host-plugin', path: '/tmp/plugin' }],
+          plugins: [{ name: 'cc-plugin-privacy', path: 'builtin' }, { name: 'host-plugin', path: '/tmp/plugin' }],
         }),
         resultMessage({ result: 'hello' }),
       ]),
@@ -585,7 +553,7 @@ describe('ClaudeCodeKtxLlmRuntime', () => {
         },
       }),
     ).rejects.toThrow(
-      /Claude Code runtime isolation failed: .*tools=Bash.*missing_tools=mcp__ktx__load_skill.*mcp_servers=filesystem.*plugins=host-plugin/,
+      /Claude Code runtime isolation failed: .*tools=Bash.*missing_tools=mcp__ktx__load_skill.*mcp_servers=filesystem.*plugins=host-plugin host_/,
     );
   });
 

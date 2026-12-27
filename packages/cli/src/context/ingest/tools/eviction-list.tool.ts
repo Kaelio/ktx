@@ -1,4 +1,4 @@
-import { tool } from 'ai';
+import { tool, type Tool } from 'ai';
 import { z } from 'zod';
 import type { IngestProvenancePort } from '../ports.js';
 
@@ -9,11 +9,13 @@ export interface EvictionListDeps {
   deletedRawPaths: string[];
 }
 
-export function createEvictionListTool(deps: EvictionListDeps) {
+const inputSchema = z.object({});
+
+export function createEvictionListTool(deps: EvictionListDeps): Tool<z.infer<typeof inputSchema>, string> {
   return tool({
     description:
       'List every artifact that the most recent completed sync produced from a now-deleted raw file. Remove each listed artifact and record the decision with emit_eviction_decision so the ingest report lists every deleted-source decision.',
-    inputSchema: z.object({}),
+    inputSchema,
     execute: async () => {
       if (deps.deletedRawPaths.length === 0) {
         return '(empty) — no files were deleted since the last sync';

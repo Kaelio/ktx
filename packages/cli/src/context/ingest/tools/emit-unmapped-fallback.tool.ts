@@ -1,4 +1,4 @@
-import { tool } from 'ai';
+import { tool, type Tool } from 'ai';
 import { z } from 'zod';
 import type { StageIndex, UnmappedFallbackRecord, UnmappedFallbackReason } from '../stages/stage-index.types.js';
 
@@ -60,23 +60,25 @@ function requiresMissingTableValidation(reason: UnmappedFallbackReason): boolean
   return reason === 'no_physical_table' || reason === 'missing_target_table';
 }
 
-export function createEmitUnmappedFallbackTool(deps: EmitUnmappedFallbackDeps) {
+const inputSchema = z.object({
+  rawPath: z.string().min(1),
+  reason: unmappedFallbackReasonSchema,
+  tableRef: z
+    .string()
+    .optional()
+    .describe('The fully-qualified table or source reference that triggered the fallback (e.g. "<schema>.<table>"). Used to generate canonical detail text.'),
+  clarification: z
+    .string()
+    .optional()
+    .describe('Optional extra context appended to the canonical detail. Must not contradict the reason code.'),
+  fallback: z.enum(['sql_standalone', 'wiki_only', 'flagged']),
+});
+
+export function createEmitUnmappedFallbackTool(deps: EmitUnmappedFallbackDeps): Tool<z.infer<typeof inputSchema>, string> {
   return tool({
     description:
       'Record one unmapped fallback decision for the final IngestReport. The rawPath must be available to the current ingest stage. The tool generates the canonical detail from the structured reason and optional tableRef; use clarification only to add context that does not contradict the reason code.',
-    inputSchema: z.object({
-      rawPath: z.string().min(1),
-      reason: unmappedFallbackReasonSchema,
-      tableRef: z
-        .string()
-        .optional()
-        .describe('The fully-qualified table or source reference that triggered the fallback (e.g. "<schema>.<table>"). Used to generate canonical detail text.'),
-      clarification: z
-        .string()
-        .optional()
-        .describe('Optional extra context appended to the canonical detail. Must not contradict the reason code.'),
-      fallback: z.enum(['sql_standalone', 'wiki_only', 'flagged']),
-    }),
+    inputSchema,
     execute: async (input): Promise<string> => {
       if (!deps.allowedPaths.has(input.rawPath)) {
         return `Error: rawPath "${input.rawPath}" is not available to this ingest stage`;

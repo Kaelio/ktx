@@ -6,6 +6,8 @@ repos:
       - id: trailing-whitespace
       - id: end-of-file-fixer
       - id: check-yaml
+        # pnpm-lock.yaml holds two YAML documents.
+        args: [--allow-multiple-documents]
       - id: check-json
       - id: check-toml
       - id: check-added-large-files
@@ -15,7 +17,7 @@ repos:
       - id: mixed-line-ending
 
   - repo: https://github.com/tombi-toml/tombi-pre-commit
-    rev: v1.1.0
+    rev: v1.12.1
     hooks:
       - id: tombi-format
         args: ["--offline"]
@@ -27,7 +29,7 @@ repos:
         exclude: ^uv\.lock$
 
   - repo: https://github.com/asottile/pyupgrade
-    rev: v3.21.2
+    rev: v3.22.0
     hooks:
       - id: pyupgrade
         name: pyupgrade (python)
@@ -35,7 +37,7 @@ repos:
         args: [--py313-plus]
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.15.2
+    rev: v0.17.8
     hooks:
       - id: ruff
         name: ruff (python)

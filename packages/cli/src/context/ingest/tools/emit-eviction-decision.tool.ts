@@ -1,4 +1,4 @@
-import { tool } from 'ai';
+import { tool, type Tool } from 'ai';
 import { z } from 'zod';
 import type { EvictionAppliedRecord, StageIndex } from '../stages/stage-index.types.js';
 
@@ -13,18 +13,20 @@ function sameEvictionArtifact(left: EvictionAppliedRecord, right: EvictionApplie
   );
 }
 
-export function createEmitEvictionDecisionTool(deps: EmitEvictionDecisionDeps) {
+const inputSchema = z.object({
+  rawPath: z.string().min(1),
+  artifactKind: z.enum(['sl', 'wiki']),
+  artifactKey: z.string().min(1),
+  action: z.literal('removed'),
+  reason: z.string().min(1),
+});
+
+export function createEmitEvictionDecisionTool(deps: EmitEvictionDecisionDeps): Tool<z.infer<typeof inputSchema>, string> {
   const allowedPaths = new Set(deps.deletedRawPaths);
   return tool({
     description:
       'Record one eviction decision for the final IngestReport. The rawPath must come from the current Eviction Set.',
-    inputSchema: z.object({
-      rawPath: z.string().min(1),
-      artifactKind: z.enum(['sl', 'wiki']),
-      artifactKey: z.string().min(1),
-      action: z.literal('removed'),
-      reason: z.string().min(1),
-    }),
+    inputSchema,
     execute: async (input): Promise<string> => {
       if (!allowedPaths.has(input.rawPath)) {
         return `Error: rawPath "${input.rawPath}" is not in the current eviction set`;

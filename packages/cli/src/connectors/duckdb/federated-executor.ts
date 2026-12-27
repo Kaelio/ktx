@@ -4,10 +4,9 @@ import type {
   KtxSqlQueryExecutionInput,
   KtxSqlQueryExecutionResult,
 } from '../../context/connections/query-executor.js';
-import { normalizeQueryRows } from '../../context/connections/query-executor.js';
 import { assertReadOnlySql, limitSqlForExecution } from '../../context/connections/read-only-sql.js';
 import { attachTypeForDriver, type FederatedMember } from '../../context/connections/federation.js';
-import { toJsonSafeRows } from '../shared/duckdb-json-safe.js';
+import { jsonSafeRows } from '../shared/duckdb-json-safe.js';
 
 function quoteDuckdbIdentifier(id: string): string {
   return `"${id.replaceAll('"', '""')}"`;
@@ -23,6 +22,10 @@ export function buildAttachStatements(members: FederatedMember[], env: NodeJS.Pr
 
   const loadTypes = [...new Set(attachments.map((a) => a.type).filter((type): type is string => type !== null))];
   const loadStatements = loadTypes.map((type) => `INSTALL ${type}; LOAD ${type};`);
+  if (loadTypes.includes('mysql')) {
+    // MySQL would run GROUP BY and DISTINCT under its own collation, merging values that differ only by case.
+    loadStatements.push('SET mysql_enable_remote_pushdown = false;');
+  }
   const attachStatements = attachments.map(({ type, url, alias }) => {
     const options = type === null ? 'READ_ONLY' : `TYPE ${type}, READ_ONLY`;
     return `ATTACH '${url.replaceAll("'", "''")}' AS ${quoteDuckdbIdentifier(alias)} (${options});`;
@@ -46,7 +49,7 @@ export async function executeFederatedQuery(
         await connection.run(statement);
       }
       const reader = await connection.runAndReadAll(sql);
-      const rows = toJsonSafeRows(normalizeQueryRows(reader.getRows()));
+      const rows = jsonSafeRows(reader);
       const headers = reader.columnNames();
       return {
         headers,

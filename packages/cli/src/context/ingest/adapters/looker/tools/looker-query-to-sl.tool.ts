@@ -1,4 +1,4 @@
-import { tool } from 'ai';
+import { tool, type Tool } from 'ai';
 import { z } from 'zod';
 import type { ToolOutput } from '../../../../../context/tools/base-tool.js';
 import type { ParsedTargetTable } from '../../../parsed-target-table.js';
@@ -16,7 +16,7 @@ const lookerQueryToSlInputSchema = z.object({
   usage: lookerUsageInputSchema.optional(),
 });
 
-export type LookerQueryToSlInput = z.input<typeof lookerQueryToSlInputSchema>;
+type LookerQueryToSlInput = z.input<typeof lookerQueryToSlInputSchema>;
 
 type LookerTargetStatus = 'mapped' | 'unmapped' | 'unparseable' | 'missing_target_table';
 
@@ -161,7 +161,7 @@ export function buildLookerSlProposal(raw: LookerQueryToSlInput): LookerSlPropos
   };
 }
 
-export function createLookerQueryToSlTool() {
+export function createLookerQueryToSlTool(): Tool<z.infer<typeof lookerQueryToSlInputSchema>, ToolOutput<LookerSlProposal>> {
   return tool({
     description:
       'Given one staged Looker query JSON, return a conservative proposal for SL measures, dimensions, reusable filters, and triage priority. The proposal is advisory; verify with SL tools before writing.',

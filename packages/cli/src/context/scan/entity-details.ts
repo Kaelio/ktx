@@ -9,7 +9,7 @@ import type {
   KtxTableRef,
 } from './types.js';
 
-export type KtxEntityDetailsTableInput = string | KtxTableRef;
+type KtxEntityDetailsTableInput = string | KtxTableRef;
 
 export interface KtxEntityDetailsInput {
   connectionId: string;

@@ -176,10 +176,10 @@ describe('standalone built ktx CLI smoke', () => {
     if (result.stdout.includes('No project here yet.')) {
       expect(result.stdout).toContain('ktx setup');
     } else {
-      expect(result.stdout).toContain('Node 22+');
+      expect(result.stdout).toContain('Node 22.22+');
       expect(result.stdout).toContain('Workspace-local CLI');
     }
-    expect(result.stdout).toContain('Node 22+');
+    expect(result.stdout).toContain('Node 22.22+');
     expect(result.stdout).toContain('Workspace-local CLI');
     expect(result.stderr === '' || result.stderr.startsWith('Project: ')).toBe(true);
     expect([0, 1]).toContain(result.code);
