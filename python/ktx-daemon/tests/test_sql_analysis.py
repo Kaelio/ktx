@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from ktx_daemon.sql_analysis import (
     AnalyzeSqlBatchItem,
     AnalyzeSqlBatchRequest,
@@ -308,3 +309,32 @@ def test_validate_read_only_sql_rejects_select_into_and_locking_clauses() -> Non
     assert into_response.error == "SQL contains read/write operation: Into"
     assert lock_response.ok is False
     assert lock_response.error == "SQL contains read/write operation: Lock"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "select * from dbo.orders with (updlock, rowlock)",
+        "select * from dbo.orders o (xlock)",
+        "with o as (select * from dbo.orders with (holdlock)) select * from o",
+    ],
+)
+def test_validate_read_only_sql_rejects_locking_table_hints(sql: str) -> None:
+    response = validate_read_only_sql_response(
+        ValidateReadOnlySqlRequest(dialect="tsql", sql=sql)
+    )
+
+    assert response.ok is False
+    assert response.error is not None
+    assert response.error.startswith("SQL contains locking table hint: ")
+
+
+def test_validate_read_only_sql_accepts_non_locking_table_hints() -> None:
+    response = validate_read_only_sql_response(
+        ValidateReadOnlySqlRequest(
+            dialect="tsql",
+            sql="select * from dbo.orders with (nolock, index(ix_orders))",
+        )
+    )
+
+    assert response.ok is True
