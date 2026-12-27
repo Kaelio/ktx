@@ -680,6 +680,27 @@ describe('projectManifestEntry', () => {
     expect(() => toResolvedWire(source)).not.toThrow();
   });
 
+  it('leaves out joins on a dotted column of either table', () => {
+    const joins = [
+      { to: 'accounts', on: 'orders.account_id = accounts.id' },
+      { to: 'accounts', on: 'orders.account.id = accounts.id' },
+      { to: 'accounts', on: 'orders.region = accounts.region AND orders.account_id = accounts.legacy.id' },
+      { to: 'eu.accounts', on: 'orders.account_id = eu.accounts.id' },
+      { to: 'orders', on: 'orders.parent.id = orders.id' },
+    ].map((join) => ({ ...join, relationship: 'many_to_one' as const, source: 'inferred' as const }));
+
+    const source = projectManifestEntry(
+      'orders',
+      { table: 'main.orders', columns: [{ name: 'account_id', type: 'string' }], joins },
+      manifestIdentifierQuoterForConnectionType('POSTGRESQL'),
+    );
+
+    expect(source.joins.map((join) => join.on)).toEqual([
+      'orders.account_id = accounts.id',
+      'orders.account_id = eu.accounts.id',
+    ]);
+  });
+
   it('aliases dotted columns without expr for non-SQL connections', () => {
     const source = projectManifestEntry(
       'people',
@@ -1284,6 +1305,7 @@ describe('validateWithProposedSource', () => {
           [
             { name: 'net_amount', type: 'number', expr },
             { name: 'doubled', type: 'number', expr: `${expr} * 2` },
+            { name: 'halved', type: 'number', expr: 'net.amount / 2' },
           ],
           [{ name: 'total', expr: 'sum(net_amount)', filter: `sales_checked.${expr} > 0` }],
         ),

@@ -598,13 +598,17 @@ export class SemanticLayerService {
       const manifestSource = manifestMatch.source;
       const manifestColumns = new Map(manifestSource.columns.map((c) => [c.name.toLowerCase(), c.name]));
       // The table has no column named like the alias of a dotted column, so a source has to give the
-      // expr. The identifier scan would read that expr as `table.column`, so it gets the alias instead.
+      // expr. The identifier scan would read `net.amount` as `table.column`, so it gets the alias instead.
       const aliasedColumns = manifestSource.columns
-        .flatMap(({ name, expr }) => (expr ? [{ name, expr }] : []))
-        .sort((left, right) => right.expr.length - left.expr.length);
+        .flatMap(({ name, expr }) => (expr ? [{ name, physical: normalizeSqlExpressionForIdentifierScan(expr) }] : []))
+        .sort((left, right) => right.physical.length - left.physical.length);
       const aliases = new Set(aliasedColumns.map((c) => c.name.toLowerCase()));
       const withAliases = (expr: string) =>
-        aliasedColumns.reduce((text, column) => text.replaceAll(column.expr, () => column.name), expr);
+        aliasedColumns.reduce(
+          (text, { name, physical }) =>
+            text.replace(new RegExp(`(?<![\\w$])${escapeRegExp(physical)}(?![\\w$])`, 'gi'), () => name),
+          normalizeSqlExpressionForIdentifierScan(expr),
+        );
       const isPhysicalColumn = (name: string) =>
         manifestColumns.has(name.toLowerCase()) && !aliases.has(name.toLowerCase());
       const declaredColumns = source.columns ?? [];
@@ -1190,6 +1194,18 @@ function manifestColumnRenames(physicalNames: readonly string[]): Map<string, st
   return renames;
 }
 
+// In a join condition the engine reads `orders.account.id` as column `id`. A join on
+// a dotted column is left out, because it would match the wrong rows without an error.
+function joinsOnDottedColumn(join: { to: string; on: string }, sourceName: string): boolean {
+  const sides = join.on.trim().split(/\s+and\s+|\s*=\s*/i);
+  return sides.some((side) => {
+    const columns = [sourceName, join.to]
+      .filter((table) => side.startsWith(`${table}.`))
+      .map((table) => side.slice(table.length + 1));
+    return columns.length > 0 && columns.every((column) => column.includes('.'));
+  });
+}
+
 export function projectManifestEntry(
   name: string,
   entry: ManifestTableEntry,
@@ -1217,7 +1233,9 @@ export function projectManifestEntry(
     descriptions: entry.descriptions,
     grain,
     columns,
-    joins: (entry.joins ?? []).map((j) => ({ to: j.to, on: j.on, relationship: j.relationship })),
+    joins: (entry.joins ?? [])
+      .filter((j) => !joinsOnDottedColumn(j, name))
+      .map((j) => ({ to: j.to, on: j.on, relationship: j.relationship })),
     measures: [],
     ...(entry.tags?.dbt?.length ? { tags: entry.tags } : {}),
     ...(entry.freshness?.dbt ? { freshness: entry.freshness } : {}),
@@ -1324,6 +1342,10 @@ function normalizeSqlExpressionForIdentifierScan(expr: string): string {
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\[([^\]]+)\]/g, '$1')
     .replace(/::\s*[A-Za-z_][\w$]*(?:\s*\([^)]*\))?/g, ' ');
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function extractSqlIdentifierRefs(expr: string): Array<{ qualifier?: string; name: string }> {
