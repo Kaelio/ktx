@@ -1,24 +1,36 @@
 import { simpleGit, type SimpleGit } from 'simple-git';
 
-const GIT_HOOK_ENV_KEYS = [
+const SANITIZED_GIT_ENV_KEYS = [
+  'EDITOR',
   'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_ASKPASS',
+  'GIT_CONFIG',
+  'GIT_CONFIG_COUNT',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_SYSTEM',
   'GIT_DIR',
-  'GIT_INDEX_FILE',
-  'GIT_OBJECT_DIRECTORY',
-  'GIT_PREFIX',
-  'GIT_QUARANTINE_PATH',
-  'GIT_WORK_TREE',
   'GIT_EDITOR',
   'GIT_EXEC_PATH',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
   'GIT_PAGER',
+  'GIT_PREFIX',
+  'GIT_QUARANTINE_PATH',
+  'GIT_SEQUENCE_EDITOR',
+  'GIT_SSH',
+  'GIT_SSH_COMMAND',
+  'GIT_TEMPLATE_DIR',
+  'GIT_WORK_TREE',
   'PAGER',
+  'SSH_ASKPASS',
   'VISUAL',
-  'EDITOR',
 ] as const;
 
-function sanitizedGitEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+/** Drops inherited variables that redirect git, inject config, or that simple-git refuses. */
+export function sanitizedGitEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const sanitized = { ...env };
-  for (const key of GIT_HOOK_ENV_KEYS) {
+  for (const key of SANITIZED_GIT_ENV_KEYS) {
     delete sanitized[key];
   }
   return sanitized;
@@ -50,6 +62,5 @@ export function createSimpleGit(baseDir: string, identity?: { name: string; emai
     config: ['commit.gpgsign=false'],
     allowConfig: ['commit.gpgsign', 'gc.autoDetach', 'maintenance.autoDetach'],
     allowEnvironment: Object.keys(env),
-    unsafe: { allowUnsafeAskPass: true },
   }).env(env);
 }
