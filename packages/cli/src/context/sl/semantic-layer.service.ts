@@ -616,14 +616,16 @@ export class SemanticLayerService {
           .map((c) => c.name.toLowerCase()),
       );
       // The identifier scan would read `net.amount` as `table.column`, and only knows ASCII names.
+      // The space keeps a subscript apart, because the scan removes the brackets of `net.amount[1]`.
+      const knownColumn = () => `${KNOWN_DOTTED_COLUMN} `;
       const withKnownDottedColumns = (expr: string, physicalColumnsAreKnown = false) =>
         dottedColumns.reduce((text, { name, pattern }) => {
           const isDeclared = validOutputColumns.has(name.toLowerCase());
           if (isDeclared || physicalColumnsAreKnown) {
-            text = text.replace(pattern, () => KNOWN_DOTTED_COLUMN);
+            text = text.replace(pattern, knownColumn);
           }
           return isDeclared
-            ? text.replace(columnPattern(escapeRegExp(name), ...quotedSpellings(name)), () => KNOWN_DOTTED_COLUMN)
+            ? text.replace(columnPattern(escapeRegExp(name), ...quotedSpellings(name)), knownColumn)
             : text;
         }, expr);
       const measureNames = new Set((source.measures ?? []).map((m) => m.name.toLowerCase()));

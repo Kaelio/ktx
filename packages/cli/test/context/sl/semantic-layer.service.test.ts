@@ -1335,7 +1335,7 @@ describe('validateWithProposedSource', () => {
         return (await service.validateWithProposedSource('conn-1', sale([halved]))).errors;
       };
 
-      for (const spelling of alsoRead) {
+      for (const spelling of [`${expr}[1]`, ...alsoRead]) {
         expect(await errorsFor(spelling), spelling).toEqual([]);
       }
       for (const spelling of notRead) {
