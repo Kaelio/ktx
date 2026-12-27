@@ -1267,9 +1267,10 @@ describe('validateWithProposedSource', () => {
   });
 
   describe.each([
-    { connectionType: 'POSTGRESQL', expr: '"net.amount"' },
-    { connectionType: 'BIGQUERY', expr: '`net`.`amount`' },
-  ])('with a dotted physical column on $connectionType', ({ connectionType, expr }) => {
+    { connectionType: 'POSTGRESQL', expr: '"net.amount"', cjkExpr: '"金额.元"', readsUnquoted: false },
+    { connectionType: 'BIGQUERY', expr: '`net`.`amount`', cjkExpr: '`金额`.`元`', readsUnquoted: true },
+    { connectionType: 'CLICKHOUSE', expr: '`net.amount`', cjkExpr: '`金额.元`', readsUnquoted: true },
+  ])('with a dotted physical column on $connectionType', ({ connectionType, expr, cjkExpr, readsUnquoted }) => {
     const sale = (columns: SemanticLayerSource['columns'], measures: SemanticLayerSource['measures'] = []) => ({
       name: 'sales_checked',
       table: 'main.sales',
@@ -1293,6 +1294,7 @@ describe('validateWithProposedSource', () => {
           '    columns:',
           '      - { name: id, type: number, pk: true }',
           '      - { name: net.amount, type: number }',
+          '      - { name: 金额.元, type: number }',
         ].join('\n'),
       });
       pythonPort.validateSources.mockResolvedValue({ data: { errors: [], warnings: [] } });
@@ -1305,13 +1307,35 @@ describe('validateWithProposedSource', () => {
           [
             { name: 'net_amount', type: 'number', expr },
             { name: 'doubled', type: 'number', expr: `${expr} * 2` },
-            { name: 'halved', type: 'number', expr: 'net.amount / 2' },
+            { name: '金额_元', type: 'number', expr: cjkExpr },
           ],
-          [{ name: 'total', expr: 'sum(net_amount)', filter: `sales_checked.${expr} > 0` }],
+          [{ name: 'total', expr: 'sum(net_amount) + sum(金额_元)', filter: `sales_checked.${expr} > 0` }],
         ),
       );
 
       expect(result.errors).toEqual([]);
+    });
+
+    it('checks a dotted name without quotes the way the warehouse reads it', async () => {
+      const result = await service.validateWithProposedSource(
+        'conn-1',
+        sale([{ name: 'halved', type: 'number', expr: 'net.amount / 2' }]),
+      );
+
+      expect(result.errors).toEqual(
+        readsUnquoted ? [] : ['sales_checked: computed column "halved" references unknown column(s): amount'],
+      );
+    });
+
+    it('rejects an expression on the alias when the source does not declare it', async () => {
+      const result = await service.validateWithProposedSource(
+        'conn-1',
+        sale([{ name: 'doubled', type: 'number', expr: 'net_amount * 2' }]),
+      );
+
+      expect(result.errors).toEqual([
+        'sales_checked: computed column "doubled" references unknown column(s): net_amount',
+      ]);
     });
 
     it('rejects the alias of the physical column without its expression', async () => {
@@ -1319,7 +1343,7 @@ describe('validateWithProposedSource', () => {
 
       expect(result.errors).toEqual([
         'sales_checked: table "main.sales" matched manifest sales, but declared column(s) absent from physical table: ' +
-          `net_amount. Available columns: id, net_amount (expr: ${expr})`,
+          `net_amount. Available columns: id, net_amount (expr: ${expr}), 金额_元 (expr: ${cjkExpr})`,
       ]);
     });
   });

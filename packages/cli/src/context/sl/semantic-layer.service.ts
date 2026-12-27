@@ -116,11 +116,14 @@ export class SemanticLayerService {
   // An unknown or unresolvable connection projects without a quoter: its
   // sources stay searchable, and querying it fails earlier at executeQuery.
   private async manifestQuoterFor(connectionId: string): Promise<ManifestIdentifierQuoter | null> {
+    return manifestIdentifierQuoterForConnectionType(await this.connectionTypeFor(connectionId));
+  }
+
+  private async connectionTypeFor(connectionId: string): Promise<string | undefined> {
     try {
-      const connection = await this.connections.getConnectionById(connectionId);
-      return manifestIdentifierQuoterForConnectionType(connection?.connectionType);
+      return (await this.connections.getConnectionById(connectionId))?.connectionType;
     } catch {
-      return null;
+      return undefined;
     }
   }
 
@@ -597,18 +600,13 @@ export class SemanticLayerService {
 
       const manifestSource = manifestMatch.source;
       const manifestColumns = new Map(manifestSource.columns.map((c) => [c.name.toLowerCase(), c.name]));
-      // The table has no column named like the alias of a dotted column, so a source has to give the
-      // expr. The identifier scan would read `net.amount` as `table.column`, so it gets the alias instead.
-      const aliasedColumns = manifestSource.columns
-        .flatMap(({ name, expr }) => (expr ? [{ name, physical: normalizeSqlExpressionForIdentifierScan(expr) }] : []))
-        .sort((left, right) => right.physical.length - left.physical.length);
-      const aliases = new Set(aliasedColumns.map((c) => c.name.toLowerCase()));
-      const withAliases = (expr: string) =>
-        aliasedColumns.reduce(
-          (text, { name, physical }) =>
-            text.replace(new RegExp(`(?<![\\w$])${escapeRegExp(physical)}(?![\\w$])`, 'gi'), () => name),
-          normalizeSqlExpressionForIdentifierScan(expr),
-        );
+      // The table has no column named like the alias of a dotted column, so a source has to give the expr.
+      const connectionType = await this.connectionTypeFor(manifestMatch.connectionId);
+      const dottedColumns = manifestSource.columns
+        .flatMap(({ name, expr }) => (expr ? [{ name, physicalName: normalizeSqlExpressionForIdentifierScan(expr) }] : []))
+        .sort((left, right) => right.physicalName.length - left.physicalName.length)
+        .map(({ name, physicalName }) => ({ name, pattern: dottedColumnPattern(physicalName, connectionType) }));
+      const aliases = new Set(dottedColumns.map((c) => c.name.toLowerCase()));
       const isPhysicalColumn = (name: string) =>
         manifestColumns.has(name.toLowerCase()) && !aliases.has(name.toLowerCase());
       const declaredColumns = source.columns ?? [];
@@ -618,6 +616,15 @@ export class SemanticLayerService {
           .filter((c) => c.expr || isPhysicalColumn(c.name))
           .map((c) => c.name.toLowerCase()),
       );
+      // The identifier scan would read `net.amount` as `table.column`, and only knows ASCII names.
+      const withKnownDottedColumns = (expr: string, physicalColumnsAreKnown = false) =>
+        dottedColumns.reduce((text, { name, pattern }) => {
+          const isDeclared = validOutputColumns.has(name.toLowerCase());
+          if (isDeclared || physicalColumnsAreKnown) {
+            text = text.replace(pattern, () => KNOWN_DOTTED_COLUMN);
+          }
+          return isDeclared ? text.replace(columnPattern(name), () => KNOWN_DOTTED_COLUMN) : text;
+        }, expr);
       const measureNames = new Set((source.measures ?? []).map((m) => m.name.toLowerCase()));
       const manifestLabel =
         manifestMatch.connectionId === connectionId
@@ -650,10 +657,10 @@ export class SemanticLayerService {
           continue;
         }
         const missing = missingLocalExpressionRefs({
-          expr: withAliases(column.expr),
+          expr: withKnownDottedColumns(column.expr, true),
           sourceName: source.name,
           sourceNames,
-          validColumns: new Set([...manifestColumns.keys(), ...validOutputColumns]),
+          validColumns: new Set([...[...manifestColumns.keys()].filter(isPhysicalColumn), ...validOutputColumns]),
           validMeasures: new Set(),
         });
         if (missing.length > 0) {
@@ -665,7 +672,7 @@ export class SemanticLayerService {
 
       for (const segment of source.segments ?? []) {
         const missing = missingLocalExpressionRefs({
-          expr: withAliases(segment.expr),
+          expr: withKnownDottedColumns(segment.expr),
           sourceName: source.name,
           sourceNames,
           validColumns: validOutputColumns,
@@ -680,7 +687,7 @@ export class SemanticLayerService {
 
       for (const measure of source.measures ?? []) {
         const exprMissing = missingLocalExpressionRefs({
-          expr: withAliases(measure.expr),
+          expr: withKnownDottedColumns(measure.expr),
           sourceName: source.name,
           sourceNames,
           validColumns: validOutputColumns,
@@ -694,7 +701,7 @@ export class SemanticLayerService {
 
         if (measure.filter) {
           const filterMissing = missingLocalExpressionRefs({
-            expr: withAliases(measure.filter),
+            expr: withKnownDottedColumns(measure.filter),
             sourceName: source.name,
             sourceNames,
             validColumns: validOutputColumns,
@@ -1344,8 +1351,25 @@ function normalizeSqlExpressionForIdentifierScan(expr: string): string {
     .replace(/::\s*[A-Za-z_][\w$]*(?:\s*\([^)]*\))?/g, ' ');
 }
 
+// Stands for a dotted column that an expression may use.
+const KNOWN_DOTTED_COLUMN = 'dotted$column';
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Matches a column name, quoted or not, that is not part of a longer name. */
+function columnPattern(...path: string[]): RegExp {
+  const parts = path.map((part) => `["\`[]?${escapeRegExp(part)}["\`\\]]?`);
+  return new RegExp(`(?<![\\p{L}\\p{N}_$])${parts.join('\\s*\\.\\s*')}(?![\\p{L}\\p{N}_$])`, 'giu');
+}
+
+/** Matches a dotted physical column. Without quotes, only BigQuery and ClickHouse read `net.amount` as that column. */
+function dottedColumnPattern(physicalName: string, connectionType: string | undefined): RegExp {
+  const driver = driverForConnectionType(connectionType);
+  return driver === 'bigquery' || driver === 'clickhouse'
+    ? columnPattern(...physicalName.split('.'))
+    : new RegExp(`["\`[]${escapeRegExp(physicalName)}["\`\\]]`, 'giu');
 }
 
 function extractSqlIdentifierRefs(expr: string): Array<{ qualifier?: string; name: string }> {
@@ -1400,7 +1424,7 @@ function missingLocalExpressionRefs(input: {
       continue;
     }
     const name = ref.name.toLowerCase();
-    if (!input.validColumns.has(name) && !input.validMeasures.has(name)) {
+    if (name !== KNOWN_DOTTED_COLUMN && !input.validColumns.has(name) && !input.validMeasures.has(name)) {
       missing.add(ref.name);
     }
   }
