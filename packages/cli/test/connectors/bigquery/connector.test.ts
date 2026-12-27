@@ -1,4 +1,6 @@
+import { BigQuery } from '@google-cloud/bigquery';
 import { describe, expect, it, vi } from 'vitest';
+import { KtxQueryError } from '../../../src/errors.js';
 import { bigQueryConnectionConfigFromConfig, isKtxBigQueryConnectionConfig, type KtxBigQueryClient, KtxBigQueryScanConnector, type KtxBigQueryClientFactory, type KtxBigQueryDataset, type KtxBigQueryQueryJob, type KtxBigQueryTableRef, prepareBigQueryReadOnlyQuery } from '../../../src/connectors/bigquery/connector.js';
 import { createBigQueryLiveDatabaseIntrospection } from '../../../src/connectors/bigquery/live-database-introspection.js';
 import { tableRefSet } from '../../../src/context/scan/table-ref.js';
@@ -35,7 +37,7 @@ function fakeClientFactory(options: { primaryKeyError?: Error } = {}): KtxBigQue
         },
       ];
     }
-    if (input.query.includes('SELECT DISTINCT CAST')) {
+    if (input.query.includes('SELECT DISTINCT') && input.query.includes('AS val')) {
       return [
         {
           getQueryResults: async (): ReturnType<KtxBigQueryQueryJob['getQueryResults']> => [
@@ -70,6 +72,8 @@ function fakeClientFactory(options: { primaryKeyError?: Error } = {}): KtxBigQue
             { name: 'id', type: 'INT64', mode: 'REQUIRED', description: 'Order id' },
             { name: 'status', type: 'STRING', mode: 'NULLABLE' },
             { name: 'payload', type: 'RECORD', mode: 'NULLABLE' },
+            { name: 'user_key', type: 'BYTES', mode: 'REQUIRED', maxLength: '16' },
+            { name: 'previous_keys', type: 'BYTES', mode: 'REPEATED', maxLength: '16' },
           ],
         },
       },
@@ -81,6 +85,7 @@ function fakeClientFactory(options: { primaryKeyError?: Error } = {}): KtxBigQue
       getDatasets: vi.fn(async (): ReturnType<KtxBigQueryClient['getDatasets']> => [[{ id: 'analytics' }, { id: 'staging' }]]),
       dataset: vi.fn(
         (datasetId: string): KtxBigQueryDataset => ({
+        table: () => tableRef,
         get: vi.fn(async () => [{ id: datasetId }]),
         getTables: vi.fn(async (): ReturnType<KtxBigQueryDataset['getTables']> => [[tableRef]]),
       }),
@@ -114,9 +119,38 @@ describe('KtxBigQueryScanConnector', () => {
     expect(isKtxBigQueryConnectionConfig({ driver: 'mysql' })).toBe(false);
     expect(bigQueryConnectionConfigFromConfig({ connectionId: 'warehouse', connection })).toMatchObject({
       projectId: 'project-1',
-      datasetIds: ['analytics'],
+      datasetIds: [{ project: 'project-1', dataset: 'analytics' }],
       location: 'US',
     });
+  });
+
+  it('parses project.dataset entries to host-project pairs and rejects malformed entries', () => {
+    expect(
+      bigQueryConnectionConfigFromConfig({
+        connectionId: 'warehouse',
+        connection: {
+          driver: 'bigquery',
+          dataset_ids: ['bigquery-public-data.austin_311', 'analytics'],
+          credentials_json: JSON.stringify({ project_id: 'project-1' }),
+        },
+      }).datasetIds,
+    ).toEqual([
+      { project: 'bigquery-public-data', dataset: 'austin_311' },
+      { project: 'project-1', dataset: 'analytics' },
+    ]);
+
+    for (const badEntry of ['proj.ds.table', 'proj.', '.ds']) {
+      expect(() =>
+        bigQueryConnectionConfigFromConfig({
+          connectionId: 'warehouse',
+          connection: {
+            driver: 'bigquery',
+            dataset_ids: [badEntry],
+            credentials_json: JSON.stringify({ project_id: 'project-1' }),
+          },
+        }),
+      ).toThrow(/connections\.warehouse/);
+    }
   });
 
   it('introspects datasets, table metadata, primary keys, and normalized types', async () => {
@@ -141,7 +175,7 @@ describe('KtxBigQueryScanConnector', () => {
         project_id: 'project-1',
         datasets: ['analytics'],
         table_count: 1,
-        total_columns: 3,
+        total_columns: 5,
       },
     });
     expect(snapshot.tables[0]).toMatchObject({
@@ -181,6 +215,102 @@ describe('KtxBigQueryScanConnector', () => {
         primaryKey: false,
         comment: null,
       },
+      {
+        name: 'user_key',
+        nativeType: 'BYTES(16)',
+        normalizedType: 'VARBINARY',
+        dimensionType: 'string',
+        nullable: false,
+        primaryKey: false,
+        comment: null,
+      },
+      {
+        name: 'previous_keys',
+        nativeType: 'ARRAY<BYTES(16)>',
+        normalizedType: 'ARRAY<BYTES(16)>',
+        dimensionType: 'string',
+        nullable: true,
+        primaryKey: false,
+        comment: null,
+      },
+    ]);
+  });
+
+  it('introspects a foreign-hosted dataset under its own project while billing stays local', async () => {
+    const clientFactory = fakeClientFactory();
+    const connector = new KtxBigQueryScanConnector({
+      connectionId: 'warehouse',
+      connection: {
+        driver: 'bigquery',
+        dataset_ids: ['bigquery-public-data.austin_311'],
+        credentials_json: JSON.stringify({ project_id: 'project-1' }),
+        location: 'US',
+      },
+      clientFactory,
+    });
+
+    const snapshot = await connector.introspect({ connectionId: 'warehouse', driver: 'bigquery' }, { runId: 'foreign' });
+
+    const client = vi.mocked(clientFactory.createClient).mock.results[0]?.value as KtxBigQueryClient;
+    expect(client.dataset).toHaveBeenCalledWith('austin_311', 'bigquery-public-data');
+    expect(clientFactory.createClient).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'project-1' }));
+    expect(snapshot.scope).toEqual({
+      catalogs: ['bigquery-public-data'],
+      datasets: ['bigquery-public-data.austin_311'],
+    });
+    expect(snapshot.metadata.project_id).toBe('project-1');
+    expect(snapshot.tables[0]).toMatchObject({
+      catalog: 'bigquery-public-data',
+      db: 'austin_311',
+      name: 'orders',
+    });
+  });
+
+  it('introspects datasets across multiple host projects, each under its own project', async () => {
+    const clientFactory = fakeClientFactory();
+    const connector = new KtxBigQueryScanConnector({
+      connectionId: 'warehouse',
+      connection: {
+        driver: 'bigquery',
+        dataset_ids: ['bigquery-public-data.austin_311', 'analytics'],
+        credentials_json: JSON.stringify({ project_id: 'project-1' }),
+        location: 'US',
+      },
+      clientFactory,
+    });
+
+    const snapshot = await connector.introspect({ connectionId: 'warehouse', driver: 'bigquery' }, { runId: 'multi' });
+
+    const client = vi.mocked(clientFactory.createClient).mock.results[0]?.value as KtxBigQueryClient;
+    expect(client.dataset).toHaveBeenCalledWith('austin_311', 'bigquery-public-data');
+    expect(client.dataset).toHaveBeenCalledWith('analytics', 'project-1');
+    expect(snapshot.scope.catalogs).toEqual(['bigquery-public-data', 'project-1']);
+    expect(snapshot.scope.datasets).toEqual(['bigquery-public-data.austin_311', 'analytics']);
+    expect(snapshot.tables.map((table) => ({ catalog: table.catalog, db: table.db, name: table.name }))).toEqual([
+      { catalog: 'bigquery-public-data', db: 'austin_311', name: 'orders' },
+      { catalog: 'project-1', db: 'analytics', name: 'orders' },
+    ]);
+  });
+
+  it('keeps same-named datasets in different projects distinct', async () => {
+    const clientFactory = fakeClientFactory();
+    const connector = new KtxBigQueryScanConnector({
+      connectionId: 'warehouse',
+      connection: {
+        driver: 'bigquery',
+        dataset_ids: ['proj_a.shared', 'proj_b.shared'],
+        credentials_json: JSON.stringify({ project_id: 'project-1' }),
+      },
+      clientFactory,
+    });
+
+    const snapshot = await connector.introspect({ connectionId: 'warehouse', driver: 'bigquery' }, { runId: 'same-name' });
+
+    expect(snapshot.scope.catalogs).toEqual(['proj_a', 'proj_b']);
+    expect(snapshot.scope.datasets).toEqual(['proj_a.shared', 'proj_b.shared']);
+    expect(snapshot.tables.map((table) => `${table.catalog}.${table.db}.${table.name}`)).toEqual([
+      'proj_a.shared.orders',
+      'proj_b.shared.orders',
     ]);
   });
 
@@ -277,6 +407,109 @@ describe('KtxBigQueryScanConnector', () => {
     await connector.cleanup();
   });
 
+  it('renders invalid UTF-8 bytes consistently in table samples, column samples and distinct values', async () => {
+    const hex = 'ff000000000000000000000000000001';
+    const bytes = Buffer.from(hex, 'hex');
+    const createQueryJob = vi.fn<KtxBigQueryClient['createQueryJob']>(async ({ query }) => {
+      let rows: Record<string, unknown>[];
+      if (query.includes('APPROX_COUNT_DISTINCT')) {
+        rows = [{ cardinality: 1 }];
+      } else if (query.includes('SELECT DISTINCT TO_HEX(`user_key`) AS val')) {
+        rows = [{ val: hex }];
+      } else if (query.includes('SELECT `user_key`') && query.includes('BYTE_LENGTH(`user_key`) > 0')) {
+        rows = [{ user_key: bytes }];
+      } else if (query.includes('SELECT `previous_keys`') && query.includes('ARRAY_LENGTH(`previous_keys`) > 0')) {
+        rows = [{ previous_keys: [bytes, Buffer.from([255])] }];
+      } else if (query.includes('SELECT * FROM')) {
+        rows = [{ user_key: bytes, previous_keys: [bytes, Buffer.from([255])] }];
+      } else {
+        throw new Error(`Unexpected binary sampling SQL: ${query}`);
+      }
+      return [{ getQueryResults: async () => [rows, undefined] }];
+    });
+    const client = fakeClientFactory().createClient({ projectId: 'project-1', credentials: {} });
+    const connector = new KtxBigQueryScanConnector({
+      connectionId: 'warehouse', connection, clientFactory: { createClient: () => ({ ...client, createQueryJob }) },
+    });
+    const table = { catalog: 'project-1', db: 'analytics', name: 'orders' };
+    const input = { connectionId: 'warehouse', table, limit: 5 };
+    const ctx = { runId: 'binary-sampling' };
+
+    await expect(connector.sampleTable(input, ctx)).resolves.toMatchObject({ rows: [[hex, `${hex}, ff`]] });
+    await expect(connector.sampleColumn({ ...input, column: 'user_key' }, ctx)).resolves.toMatchObject({ values: [hex] });
+    await expect(connector.getColumnDistinctValues(table, 'user_key', { limit: 5, maxCardinality: 5 }))
+      .resolves.toEqual({ cardinality: 1, values: [hex] });
+    expect(client.dataset).toHaveBeenCalledTimes(2);
+    await expect(connector.sampleColumn({ ...input, column: 'user_key', nativeType: 'BYTES(16)' }, ctx))
+      .resolves.toMatchObject({ values: [hex] });
+    await expect(connector.sampleColumn({ ...input, column: 'previous_keys', nativeType: 'ARRAY<BYTES(16)>' }, ctx))
+      .resolves.toMatchObject({ values: [`${hex}, ff`] });
+    expect(client.dataset).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps whole numbers beyond 2^53 exact', async () => {
+    const schema = {
+      fields: [
+        { name: 'id', type: 'INT64' },
+        { name: 'negative', type: 'INT64' },
+        { name: 'missing', type: 'INT64' },
+        { name: 'orders', type: 'INT64' },
+        { name: 'total', type: 'NUMERIC' },
+        { name: 'price', type: 'NUMERIC' },
+        { name: 'ids', type: 'INT64', mode: 'REPEATED' },
+        { name: 'item', type: 'RECORD', fields: [{ name: 'id', type: 'INT64' }] },
+      ],
+    };
+    const wireRow = {
+      f: [
+        { v: '40866386515853313' },
+        { v: '-9007199254740993' },
+        { v: null },
+        { v: '42' },
+        { v: '40866386515853313' },
+        { v: '12.5' },
+        { v: [{ v: '40866386515853313' }, { v: '7' }] },
+        { v: { f: [{ v: '40866386515853313' }] } },
+      ],
+    };
+    const client = fakeClientFactory().createClient({ projectId: 'project-1', credentials: {} });
+    // Rows go through the client library's own conversion, with the options the connector passes.
+    const createQueryJob = vi.fn(async (): ReturnType<KtxBigQueryClient['createQueryJob']> => [
+      {
+        getQueryResults: async (options): ReturnType<KtxBigQueryQueryJob['getQueryResults']> => [
+          BigQuery.mergeSchemaWithRows_(schema, [wireRow], {
+            wrapIntegers: options?.wrapIntegers ?? false,
+          }) as Array<Record<string, unknown>>,
+          undefined,
+          { schema },
+        ],
+      },
+    ]);
+    const connector = new KtxBigQueryScanConnector({
+      connectionId: 'warehouse',
+      connection,
+      clientFactory: { createClient: () => ({ ...client, createQueryJob }) },
+    });
+
+    const result = await connector.executeReadOnly(
+      { connectionId: 'warehouse', sql: 'select * from orders', maxRows: 1 },
+      { runId: 'exact-numbers' },
+    );
+
+    expect(result.rows).toEqual([
+      [
+        '40866386515853313',
+        '-9007199254740993',
+        null,
+        42,
+        '40866386515853313',
+        12.5,
+        '40866386515853313, 7',
+        '{"id":"40866386515853313"}',
+      ],
+    ]);
+  });
+
   it('limits introspection to tables in tableScope', async () => {
     const ordersGet = vi.fn(async (): ReturnType<KtxBigQueryTableRef['get']> => [
       {
@@ -295,6 +528,7 @@ describe('KtxBigQueryScanConnector', () => {
         getDatasets: vi.fn(async (): ReturnType<KtxBigQueryClient['getDatasets']> => [[{ id: 'analytics' }]]),
         dataset: vi.fn(
           (): KtxBigQueryDataset => ({
+            table: vi.fn(),
             get: vi.fn(async () => [{ id: 'analytics' }]),
             getTables: vi.fn(async (): ReturnType<KtxBigQueryDataset['getTables']> => [
               [
@@ -330,6 +564,51 @@ describe('KtxBigQueryScanConnector', () => {
     expect(skippedGet).not.toHaveBeenCalled();
   });
 
+  it('skips a table that fails introspection and ingests its healthy siblings', async () => {
+    const ordersGet = vi.fn(async (): ReturnType<KtxBigQueryTableRef['get']> => [
+      { metadata: { type: 'TABLE', numRows: '5', schema: { fields: [{ name: 'id', type: 'INT64', mode: 'REQUIRED' }] } } },
+    ]);
+    const brokenGet = vi.fn(async (): ReturnType<KtxBigQueryTableRef['get']> => {
+      throw new Error('Access Denied: Table project-1:analytics.locked');
+    });
+    const clientFactory: KtxBigQueryClientFactory = {
+      createClient: vi.fn(() => ({
+        getDatasets: vi.fn(async (): ReturnType<KtxBigQueryClient['getDatasets']> => [[{ id: 'analytics' }]]),
+        dataset: vi.fn(
+          (): KtxBigQueryDataset => ({
+            table: vi.fn(),
+            get: vi.fn(async () => [{ id: 'analytics' }]),
+            getTables: vi.fn(async (): ReturnType<KtxBigQueryDataset['getTables']> => [
+              [
+                { id: 'orders', get: ordersGet },
+                { id: 'locked', get: brokenGet },
+              ],
+            ]),
+          }),
+        ),
+        createQueryJob: vi.fn(async (): ReturnType<KtxBigQueryClient['createQueryJob']> => [
+          {
+            getQueryResults: async (): ReturnType<KtxBigQueryQueryJob['getQueryResults']> => [
+              [],
+              undefined,
+              { schema: { fields: [{ name: 'table_name', type: 'STRING' }, { name: 'column_name', type: 'STRING' }] } },
+            ],
+          },
+        ]),
+      })),
+    };
+    const connector = new KtxBigQueryScanConnector({ connectionId: 'warehouse', connection, clientFactory });
+    const snapshot = await connector.introspect({ connectionId: 'warehouse', driver: 'bigquery' }, { runId: 'skip-test' });
+
+    expect(snapshot.tables.map((table) => table.name)).toEqual(['orders']);
+    expect(snapshot.warnings).toHaveLength(1);
+    expect(snapshot.warnings?.[0]).toMatchObject({
+      code: 'object_introspection_failed',
+      table: 'locked',
+      metadata: { object: 'project-1.analytics.locked' },
+    });
+  });
+
   it('constructs for discovery without dataset scope and lists tables through one region information schema query', async () => {
     const createQueryJob = vi.fn(
       async (
@@ -360,6 +639,7 @@ describe('KtxBigQueryScanConnector', () => {
       createClient: vi.fn(() => ({
         getDatasets: vi.fn(async () => [[{ id: 'analytics' }, { id: 'mart' }]] as [{ id: string }[]]),
         dataset: vi.fn((datasetId: string) => ({
+          table: vi.fn(),
           get: vi.fn(async () => [{ id: datasetId }]),
           getTables: vi.fn(async () => [[]] as [never[]]),
         })),
@@ -441,7 +721,7 @@ describe('KtxBigQueryScanConnector', () => {
     const clientFactory = fakeClientFactory();
     const connector = new KtxBigQueryScanConnector({
       connectionId: 'warehouse',
-      connection: { ...connection, max_bytes_billed: '987654321', job_timeout_ms: 30_000 },
+      connection: { ...connection, max_bytes_billed: '987654321', query_timeout_ms: 30_000 },
       clientFactory,
     });
 
@@ -490,5 +770,37 @@ describe('KtxBigQueryScanConnector', () => {
         }),
       ]),
     });
+  });
+
+  it('maps a BigQuery job timeout to KtxQueryError', async () => {
+    const timeoutError = new Error('Job execution was cancelled: Job timed out after 5000ms');
+    const clientFactory: KtxBigQueryClientFactory = {
+      createClient: vi.fn(() => ({
+        getDatasets: vi.fn(async (): ReturnType<KtxBigQueryClient['getDatasets']> => [[{ id: 'analytics' }]]),
+        dataset: vi.fn(
+          (datasetId: string): KtxBigQueryDataset => ({
+            table: vi.fn(),
+            get: vi.fn(async () => [{ id: datasetId }]),
+            getTables: vi.fn(async (): ReturnType<KtxBigQueryDataset['getTables']> => [[]]),
+          }),
+        ),
+        createQueryJob: vi.fn(async (): ReturnType<KtxBigQueryClient['createQueryJob']> => {
+          throw timeoutError;
+        }),
+      })),
+    };
+    const connector = new KtxBigQueryScanConnector({
+      connectionId: 'warehouse',
+      connection: { ...connection, query_timeout_ms: 5_000 },
+      clientFactory,
+    });
+
+    const execution = connector.executeReadOnly(
+      { connectionId: 'warehouse', sql: 'select count(*) from `project-1`.`analytics`.`orders`' },
+      { runId: 'scan-run-1' },
+    );
+    await expect(execution).rejects.toBeInstanceOf(KtxQueryError);
+    await expect(execution).rejects.toThrow('query exceeded 5s');
+    await expect(execution).rejects.toMatchObject({ cause: timeoutError });
   });
 });

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { incompatibleBigQueryKeyTypes } from '../connections/bigquery-types.js';
 import type { KtxLlmRuntimePort } from '../../context/llm/runtime-port.js';
 import type { KtxEnrichedColumn, KtxEnrichedSchema, KtxEnrichedTable } from './enrichment-types.js';
 import {
@@ -6,7 +7,7 @@ import {
   type KtxRelationshipDiscoveryCandidate,
 } from './relationship-candidates.js';
 import type { KtxRelationshipColumnProfile, KtxRelationshipProfileArtifact } from './relationship-profiling.js';
-import type { KtxScanEnrichmentSummary, KtxScanWarning, KtxTableRef } from './types.js';
+import type { KtxConnectionDriver, KtxScanEnrichmentSummary, KtxScanWarning, KtxTableRef } from './types.js';
 
 const relationshipLlmProposalSchema = z.object({
   pkCandidates: z.array(
@@ -96,6 +97,10 @@ function rowCountForTable(profile: KtxRelationshipProfileArtifact, table: KtxEnr
   return profile.tables.find((item) => item.table.name.toLowerCase() === table.ref.name.toLowerCase())?.rowCount ?? null;
 }
 
+function resolvedDescription(descriptions: Partial<Record<string, string>>): string | null {
+  return descriptions.ai ?? descriptions.db ?? null;
+}
+
 function buildEvidencePacket(
   schema: KtxEnrichedSchema,
   profile: KtxRelationshipProfileArtifact,
@@ -107,13 +112,17 @@ function buildEvidencePacket(
     tables: schema.tables
       .filter((table) => table.enabled)
       .slice(0, settings.maxTablesPerBatch)
-      .map((table) => ({
+      .map((table) => {
+        const tableDescription = resolvedDescription(table.descriptions);
+        return {
         name: table.ref.name,
         catalog: table.ref.catalog,
         db: table.ref.db,
         rowCount: rowCountForTable(profile, table),
+        ...(tableDescription ? { description: tableDescription } : {}),
         columns: table.columns.slice(0, settings.maxColumnsPerTable).map((column) => {
           const columnProfile = profileForColumn(profile, table, column);
+          const columnDescription = resolvedDescription(column.descriptions);
           return {
             name: column.name,
             nativeType: column.nativeType,
@@ -121,6 +130,7 @@ function buildEvidencePacket(
             dimensionType: column.dimensionType,
             nullable: column.nullable,
             declaredPrimaryKey: column.primaryKey,
+            ...(columnDescription ? { description: columnDescription } : {}),
             profile: columnProfile
               ? {
                   rowCount: columnProfile.rowCount,
@@ -133,7 +143,8 @@ function buildEvidencePacket(
               : null,
           };
         }),
-      })),
+        };
+      }),
   };
 }
 
@@ -165,6 +176,7 @@ function invalidReferenceWarning(message: string, metadata: Record<string, unkno
 
 function mapValidProposals(
   schema: KtxEnrichedSchema,
+  driver: KtxConnectionDriver,
   output: KtxRelationshipLlmProposalOutput,
   settings: KtxRelationshipLlmProposalSettings,
 ): { candidates: KtxRelationshipDiscoveryCandidate[]; warnings: KtxScanWarning[] } {
@@ -186,6 +198,10 @@ function mapValidProposals(
           proposal: item,
         }),
       );
+      continue;
+    }
+
+    if (incompatibleBigQueryKeyTypes(driver, fromColumn.nativeType, toColumn.nativeType)) {
       continue;
     }
 
@@ -250,7 +266,7 @@ export async function proposeKtxRelationshipCandidatesWithLlm(
       schema: relationshipLlmProposalSchema,
     });
     const output = relationshipLlmProposalSchema.parse(generated);
-    const mapped = mapValidProposals(input.schema, output, settings);
+    const mapped = mapValidProposals(input.schema, input.profile.driver, output, settings);
     return {
       candidates: mapped.candidates,
       warnings: mapped.warnings,
