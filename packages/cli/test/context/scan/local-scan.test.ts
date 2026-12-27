@@ -7,7 +7,10 @@ import type { SourceAdapter } from '../../../src/context/ingest/types.js';
 import type { KtxLlmRuntimePort } from '../../../src/context/llm/runtime-port.js';
 import { initKtxProject, type KtxLocalProject, loadKtxProject } from '../../../src/context/project/project.js';
 import { resolveEnabledTables } from '../../../src/context/scan/enabled-tables.js';
-import type { KtxLocalScanEnrichmentProviders } from '../../../src/context/scan/local-enrichment.js';
+import {
+  createDeterministicLocalScanEnrichmentProviders,
+  type KtxLocalScanEnrichmentProviders,
+} from '../../../src/context/scan/local-enrichment.js';
 import { getLocalScanReport, getLocalScanStatus, runLocalScan } from '../../../src/context/scan/local-scan.js';
 import { tableRefKey, tableRefSet, type KtxTableRefKey } from '../../../src/context/scan/table-ref.js';
 import type {
@@ -1843,7 +1846,7 @@ describe('local scan', () => {
 
     project.config.scan.enrichment = { ...project.config.scan.enrichment, mode: 'llm' };
     const enrichmentProviders: KtxLocalScanEnrichmentProviders = {
-      llmRuntime: deterministicLlmRuntime(),
+      ...createDeterministicLocalScanEnrichmentProviders(),
       embedding: {
         dimensions: 1,
         maxBatchSize: 64,
