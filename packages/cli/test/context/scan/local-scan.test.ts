@@ -1857,8 +1857,13 @@ describe('local scan', () => {
       failedStages: [],
     });
 
-    project.config.llm.models.candidateExtraction = 'other-model';
+    project.config.llm.models.candidateExtraction = 'env:KTX_TEST_SCAN_MODEL';
+    vi.stubEnv('KTX_TEST_SCAN_MODEL', 'test-model');
+    const withSameModel = await scan('scan-with-same-model', enrichmentProviders);
+    expect(withSameModel.report.enrichmentState.completedStages).toEqual([]);
+    vi.stubEnv('KTX_TEST_SCAN_MODEL', 'other-model');
     const withOtherModel = await scan('scan-with-other-model', enrichmentProviders);
+    vi.unstubAllEnvs();
     expect(withOtherModel.report.enrichmentState.resumedStages).toEqual(['embeddings']);
   });
 

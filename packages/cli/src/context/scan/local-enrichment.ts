@@ -861,10 +861,12 @@ export async function runLocalScanEnrichment(
       completedStages: state.completedStages,
       failedStages: state.failedStages,
       // A run with a gap is retried. A spent budget is replayed until the budget, which is hashed, is raised.
-      reusable: ({ partial, llmRelationshipValidation, relationshipProfile: profile }) =>
-        partial?.reason !== 'aborted' &&
-        llmRelationshipValidation !== 'failed' &&
-        !(profile.sqlAvailable && profile.warnings.length > 0),
+      reusable: (output) =>
+        output.partial?.reason !== 'aborted' &&
+        output.llmRelationshipValidation !== 'failed' &&
+        !(output.relationshipProfile.sqlAvailable && output.relationshipProfile.warnings.length > 0) &&
+        !output.warnings.some((warning) => warning.code === 'relationship_validation_failed') &&
+        !output.resolvedRelationships.some(({ validation }) => validation.reasons.includes('validation_query_failed')),
       compute: async () => {
         await relationshipProgress?.update(0, 'Detecting relationships');
         const detection = await discoverKtxRelationships({

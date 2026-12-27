@@ -30,6 +30,7 @@ import {
   type KtxScanContext,
   type KtxSchemaSnapshot,
 } from '../../../src/context/scan/types.js';
+import { KtxQueryError } from '../../../src/errors.js';
 
 function fakeScanEmbedding(options: { dimensions: number; maxBatchSize?: number }): KtxEmbeddingPort {
   return {
@@ -949,30 +950,36 @@ describe('local scan enrichment', () => {
   it.each([
     { reason: 'was cancelled', signal: AbortSignal.abort() },
     { reason: 'lost its LLM call', llmError: new Error('429 rate limited') },
-    { reason: 'could not read a table', queryError: new Error('connection reset') },
-  ])('does not replay a relationship stage that $reason', async ({ signal, llmError, queryError }) => {
+    { reason: 'could not profile a table', failedQuery: /column_name/ },
+    { reason: 'could not check a join', failedQuery: /child_values\.value/ },
+    { reason: 'could not look for a composite key', failedQuery: /tuple_values/ },
+  ])('does not replay a relationship stage that $reason', async ({ signal, llmError, failedQuery }) => {
     const executor = new InMemorySqliteExecutor();
     try {
       executor.db.exec(`
         CREATE TABLE accounts (id INTEGER NOT NULL);
         CREATE TABLE orders (id INTEGER NOT NULL, account_id INTEGER NOT NULL);
         INSERT INTO accounts (id) VALUES (1), (2);
-        INSERT INTO orders (id, account_id) VALUES (10, 1), (11, 1), (12, 2);
+        INSERT INTO orders (id, account_id) VALUES (10, 1), (10, 2), (11, 1), (12, 2);
       `);
+      let failedQueries = 0;
       const scanConnector = {
         ...connector(),
         driver: 'sqlite' as const,
         capabilities: createKtxConnectorCapabilities({ readOnlySql: true, columnStats: true }),
         introspect: vi.fn(async () => noDeclaredRelationshipSnapshot()),
-        executeReadOnly: executor.executeReadOnly.bind(executor),
+        executeReadOnly: async (query: KtxReadOnlyQueryInput, ctx: KtxScanContext) => {
+          if (ctx.runId === 'gap-run-1' && failedQuery?.test(query.sql)) {
+            failedQueries += 1;
+            throw new KtxQueryError('connection reset');
+          }
+          return executor.executeReadOnly(query, ctx);
+        },
       };
       const stateStore = memoryEnrichmentStateStore();
       const providers = createDeterministicLocalScanEnrichmentProviders();
       if (llmError) {
         vi.spyOn(providers.llmRuntime, 'generateObject').mockRejectedValueOnce(llmError);
-      }
-      if (queryError) {
-        vi.spyOn(scanConnector, 'executeReadOnly').mockRejectedValueOnce(queryError);
       }
       const run = (runId: string, runSignal?: AbortSignal) =>
         runLocalScanEnrichment({
@@ -989,7 +996,7 @@ describe('local scan enrichment', () => {
       const first = await run('gap-run-1', signal);
       expect(first.relationshipPartial).toEqual(signal ? { reason: 'aborted' } : null);
       expect(first.summary.llmRelationshipValidation === 'failed').toBe(llmError !== undefined);
-      expect(first.relationshipProfile?.warnings).toHaveLength(queryError ? 1 : 0);
+      expect(failedQueries > 0).toBe(failedQuery !== undefined);
 
       const second = await run('gap-run-2');
       expect(second.state.resumedStages).not.toContain('relationships');

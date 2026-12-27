@@ -6,6 +6,7 @@ import { getLocalStageOnlyIngestStatus, type LocalIngestRunRecord, runLocalStage
 import type { SourceAdapter } from '../../context/ingest/types.js';
 import { createLocalKtxLlmRuntimeFromConfig } from '../../context/llm/local-config.js';
 import { KtxScanEmbeddingPortAdapter } from '../../context/llm/embedding-port.js';
+import { resolveKtxConfigReference } from '../core/config-reference.js';
 import type { KtxProjectLlmConfig, KtxScanEnrichmentConfig } from '../project/config.js';
 import type { KtxLocalProject } from '../../context/project/project.js';
 import { ktxLocalStateDbPath } from '../project/local-state-db.js';
@@ -252,7 +253,7 @@ function createLocalScanEnrichmentStateStore(options: RunLocalScanOptions): Sqli
 function localScanLlmIdentity(llmConfig: KtxProjectLlmConfig): KtxScanLlmIdentity {
   return {
     // The role that writes descriptions and proposes relationships.
-    model: llmConfig.models.candidateExtraction ?? llmConfig.models.default ?? null,
+    model: resolveKtxConfigReference(llmConfig.models.candidateExtraction ?? llmConfig.models.default, process.env) ?? null,
     baseUrlConfigured: Boolean(llmConfig.provider.gateway?.base_url),
   };
 }
