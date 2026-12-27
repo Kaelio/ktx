@@ -100,6 +100,11 @@ the embeddings model re-runs only `embeddings`; turning on
 `scan.relationships.llmProposals` re-runs only `relationships`. The expensive
 per-table descriptions are never thrown away because an unrelated setting moved.
 
+A table whose description fails is reported as a warning and retried on the next
+run. If a whole stage fails, for example because the LLM provider rejects every
+request, the database is marked as failed and `ktx ingest` exits with code 1. The
+scanned schema is still saved.
+
 `--stages <list>` re-runs a chosen subset on an already-ingested connection. A
 named stage is **force-recomputed** (it bypasses the completed-stage cache),
 while unselected stages are left exactly as they are on disk:

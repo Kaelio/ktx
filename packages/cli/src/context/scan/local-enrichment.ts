@@ -491,7 +491,20 @@ async function generateDescriptions(input: {
     ),
   );
   await flush(true);
-  await input.progress?.update(1, `Generated descriptions for ${totalTables} tables`);
+  if (enrichedById.size === 0) {
+    const firstFailure = warningSink?.find(
+      (warning) => warning.code === 'enrichment_failed' || warning.code === 'enrichment_timeout',
+    );
+    throw new Error(
+      `no descriptions were generated for any of ${totalTables} tables.${firstFailure ? ` First failure: ${firstFailure.message}` : ''}`,
+    );
+  }
+  await input.progress?.update(
+    1,
+    enrichedById.size === totalTables
+      ? `Generated descriptions for ${totalTables} tables`
+      : `Generated descriptions for ${enrichedById.size} of ${totalTables} tables`,
+  );
   // Full set in snapshot order: recovered + freshly enriched, null for any still-failed.
   return input.snapshot.tables.map((table) => enrichedById.get(tableRefKey(tableRef(table))) ?? nullDescriptionUpdate(table));
 }

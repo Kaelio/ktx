@@ -282,6 +282,12 @@ function writeRunSummary(report: KtxScanReport, projectDir: string, io: KtxCliIo
   io.stdout.write(`  ${statusCommand} --project-dir ${projectDirArg}\n`);
 }
 
+/** A failed stage fails the whole enrichment; a single undescribed table is only a warning that names its table. */
+function enrichmentFailureMessage(report: KtxScanReport): string | null {
+  const failure = report.warnings.find((warning) => warning.code === 'enrichment_failed' && !warning.table);
+  return failure?.message ?? null;
+}
+
 interface KtxCliScanProgressState {
   progress: number;
   hasPendingTransient: boolean;
@@ -375,6 +381,10 @@ export async function runKtxScan(args: KtxScanArgs, io: KtxCliIo = process, deps
         ...(progress ? { progress } : {}),
       });
       cliProgress?.flush();
+      const enrichmentFailure = enrichmentFailureMessage(result.report);
+      if (enrichmentFailure) {
+        throw new Error(enrichmentFailure);
+      }
       await emitTelemetryEvent({
         name: 'scan_completed',
         projectDir: args.projectDir,

@@ -332,6 +332,49 @@ describe('runKtxScan', () => {
     await rm(tempDir, { recursive: true, force: true });
   });
 
+  it.each([
+    { scope: 'the whole enrichment', table: undefined, exitCode: 1 },
+    { scope: 'a single table', table: 'orders', exitCode: 0 },
+  ])('exits $exitCode when $scope failed', async ({ table, exitCode }) => {
+    await initKtxProject({ projectDir: tempDir });
+    const message = 'ktx scan enrichment failed after structural scan completed: 404 Not Found';
+    const io = makeIo();
+
+    const result = await runKtxScan(
+      {
+        command: 'run',
+        projectDir: tempDir,
+        connectionId: 'warehouse',
+        mode: 'structural',
+        detectRelationships: false,
+        dryRun: false,
+      },
+      io.io,
+      {
+        runLocalScan: async () => ({
+          runId: 'scan-run-1',
+          status: 'done',
+          done: true,
+          connectionId: 'warehouse',
+          mode: 'enriched',
+          dryRun: false,
+          syncId: 'sync-1',
+          report: {
+            ...report,
+            warnings: [
+              { code: 'enrichment_failed', message, recoverable: true, metadata: {}, ...(table ? { table } : {}) },
+            ],
+          },
+        }),
+        createLocalIngestAdapters: noLocalIngestAdapters,
+      },
+    );
+
+    expect(result).toBe(exitCode);
+    expect(io.stderr().includes(message)).toBe(exitCode === 1);
+    expect(io.stdout().includes('ktx scan completed')).toBe(exitCode === 0);
+  });
+
   it('runs structural scans and prints a dev-friendly plain summary', async () => {
     await initKtxProject({ projectDir: tempDir });
     const runLocalScan = vi.fn(
