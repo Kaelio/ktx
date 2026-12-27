@@ -324,6 +324,39 @@ class TestFanOutWithFilters:
         assert sql.count("tickets.priority = 'high'") == 1
         sqlglot.parse(sql)
 
+    @pytest.mark.parametrize("dimensions", [[], ["customers.segment"]])
+    @pytest.mark.parametrize(
+        "condition",
+        ["regions.name = 'EU'", "regions.name = 'EU' OR customers.segment = 'SMB'"],
+    )
+    def test_shared_table_used_only_in_filter_applies_to_every_fact(
+        self, condition, dimensions
+    ):
+        planner, gen, sources = _make_engine(_build_chasm_sources_with_regions())
+        query = SemanticQuery(
+            measures=["sum(orders.amount)", "count(tickets.id)"],
+            dimensions=dimensions,
+            filters=[condition],
+        )
+        sql = gen.generate(planner.plan(query), sources)
+
+        assert sql.count(f"WHERE {condition}") == 2
+        assert sql.count("JOIN public.regions AS regions") == 2
+        sqlglot.parse(sql)
+
+    @pytest.mark.parametrize("dimensions", [[], ["customers.segment"]])
+    def test_filter_on_two_facts_is_rejected(self, dimensions):
+        planner, gen, sources = _make_engine(_build_chasm_sources())
+        query = SemanticQuery(
+            measures=["sum(orders.amount)", "count(tickets.id)"],
+            dimensions=dimensions,
+            filters=["orders.amount > 100 OR tickets.priority = 'high'"],
+        )
+        plan = planner.plan(query)
+
+        with pytest.raises(ValueError, match="cannot safely reach 'tickets'"):
+            gen.generate(plan, sources)
+
     def test_locality_order_by_dimension_uses_output_alias(self):
         planner, gen, sources = _make_engine(_build_chasm_sources())
         query = SemanticQuery(

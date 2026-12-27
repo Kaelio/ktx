@@ -1012,6 +1012,12 @@ class SqlGenerator:
                     if path is not None:
                         target_sources.add(fs)
                         known_sources.add(fs)
+            elif all(
+                self._find_join_path_steps(group.source_name, fs, safe_adj)
+                for fs in filter_sources
+            ):
+                # Only this filter needs these tables; without them it is dropped.
+                target_sources |= filter_sources
 
         # Include sources from measure-level filters
         for m in group.measures:
