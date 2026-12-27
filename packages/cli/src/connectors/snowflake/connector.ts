@@ -1,6 +1,7 @@
 import { createPrivateKey } from 'node:crypto';
 import { getSqlDialectForDriver } from '../../context/connections/dialects.js';
 import { resolveQueryDeadlineMs, queryDeadlineExceededError } from '../../context/connections/query-deadline.js';
+import { jsonSafeBigint } from '../shared/duckdb-json-safe.js';
 import { resolveStringReference } from '../shared/string-reference.js';
 import { assertReadOnlySql, limitSqlForExecution } from '../../context/connections/read-only-sql.js';
 import { tryConstraintQuery } from '../../context/scan/constraint-discovery.js';
@@ -211,6 +212,10 @@ function normalizeSnowflakeValue(value: unknown, columnType?: string): unknown {
     if (value instanceof Date) {
       return value.toISOString();
     }
+  }
+  // With jsTreatIntegerAsBigInt, whole numbers arrive as big-integer objects.
+  if (columnType === 'fixed' && typeof value === 'object' && value !== null) {
+    return jsonSafeBigint(BigInt(String(value)));
   }
   if (typeof value === 'string') {
     const trimmed = value.trim();
@@ -551,6 +556,8 @@ class SnowflakeSdkDriver implements KtxSnowflakeDriver {
       role: this.resolved.role,
       clientSessionKeepAlive: true,
       clientSessionKeepAliveHeartbeatFrequency: 900,
+      // By default the SDK rounds whole numbers beyond 2^53.
+      jsTreatIntegerAsBigInt: true,
       ...patch?.sdkOptions,
     };
     if (this.resolved.authMethod === 'rsa') {

@@ -1,4 +1,4 @@
-import { BigQuery, type TableField } from '@google-cloud/bigquery';
+import { BigQuery, type IntegerTypeCastOptions, type TableField } from '@google-cloud/bigquery';
 import {
   normalizeBigQueryDatasetId,
   normalizeBigQueryProjectId,
@@ -32,6 +32,7 @@ import {
   type KtxTableSampleInput,
   type KtxTableSampleResult,
 } from '../../context/scan/types.js';
+import { jsonSafeBigint } from '../shared/duckdb-json-safe.js';
 import { resolveStringReference } from '../shared/string-reference.js';
 
 export interface KtxBigQueryConnectionConfig {
@@ -80,7 +81,7 @@ export interface KtxBigQueryColumnDistinctValuesResult {
 
 /** @internal */
 export interface KtxBigQueryQueryJob {
-  getQueryResults(): Promise<
+  getQueryResults(options?: { wrapIntegers: IntegerTypeCastOptions }): Promise<
     [Array<Record<string, unknown>>, unknown, { schema?: { fields?: TableField[] } }?, ...unknown[]]
   >;
 }
@@ -287,7 +288,9 @@ function normalizeValue(value: unknown): unknown {
   }
   if (typeof value === 'object') {
     if ('toNumber' in value && typeof value.toNumber === 'function' && 'toFixed' in value && typeof value.toFixed === 'function') {
-      return value.toNumber();
+      const numberValue: unknown = value.toNumber();
+      // NUMERIC values past 2^53 round as a number, so they keep their exact digits as a string.
+      return Number.isInteger(numberValue) && !Number.isSafeInteger(numberValue) ? value.toFixed() : numberValue;
     }
     if ('value' in value && Object.keys(value).length === 1 && typeof value.value !== 'object') {
       return value.value;
@@ -586,7 +589,10 @@ export class KtxBigQueryScanConnector implements KtxScanConnector {
         ...(this.maxBytesBilled ? { maximumBytesBilled: String(this.maxBytesBilled) } : {}),
         jobTimeoutMs: this.deadlineMs,
       });
-      const [rows, , response] = await job.getQueryResults();
+      // By default the client rounds INT64 values beyond 2^53.
+      const [rows, , response] = await job.getQueryResults({
+        wrapIntegers: { integerTypeCastFunction: (value: string) => jsonSafeBigint(BigInt(value)) },
+      });
       let headers = response?.schema?.fields?.map((field) => field.name || '') ?? [];
       const headerTypes = response?.schema?.fields?.map((field) => String(field.type || 'STRING')) ?? [];
       if (headers.length === 0 && rows.length > 0) {

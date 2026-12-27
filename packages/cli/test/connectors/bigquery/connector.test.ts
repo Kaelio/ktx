@@ -1,3 +1,4 @@
+import { BigQuery } from '@google-cloud/bigquery';
 import { describe, expect, it, vi } from 'vitest';
 import { KtxQueryError } from '../../../src/errors.js';
 import { bigQueryConnectionConfigFromConfig, isKtxBigQueryConnectionConfig, type KtxBigQueryClient, KtxBigQueryScanConnector, type KtxBigQueryClientFactory, type KtxBigQueryDataset, type KtxBigQueryQueryJob, type KtxBigQueryTableRef, prepareBigQueryReadOnlyQuery } from '../../../src/connectors/bigquery/connector.js';
@@ -444,6 +445,69 @@ describe('KtxBigQueryScanConnector', () => {
     await expect(connector.sampleColumn({ ...input, column: 'previous_keys', nativeType: 'ARRAY<BYTES(16)>' }, ctx))
       .resolves.toMatchObject({ values: [`${hex}, ff`] });
     expect(client.dataset).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps whole numbers beyond 2^53 exact', async () => {
+    const schema = {
+      fields: [
+        { name: 'id', type: 'INT64' },
+        { name: 'negative', type: 'INT64' },
+        { name: 'missing', type: 'INT64' },
+        { name: 'orders', type: 'INT64' },
+        { name: 'total', type: 'NUMERIC' },
+        { name: 'price', type: 'NUMERIC' },
+        { name: 'ids', type: 'INT64', mode: 'REPEATED' },
+        { name: 'item', type: 'RECORD', fields: [{ name: 'id', type: 'INT64' }] },
+      ],
+    };
+    const wireRow = {
+      f: [
+        { v: '40866386515853313' },
+        { v: '-9007199254740993' },
+        { v: null },
+        { v: '42' },
+        { v: '40866386515853313' },
+        { v: '12.5' },
+        { v: [{ v: '40866386515853313' }, { v: '7' }] },
+        { v: { f: [{ v: '40866386515853313' }] } },
+      ],
+    };
+    const client = fakeClientFactory().createClient({ projectId: 'project-1', credentials: {} });
+    // Rows go through the client library's own conversion, with the options the connector passes.
+    const createQueryJob = vi.fn(async (): ReturnType<KtxBigQueryClient['createQueryJob']> => [
+      {
+        getQueryResults: async (options): ReturnType<KtxBigQueryQueryJob['getQueryResults']> => [
+          BigQuery.mergeSchemaWithRows_(schema, [wireRow], {
+            wrapIntegers: options?.wrapIntegers ?? false,
+          }) as Array<Record<string, unknown>>,
+          undefined,
+          { schema },
+        ],
+      },
+    ]);
+    const connector = new KtxBigQueryScanConnector({
+      connectionId: 'warehouse',
+      connection,
+      clientFactory: { createClient: () => ({ ...client, createQueryJob }) },
+    });
+
+    const result = await connector.executeReadOnly(
+      { connectionId: 'warehouse', sql: 'select * from orders', maxRows: 1 },
+      { runId: 'exact-numbers' },
+    );
+
+    expect(result.rows).toEqual([
+      [
+        '40866386515853313',
+        '-9007199254740993',
+        null,
+        42,
+        '40866386515853313',
+        12.5,
+        '40866386515853313, 7',
+        '{"id":"40866386515853313"}',
+      ],
+    ]);
   });
 
   it('limits introspection to tables in tableScope', async () => {
