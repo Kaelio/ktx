@@ -1293,7 +1293,7 @@ class SqlGenerator:
                 self.dialect == "bigquery"
                 and isinstance(head, exp.Column)
                 and head.table
-                and head.parts[0].name not in tables
+                and head.parts[0].name.lower() not in {t.lower() for t in tables}
             ):
                 return f"{source.sql(self.dialect)}.{root.sql(self.dialect)}"
 

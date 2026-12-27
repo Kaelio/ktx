@@ -1245,6 +1245,63 @@ describe('validateWithProposedSource', () => {
     expect(result.errors).toEqual([]);
   });
 
+  describe.each([
+    { connectionType: 'POSTGRESQL', expr: '"net.amount"' },
+    { connectionType: 'BIGQUERY', expr: '`net`.`amount`' },
+  ])('with a dotted physical column on $connectionType', ({ connectionType, expr }) => {
+    const sale = (columns: SemanticLayerSource['columns'], measures: SemanticLayerSource['measures'] = []) => ({
+      name: 'sales_checked',
+      table: 'main.sales',
+      grain: ['id'],
+      columns: [{ name: 'id', type: 'number' }, ...columns],
+      joins: [],
+      measures,
+    });
+
+    beforeEach(() => {
+      service = new SemanticLayerService(configService as never, connectionCatalog(connectionType), pythonPort);
+      const schemaPath = 'semantic-layer/conn-1/_schema/main.yaml';
+      configService.listFiles.mockImplementation((dir: string) =>
+        Promise.resolve({ files: 'semantic-layer/conn-1/_schema'.startsWith(dir) ? [schemaPath] : [] }),
+      );
+      configService.readFile.mockResolvedValue({
+        content: [
+          'tables:',
+          '  sales:',
+          '    table: main.sales',
+          '    columns:',
+          '      - { name: id, type: number, pk: true }',
+          '      - { name: net.amount, type: number }',
+        ].join('\n'),
+      });
+      pythonPort.validateSources.mockResolvedValue({ data: { errors: [], warnings: [] } });
+    });
+
+    it('accepts the manifest source and expressions on the physical column', async () => {
+      const result = await service.validateWithProposedSource(
+        'conn-1',
+        sale(
+          [
+            { name: 'net_amount', type: 'number', expr },
+            { name: 'doubled', type: 'number', expr: `${expr} * 2` },
+          ],
+          [{ name: 'total', expr: 'sum(net_amount)', filter: `sales_checked.${expr} > 0` }],
+        ),
+      );
+
+      expect(result.errors).toEqual([]);
+    });
+
+    it('rejects the alias of the physical column without its expression', async () => {
+      const result = await service.validateWithProposedSource('conn-1', sale([{ name: 'net_amount', type: 'number' }]));
+
+      expect(result.errors).toEqual([
+        'sales_checked: table "main.sales" matched manifest sales, but declared column(s) absent from physical table: ' +
+          `net_amount. Available columns: id, net_amount (expr: ${expr})`,
+      ]);
+    });
+  });
+
   it('allows SQL syntax tokens and cast types in physical expression validation', async () => {
     const schemaPath = 'semantic-layer/postgres-warehouse/_schema/orbit_analytics.yaml';
     configService.listFiles.mockImplementation((dir: string) => {

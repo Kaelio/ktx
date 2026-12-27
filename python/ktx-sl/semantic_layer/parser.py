@@ -138,8 +138,10 @@ _STRING_LITERAL_RE = re.compile(r"'(?:[^']|'')*'")
 
 # The same plus quoted identifiers, where a dot is part of the name. Brackets quote
 # only on T-SQL; elsewhere they are arrays and subscripts.
-_QUOTED_RE = re.compile(rf'{_STRING_LITERAL_RE.pattern}|"[^"]*"|`[^`]*`')
-_QUOTED_TSQL_RE = re.compile(rf"{_QUOTED_RE.pattern}|\[[^\]]*\]")
+_QUOTED_RE = re.compile(
+    rf'{_STRING_LITERAL_RE.pattern}|"(?:[^"\\]|\\.)*"|`[^`]*`', re.DOTALL
+)
+_QUOTED_TSQL_RE = re.compile(rf"{_QUOTED_RE.pattern}|\[[^\]]*\]", re.DOTALL)
 
 
 @dataclass

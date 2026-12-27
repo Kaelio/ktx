@@ -15,6 +15,7 @@ import pytest
 import sqlglot
 
 from conftest import make_engine
+from semantic_layer.parser import quote_reserved_identifiers
 
 
 def _loans_engine(dialect: str):
@@ -192,3 +193,27 @@ def test_dotted_column_is_nested_field_access_on_bigquery(path):
     )
     assert f"sales.{quoted}" in sql
     assert f"customers.{quoted}" in sql
+
+
+@pytest.mark.parametrize("table", ["customers", "Customers"])
+def test_column_of_another_source_is_not_nested_field_access_on_bigquery(table):
+    sql = (
+        _dotted_column_engine("bigquery", f"{table}.city")
+        .query(
+            {
+                "measures": ["count(sales.id)"],
+                "dimensions": ["sales.net_amount", "customers.id"],
+            }
+        )
+        .sql
+    )
+    assert f"{table}.city" in sql
+    assert f"sales.{table}" not in sql
+
+
+def test_reserved_word_after_string_with_escaped_quote_is_quoted():
+    expr = r'loans.note = "a\"b" AND loans.default = "c"'
+    assert (
+        quote_reserved_identifiers(expr, "bigquery")
+        == r'loans.note = "a\"b" AND loans.`default` = "c"'
+    )

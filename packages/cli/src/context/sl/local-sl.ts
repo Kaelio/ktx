@@ -346,7 +346,9 @@ export async function validateLocalSlSource(
     const errors: string[] = [];
 
     if (options?.project && options.connectionId && 'table' in result && result.table) {
-      const service = new SemanticLayerService(options.project.fileStore, {} as never, {} as never);
+      const { connections } = options.project.config;
+      const catalog = { getConnectionById: async (id: string) => localConnectionInfoFromConfig(id, connections[id]) };
+      const service = new SemanticLayerService(options.project.fileStore, catalog as never, {} as never);
       errors.push(
         ...(await service.validatePhysicalTableReferences(options.connectionId, [result as SemanticLayerSource])),
       );

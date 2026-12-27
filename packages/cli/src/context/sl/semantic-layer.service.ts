@@ -597,11 +597,21 @@ export class SemanticLayerService {
 
       const manifestSource = manifestMatch.source;
       const manifestColumns = new Map(manifestSource.columns.map((c) => [c.name.toLowerCase(), c.name]));
+      // The table has no column named like the alias of a dotted column, so a source has to give the
+      // expr. The identifier scan would read that expr as `table.column`, so it gets the alias instead.
+      const aliasedColumns = manifestSource.columns
+        .flatMap(({ name, expr }) => (expr ? [{ name, expr }] : []))
+        .sort((left, right) => right.expr.length - left.expr.length);
+      const aliases = new Set(aliasedColumns.map((c) => c.name.toLowerCase()));
+      const withAliases = (expr: string) =>
+        aliasedColumns.reduce((text, column) => text.replaceAll(column.expr, () => column.name), expr);
+      const isPhysicalColumn = (name: string) =>
+        manifestColumns.has(name.toLowerCase()) && !aliases.has(name.toLowerCase());
       const declaredColumns = source.columns ?? [];
       const declaredByLower = new Map(declaredColumns.map((c) => [c.name.toLowerCase(), c]));
       const validOutputColumns = new Set(
         declaredColumns
-          .filter((c) => c.expr || manifestColumns.has(c.name.toLowerCase()))
+          .filter((c) => c.expr || isPhysicalColumn(c.name))
           .map((c) => c.name.toLowerCase()),
       );
       const measureNames = new Set((source.measures ?? []).map((m) => m.name.toLowerCase()));
@@ -611,19 +621,19 @@ export class SemanticLayerService {
           : `${manifestMatch.connectionId}/${manifestSource.name}`;
 
       const absentDeclaredColumns = declaredColumns
-        .filter((c) => !c.expr && !manifestColumns.has(c.name.toLowerCase()))
+        .filter((c) => !c.expr && !isPhysicalColumn(c.name))
         .map((c) => c.name);
       if (absentDeclaredColumns.length > 0) {
         errors.push(
           `${source.name}: table "${source.table}" matched manifest ${manifestLabel}, ` +
             `but declared column(s) absent from physical table: ${absentDeclaredColumns.join(', ')}. ` +
-            `Available columns: ${[...manifestColumns.values()].join(', ')}`,
+            `Available columns: ${manifestSource.columns.map((c) => (c.expr ? `${c.name} (expr: ${c.expr})` : c.name)).join(', ')}`,
         );
       }
 
       const missingGrainColumns = (source.grain ?? []).filter((grain) => {
         const declared = declaredByLower.get(grain.toLowerCase());
-        return !declared || (!declared.expr && !manifestColumns.has(grain.toLowerCase()));
+        return !declared || (!declared.expr && !isPhysicalColumn(grain));
       });
       if (missingGrainColumns.length > 0) {
         errors.push(
@@ -636,7 +646,7 @@ export class SemanticLayerService {
           continue;
         }
         const missing = missingLocalExpressionRefs({
-          expr: column.expr,
+          expr: withAliases(column.expr),
           sourceName: source.name,
           sourceNames,
           validColumns: new Set([...manifestColumns.keys(), ...validOutputColumns]),
@@ -651,7 +661,7 @@ export class SemanticLayerService {
 
       for (const segment of source.segments ?? []) {
         const missing = missingLocalExpressionRefs({
-          expr: segment.expr,
+          expr: withAliases(segment.expr),
           sourceName: source.name,
           sourceNames,
           validColumns: validOutputColumns,
@@ -666,7 +676,7 @@ export class SemanticLayerService {
 
       for (const measure of source.measures ?? []) {
         const exprMissing = missingLocalExpressionRefs({
-          expr: measure.expr,
+          expr: withAliases(measure.expr),
           sourceName: source.name,
           sourceNames,
           validColumns: validOutputColumns,
@@ -680,7 +690,7 @@ export class SemanticLayerService {
 
         if (measure.filter) {
           const filterMissing = missingLocalExpressionRefs({
-            expr: measure.filter,
+            expr: withAliases(measure.filter),
             sourceName: source.name,
             sourceNames,
             validColumns: validOutputColumns,
