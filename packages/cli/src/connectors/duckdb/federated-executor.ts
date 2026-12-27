@@ -4,10 +4,9 @@ import type {
   KtxSqlQueryExecutionInput,
   KtxSqlQueryExecutionResult,
 } from '../../context/connections/query-executor.js';
-import { normalizeQueryRows } from '../../context/connections/query-executor.js';
 import { assertReadOnlySql, limitSqlForExecution } from '../../context/connections/read-only-sql.js';
 import { attachTypeForDriver, type FederatedMember } from '../../context/connections/federation.js';
-import { toJsonSafeRows } from '../shared/duckdb-json-safe.js';
+import { jsonSafeRows } from '../shared/duckdb-json-safe.js';
 
 function quoteDuckdbIdentifier(id: string): string {
   return `"${id.replaceAll('"', '""')}"`;
@@ -50,7 +49,7 @@ export async function executeFederatedQuery(
         await connection.run(statement);
       }
       const reader = await connection.runAndReadAll(sql);
-      const rows = toJsonSafeRows(normalizeQueryRows(reader.getRows()));
+      const rows = jsonSafeRows(reader);
       const headers = reader.columnNames();
       return {
         headers,

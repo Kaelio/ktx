@@ -85,6 +85,9 @@ function fakePoolFactory(): KtxMysqlPoolFactory {
         [{ name: 'column_name' }, { name: 'estimated_cardinality' }],
       );
     }
+    if (sql === 'SELECT VERSION() AS version') {
+      return mysqlResult([{ version: '8.4.7' }], [{ name: 'version' }]);
+    }
     if (/^\s*SET SESSION max_execution_time/i.test(sql)) {
       return mysqlResult([], []);
     }
@@ -175,6 +178,9 @@ function multiSchemaMysqlPoolFactory(
       }
       expect(params).toEqual(['analytics', 'mart']);
       return mysqlResult([], []);
+    }
+    if (sql === 'SELECT VERSION() AS version') {
+      return mysqlResult([{ version: '8.4.7' }], [{ name: 'version' }]);
     }
     if (/^\s*SET SESSION max_execution_time/i.test(sql)) {
       return mysqlResult([], []);
@@ -613,19 +619,32 @@ describe('KtxMysqlScanConnector', () => {
     });
   });
 
-  it('sets session max_execution_time to the resolved deadline and maps errno 3024 to KtxQueryError', async () => {
-    const issued: Array<{ sql: string; params?: unknown }> = [];
-    const timeoutError = Object.assign(new Error('Query execution was interrupted, maximum statement execution time exceeded'), {
+  it.each([
+    {
+      server: 'MySQL',
+      version: '8.4.7',
       errno: 3024,
-      code: 'ER_QUERY_TIMEOUT',
-    });
+      deadline: { sql: 'SET SESSION max_execution_time = ?', params: [5_000] },
+    },
+    {
+      server: 'MariaDB',
+      version: '11.4.9-MariaDB-ubu2404',
+      errno: 1969,
+      deadline: { sql: 'SET SESSION max_statement_time = ?', params: [5] },
+    },
+  ])('applies the resolved deadline on $server and maps errno $errno to KtxQueryError', async ({ version, errno, deadline }) => {
+    const issued: Array<{ sql: string; params?: unknown }> = [];
+    const timeoutError = Object.assign(new Error('Query execution was interrupted'), { errno });
     const poolFactory: KtxMysqlPoolFactory = {
       createPool: vi.fn(() => ({
         getConnection: vi.fn(async () => ({
           query: vi.fn(async (sql: string, params?: unknown) => {
             issued.push({ sql, params });
-            if (/^\s*SET SESSION max_execution_time/i.test(sql)) {
-              return [[], []] as [RowDataPacket[], FieldPacket[]];
+            if (sql === 'SELECT VERSION() AS version') {
+              return mysqlResult([{ version }], [{ name: 'version' }]);
+            }
+            if (sql.startsWith('SET SESSION')) {
+              return mysqlResult([], []);
             }
             throw timeoutError;
           }),
@@ -653,6 +672,6 @@ describe('KtxMysqlScanConnector', () => {
     );
     await expect(execution).rejects.toBeInstanceOf(KtxQueryError);
     await expect(execution).rejects.toThrow('query exceeded 5s');
-    expect(issued[0]).toEqual({ sql: 'SET SESSION max_execution_time = ?', params: [5_000] });
+    expect(issued.filter(({ sql }) => sql.startsWith('SET SESSION'))).toEqual([deadline]);
   });
 });

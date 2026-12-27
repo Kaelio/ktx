@@ -286,9 +286,12 @@ function isDeniedError(error: unknown): boolean {
   );
 }
 
-// errno 3024 = ER_QUERY_TIMEOUT, raised when max_execution_time is exceeded.
+// Raised when the session deadline is exceeded: 3024 (ER_QUERY_TIMEOUT) on MySQL,
+// 1969 (ER_STATEMENT_TIMEOUT) on MariaDB.
+const TIMEOUT_ERRNOS: readonly unknown[] = [3024, 1969];
+
 function isMysqlTimeoutError(error: unknown): boolean {
-  return Boolean(error) && typeof error === 'object' && (error as { errno?: unknown }).errno === 3024;
+  return error !== null && typeof error === 'object' && TIMEOUT_ERRNOS.includes((error as { errno?: unknown }).errno);
 }
 
 function pushConstraintWarnings(
@@ -410,6 +413,7 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
   private readonly deadlineMs: number;
   private readonly dialect = getSqlDialectForDriver('mysql');
   private pool: KtxMysqlPool | null = null;
+  private isMariaDb: boolean | null = null;
   private resolvedEndpoint: KtxMysqlResolvedEndpoint | null = null;
 
   constructor(options: KtxMysqlScanConnectorOptions) {
@@ -781,9 +785,7 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
     const pool = await this.poolForQuery();
     const connection = await pool.getConnection();
     try {
-      // max_execution_time (ms) bounds read-only SELECTs server-side; our path
-      // only runs SELECT/WITH, so the session setting always applies.
-      await connection.query('SET SESSION max_execution_time = ?', [this.deadlineMs]);
+      await this.setSessionDeadline(connection);
       const [rows, fields] = await connection.query(assertReadOnlySql(sql), queryParams(params));
       const headers = fields.map((field) => field.name);
       const headerTypes = fields.map((field) => String(field.type ?? 'unknown'));
@@ -800,6 +802,20 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
       throw error;
     } finally {
       connection.release();
+    }
+  }
+
+  // The session setting bounds our SELECT/WITH queries server-side. MySQL takes
+  // max_execution_time in ms; MariaDB only has max_statement_time, in seconds.
+  private async setSessionDeadline(connection: KtxMysqlConnection): Promise<void> {
+    if (this.isMariaDb === null) {
+      const [rows] = await connection.query('SELECT VERSION() AS version');
+      this.isMariaDb = /mariadb/i.test(String(rows[0]?.version));
+    }
+    if (this.isMariaDb) {
+      await connection.query('SET SESSION max_statement_time = ?', [this.deadlineMs / 1000]);
+    } else {
+      await connection.query('SET SESSION max_execution_time = ?', [this.deadlineMs]);
     }
   }
 
