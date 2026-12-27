@@ -23,6 +23,10 @@ export function buildAttachStatements(members: FederatedMember[], env: NodeJS.Pr
 
   const loadTypes = [...new Set(attachments.map((a) => a.type).filter((type): type is string => type !== null))];
   const loadStatements = loadTypes.map((type) => `INSTALL ${type}; LOAD ${type};`);
+  if (loadTypes.includes('mysql')) {
+    // MySQL would run GROUP BY and DISTINCT under its own collation, merging values that differ only by case.
+    loadStatements.push('SET mysql_enable_remote_pushdown = false;');
+  }
   const attachStatements = attachments.map(({ type, url, alias }) => {
     const options = type === null ? 'READ_ONLY' : `TYPE ${type}, READ_ONLY`;
     return `ATTACH '${url.replaceAll("'", "''")}' AS ${quoteDuckdbIdentifier(alias)} (${options});`;
