@@ -194,12 +194,12 @@ type TelemetrySetupStep =
   | 'agents'
   | 'demo-tour';
 
-export interface KtxSetupEntryMenuPromptAdapter {
+interface KtxSetupEntryMenuPromptAdapter {
   select(options: { message: string; options: KtxSetupPromptOption[] }): Promise<string>;
   cancel(message: string): void;
 }
 
-export interface KtxSetupEntryMenuDeps {
+interface KtxSetupEntryMenuDeps {
   prompts?: KtxSetupEntryMenuPromptAdapter;
 }
 
@@ -412,12 +412,13 @@ async function readIngestContextStatus(project: KtxLocalProject): Promise<KtxSet
   };
 }
 
-export interface ReadKtxSetupStatusOptions {
+interface ReadKtxSetupStatusOptions {
   cliVersion?: string;
   env?: NodeJS.ProcessEnv;
   readRuntimeStatus?: typeof readManagedPythonRuntimeStatus;
 }
 
+/** @internal */
 export async function readKtxSetupStatus(
   projectDir: string,
   options: ReadKtxSetupStatusOptions = {},
@@ -526,6 +527,7 @@ function formatContextBuilt(status: KtxSetupContextStatusSummary): string {
   return `${status.status.replaceAll('_', ' ')}${runSuffix}`;
 }
 
+/** @internal */
 export function formatKtxSetupStatus(status: KtxSetupStatus): string {
   if (!status.project.ready) {
     return [
@@ -566,6 +568,7 @@ export function formatKtxSetupStatus(status: KtxSetupStatus): string {
   return `${lines.join('\n')}\n`;
 }
 
+/** @internal */
 export function formatKtxSetupCompletionSummary(
   status: KtxSetupStatus,
   options: { agentNextActions?: string } = {},

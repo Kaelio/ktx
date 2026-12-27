@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('ai', () => ({
   generateText: vi.fn(),
-  stepCountIs: (n: number) => n,
+  isStepCount: (n: number) => n,
   tool: (def: unknown) => def,
 }));
 
@@ -52,7 +52,7 @@ describe('AiSdkKtxLlmRuntime.runAgentLoop', () => {
       telemetryTags: { source: 'test' },
     });
     const call = (generateText as any).mock.calls[0][0];
-    expect(call.system).toEqual({ role: 'system', content: 'SYS' });
+    expect(call.instructions).toEqual({ role: 'system', content: 'SYS' });
     expect(call.messages).toEqual([{ role: 'user', content: 'USR' }]);
     expect(call.prompt).toBeUndefined();
     expect(call.tools.noop).toEqual(
@@ -65,7 +65,7 @@ describe('AiSdkKtxLlmRuntime.runAgentLoop', () => {
     );
     expect(call.stopWhen).toBe(17);
     expect(call.temperature).toBe(0);
-    expect(call.experimental_repairToolCall).toBe(repairHandler);
+    expect(call.repairToolCall).toBe(repairHandler);
     expect(llmProvider.getModel).toHaveBeenCalledWith('candidateExtraction');
     expect(llmProvider.repairToolCallHandler).toHaveBeenCalledWith({ source: 'ktx-agent-runner' });
   });
@@ -85,7 +85,7 @@ describe('AiSdkKtxLlmRuntime.runAgentLoop', () => {
     expect(llmProvider.getModel).toHaveBeenCalledWith('candidateExtraction');
     expect(generateText).toHaveBeenCalledWith(
       expect.objectContaining({
-        system: { role: 'system', content: 'system' },
+        instructions: { role: 'system', content: 'system' },
         messages: [{ role: 'user', content: 'user' }],
       }),
     );
@@ -200,12 +200,14 @@ describe('AiSdkKtxLlmRuntime.runAgentLoop', () => {
       text: 'done',
       toolCalls: [],
       steps: [],
-      response: {
-        headers: {
-          'anthropic-ratelimit-requests-limit': '100',
-          'anthropic-ratelimit-requests-remaining': '8',
-          'anthropic-ratelimit-input-tokens-limit': '10000',
-          'anthropic-ratelimit-input-tokens-remaining': '9000',
+      finalStep: {
+        response: {
+          headers: {
+            'anthropic-ratelimit-requests-limit': '100',
+            'anthropic-ratelimit-requests-remaining': '8',
+            'anthropic-ratelimit-input-tokens-limit': '10000',
+            'anthropic-ratelimit-input-tokens-remaining': '9000',
+          },
         },
       },
     });
@@ -243,12 +245,14 @@ describe('AiSdkKtxLlmRuntime.runAgentLoop', () => {
       text: 'done',
       toolCalls: [],
       steps: [],
-      response: {
-        headers: {
-          'x-ratelimit-limit-requests': '200',
-          'x-ratelimit-remaining-requests': '30',
-          'x-ratelimit-limit-tokens': '100000',
-          'x-ratelimit-remaining-tokens': '4000',
+      finalStep: {
+        response: {
+          headers: {
+            'x-ratelimit-limit-requests': '200',
+            'x-ratelimit-remaining-requests': '30',
+            'x-ratelimit-limit-tokens': '100000',
+            'x-ratelimit-remaining-tokens': '4000',
+          },
         },
       },
     });
@@ -301,13 +305,13 @@ describe('AiSdkKtxLlmRuntime.runAgentLoop', () => {
 
   it('returns metrics with stepCount, per-step boundaries, and aggregate token usage', async () => {
     (generateText as any).mockImplementation(async (opts: any) => {
-      await opts.onStepFinish({});
-      await opts.onStepFinish({});
+      await opts.onStepEnd({});
+      await opts.onStepEnd({});
       return {
         text: 'ok',
         toolCalls: [],
         steps: [],
-        totalUsage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
+        usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
       };
     });
 
@@ -325,27 +329,6 @@ describe('AiSdkKtxLlmRuntime.runAgentLoop', () => {
     expect(result.metrics?.stepBoundariesMs).toHaveLength(2);
     expect(result.metrics?.totalMs).toBeGreaterThanOrEqual(0);
     expect(result.metrics?.usage).toEqual({ inputTokens: 100, outputTokens: 20, totalTokens: 120 });
-  });
-
-  it('falls back to result.usage when totalUsage is absent', async () => {
-    (generateText as any).mockResolvedValue({
-      text: 'ok',
-      toolCalls: [],
-      steps: [],
-      usage: { inputTokens: 7, outputTokens: 3, totalTokens: 10 },
-    });
-
-    const result = await runtime.runAgentLoop({
-      modelRole: 'candidateExtraction',
-      systemPrompt: '',
-      userPrompt: '',
-      toolSet: {},
-      stepBudget: 10,
-      telemetryTags: {},
-    });
-
-    expect(result.metrics?.usage).toEqual({ inputTokens: 7, outputTokens: 3, totalTokens: 10 });
-    expect(result.metrics?.stepCount).toBe(0);
   });
 
   it('returns partial metrics even when the loop errors', async () => {
@@ -369,7 +352,7 @@ describe('AiSdkKtxLlmRuntime.runAgentLoop', () => {
   it('counts model round-trips into metrics.stepCount', async () => {
     (generateText as any).mockImplementation(async (opts: any) => {
       for (let i = 0; i < 3; i++) {
-        opts.onStepFinish({});
+        opts.onStepEnd({});
       }
       return { text: 'ok', toolCalls: [], steps: [] };
     });
@@ -387,116 +370,24 @@ describe('AiSdkKtxLlmRuntime.runAgentLoop', () => {
     expect(result.metrics?.stepBoundariesMs).toHaveLength(3);
   });
 
-  it('forwards telemetryTags.source through experimental_telemetry metadata', async () => {
+  it('builds AI SDK telemetry options from the telemetry tags', async () => {
     (generateText as any).mockResolvedValue({ text: 'ok', toolCalls: [], steps: [] });
-    const telemetryConfigEnabled = {
-      isEnabled: () => true,
-      devtoolsEnabled: false,
-      appSettingsService: {
-        settings: { telemetry: { recordInputs: false, recordOutputs: false } },
-      },
-      systemConfigService: {
-        config: { instance: { name: 'test-instance' } },
-      },
-    } as any;
+    const createTelemetry = vi.fn((tags: Record<string, string>) => ({ functionId: `${tags.source}:${tags.unitKey}` }));
     const runtimeWithTelemetry = new AiSdkKtxLlmRuntime({
       llmProvider: llmProvider as any,
-      telemetry: {
-        createTelemetry: (tags) => ({
-          isEnabled: telemetryConfigEnabled.isEnabled(),
-          metadata: {
-            source: tags.source ?? 'RESEARCH',
-            jobId: tags.jobId,
-            unitKey: tags.unitKey,
-          },
-        }),
-      },
+      telemetry: { createTelemetry },
     });
+    const telemetryTags = { source: 'metabase', jobId: 'job-777', unitKey: 'sources/users' };
     await runtimeWithTelemetry.runAgentLoop({
       modelRole: 'candidateExtraction',
       systemPrompt: '',
       userPrompt: '',
       toolSet: {},
       stepBudget: 10,
-      telemetryTags: { source: 'metabase', jobId: 'job-123', unitKey: 'u/1' },
+      telemetryTags,
     });
-    const call = (generateText as any).mock.calls[0][0];
-    expect(call.experimental_telemetry.metadata.source).toBe('metabase');
-  });
-
-  it('defaults to source=RESEARCH when telemetryTags omits source', async () => {
-    (generateText as any).mockResolvedValue({ text: 'ok', toolCalls: [], steps: [] });
-    const telemetryConfigEnabled = {
-      isEnabled: () => true,
-      devtoolsEnabled: false,
-      appSettingsService: {
-        settings: { telemetry: { recordInputs: false, recordOutputs: false } },
-      },
-      systemConfigService: {
-        config: { instance: { name: 'test-instance' } },
-      },
-    } as any;
-    const runtimeWithTelemetry = new AiSdkKtxLlmRuntime({
-      llmProvider: llmProvider as any,
-      telemetry: {
-        createTelemetry: (tags) => ({
-          isEnabled: telemetryConfigEnabled.isEnabled(),
-          metadata: {
-            source: tags.source ?? 'RESEARCH',
-            jobId: tags.jobId,
-            unitKey: tags.unitKey,
-          },
-        }),
-      },
-    });
-    await runtimeWithTelemetry.runAgentLoop({
-      modelRole: 'candidateExtraction',
-      systemPrompt: '',
-      userPrompt: '',
-      toolSet: {},
-      stepBudget: 10,
-      telemetryTags: { operationName: 'memory-agent-ingest' },
-    });
-    const call = (generateText as any).mock.calls[0][0];
-    expect(call.experimental_telemetry.metadata.source).toBe('RESEARCH');
-  });
-
-  it('forwards jobId and unitKey through experimental_telemetry metadata', async () => {
-    (generateText as any).mockResolvedValue({ text: 'ok', toolCalls: [], steps: [] });
-    const telemetryConfigEnabled = {
-      isEnabled: () => true,
-      devtoolsEnabled: false,
-      appSettingsService: {
-        settings: { telemetry: { recordInputs: false, recordOutputs: false } },
-      },
-      systemConfigService: {
-        config: { instance: { name: 'test-instance' } },
-      },
-    } as any;
-    const runtimeWithTelemetry = new AiSdkKtxLlmRuntime({
-      llmProvider: llmProvider as any,
-      telemetry: {
-        createTelemetry: (tags) => ({
-          isEnabled: telemetryConfigEnabled.isEnabled(),
-          metadata: {
-            source: tags.source ?? 'RESEARCH',
-            jobId: tags.jobId,
-            unitKey: tags.unitKey,
-          },
-        }),
-      },
-    });
-    await runtimeWithTelemetry.runAgentLoop({
-      modelRole: 'candidateExtraction',
-      systemPrompt: '',
-      userPrompt: '',
-      toolSet: {},
-      stepBudget: 10,
-      telemetryTags: { source: 'metabase', jobId: 'job-777', unitKey: 'sources/users' },
-    });
-    const call = (generateText as any).mock.calls[0][0];
-    expect(call.experimental_telemetry.metadata.jobId).toBe('job-777');
-    expect(call.experimental_telemetry.metadata.unitKey).toBe('sources/users');
+    expect(createTelemetry).toHaveBeenCalledWith(telemetryTags);
+    expect((generateText as any).mock.calls[0][0].telemetry).toEqual({ functionId: 'metabase:sources/users' });
   });
 
   it('records a sanitized LLM debug request when a recorder is injected', async () => {

@@ -240,3 +240,71 @@ def test_validate_read_only_sql_reports_parse_errors() -> None:
     assert response.ok is False
     assert response.error is not None
     assert "Invalid expression" in response.error
+
+
+def test_analyze_sql_batch_scopes_ctes_lexically_and_preserves_qualified_tables() -> (
+    None
+):
+    response = analyze_sql_batch_response(
+        AnalyzeSqlBatchRequest(
+            dialect="postgres",
+            items=[
+                AnalyzeSqlBatchItem(
+                    id="qualified_same_name_as_cte",
+                    sql=(
+                        "with orders as (select 1 as id) "
+                        "select * from public.orders join orders on true"
+                    ),
+                ),
+                AnalyzeSqlBatchItem(
+                    id="inner_subquery_cte",
+                    sql=(
+                        "select * from orders "
+                        "join (with orders as (select 1 as id) select * from orders) sub "
+                        "on true"
+                    ),
+                ),
+                AnalyzeSqlBatchItem(
+                    id="outer_cte_in_nested_subquery",
+                    sql=(
+                        "with paid as (select * from public.orders) "
+                        "select * from (select * from paid) sub"
+                    ),
+                ),
+            ],
+            max_workers=1,
+        )
+    )
+
+    assert [
+        item.model_dump()
+        for item in response.results["qualified_same_name_as_cte"].tables_touched
+    ] == [{"catalog": None, "db": "public", "name": "orders"}]
+    assert [
+        item.model_dump()
+        for item in response.results["inner_subquery_cte"].tables_touched
+    ] == [{"catalog": None, "db": None, "name": "orders"}]
+    assert [
+        item.model_dump()
+        for item in response.results["outer_cte_in_nested_subquery"].tables_touched
+    ] == [{"catalog": None, "db": "public", "name": "orders"}]
+
+
+def test_validate_read_only_sql_rejects_select_into_and_locking_clauses() -> None:
+    into_response = validate_read_only_sql_response(
+        ValidateReadOnlySqlRequest(
+            dialect="postgres",
+            sql="select id into orders_snapshot from public.orders",
+        )
+    )
+    lock_response = validate_read_only_sql_response(
+        ValidateReadOnlySqlRequest(
+            dialect="postgres",
+            sql="select * from public.orders for update",
+        )
+    )
+
+    assert into_response.ok is False
+    assert into_response.error == "SQL contains read/write operation: Into"
+    assert lock_response.ok is False
+    assert lock_response.error == "SQL contains read/write operation: Lock"

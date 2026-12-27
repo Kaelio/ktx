@@ -1,4 +1,5 @@
 import { BigQuery, type IntegerTypeCastOptions, type TableField } from '@google-cloud/bigquery';
+import { JWT } from 'google-auth-library';
 import {
   normalizeBigQueryDatasetId,
   normalizeBigQueryProjectId,
@@ -139,7 +140,9 @@ export interface KtxBigQueryScanConnectorOptions {
 
 class DefaultBigQueryClientFactory implements KtxBigQueryClientFactory {
   createClient(input: { projectId: string; credentials: Record<string, unknown> }): KtxBigQueryClient {
-    const client = new BigQuery(input);
+    const authClient = new JWT({ scopes: ['https://www.googleapis.com/auth/bigquery'] });
+    authClient.fromJSON(input.credentials);
+    const client = new BigQuery({ projectId: input.projectId, authClient });
     return {
       getDatasets: (options) => client.getDatasets(options) as Promise<[Array<{ id?: string }>, ...unknown[]]>,
       dataset: (datasetId, projectId) => {

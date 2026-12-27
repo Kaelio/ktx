@@ -4,7 +4,7 @@ import {
   DocsBody,
   DocsTitle,
   DocsDescription,
-} from "fumadocs-ui/page";
+} from "fumadocs-ui/layouts/docs/page";
 import { notFound, redirect } from "next/navigation";
 import defaultMdxComponents from "fumadocs-ui/mdx";
 import { CodeBlock } from "@/components/code-block";

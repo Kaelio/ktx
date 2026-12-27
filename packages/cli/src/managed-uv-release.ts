@@ -14,13 +14,13 @@ export interface ManagedUvArtifact {
   sha256: string;
 }
 
-export const MANAGED_UV_VERSION = '0.11.21';
+export const MANAGED_UV_VERSION = '0.14.0';
 
 export const MANAGED_UV_ARTIFACTS: Record<ManagedUvPlatformKey, ManagedUvArtifact> = {
-  'darwin-arm64': { file: 'uv-aarch64-apple-darwin.tar.gz', sha256: '1f921d491ba5ffeea774eb04d6681ecee379101341cbb1500394993b541bf3f4' }, // pragma: allowlist secret
-  'darwin-x64': { file: 'uv-x86_64-apple-darwin.tar.gz', sha256: 'f3c8e5708a84b920c18b691214d54d2b0da6b984789caae95d47c95120cb7765' }, // pragma: allowlist secret
-  'linux-arm64': { file: 'uv-aarch64-unknown-linux-musl.tar.gz', sha256: 'e71badaed2a2c3a404a0a00974b51c7ed5f5bc7be947916846005b739c68a5a2' }, // pragma: allowlist secret
-  'linux-x64': { file: 'uv-x86_64-unknown-linux-musl.tar.gz', sha256: '9dadff5b9e7b1d2d011e41852a1cbca713d9d5d88194f2eb6bd240fa4fb0a719' }, // pragma: allowlist secret
-  'win32-arm64': { file: 'uv-aarch64-pc-windows-msvc.zip', sha256: '74e443f8004022dde57a1bd0d10c097830f9ea8feb4ec927db52cd5d805c2f48' }, // pragma: allowlist secret
-  'win32-x64': { file: 'uv-x86_64-pc-windows-msvc.zip', sha256: 'ace861f360c6de2babedc1607d0f454b6b09a820dbc8182dc15af927e4df9589' }, // pragma: allowlist secret
+  'darwin-arm64': { file: 'uv-aarch64-apple-darwin.tar.gz', sha256: '9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1' }, // pragma: allowlist secret
+  'darwin-x64': { file: 'uv-x86_64-apple-darwin.tar.gz', sha256: '07fdb9ee2c47f75a690aa112499a47795d16f4d4c6003e1fb039d129a7f75f45' }, // pragma: allowlist secret
+  'linux-arm64': { file: 'uv-aarch64-unknown-linux-musl.tar.gz', sha256: 'b2e6fd5c9810c7a510850c23d53b673c46c38cbdf88c20c20a4e2f2fcc6c699c' }, // pragma: allowlist secret
+  'linux-x64': { file: 'uv-x86_64-unknown-linux-musl.tar.gz', sha256: 'faea6f7a44be208b108a0356a889cad02491e558920276c8622cf8c9d2caca08' }, // pragma: allowlist secret
+  'win32-arm64': { file: 'uv-aarch64-pc-windows-msvc.zip', sha256: '8499027486706f43a068b484e8ff22cc2eafe84d9207da46de848832544ff404' }, // pragma: allowlist secret
+  'win32-x64': { file: 'uv-x86_64-pc-windows-msvc.zip', sha256: '4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f' }, // pragma: allowlist secret
 };

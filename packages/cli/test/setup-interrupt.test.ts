@@ -1,3 +1,4 @@
+import { CANCEL_SYMBOL as CANCEL } from '@clack/prompts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -5,8 +6,6 @@ import {
   withSetupInterruptConfirmation,
   type SetupInterruptTracker,
 } from '../src/setup-interrupt.js';
-
-const CANCEL = Symbol('cancel');
 
 function makeTracker(ctrlCValues: boolean[]): SetupInterruptTracker {
   return {
@@ -62,7 +61,6 @@ describe('setup interrupt confirmation', () => {
     await expect(
       withSetupInterruptConfirmation(prompt, {
         confirmExit,
-        isCancel: (value): value is symbol => value === CANCEL,
         tracker: makeTracker([true]),
       }),
     ).resolves.toBe('continued');
@@ -77,7 +75,6 @@ describe('setup interrupt confirmation', () => {
     await expect(
       withSetupInterruptConfirmation(prompt, {
         confirmExit: vi.fn(async () => true),
-        isCancel: (value): value is symbol => value === CANCEL,
         tracker: makeTracker([true]),
       }),
     ).rejects.toBeInstanceOf(KtxSetupExitError);
@@ -90,7 +87,6 @@ describe('setup interrupt confirmation', () => {
     await expect(
       withSetupInterruptConfirmation(prompt, {
         confirmExit,
-        isCancel: (value): value is symbol => value === CANCEL,
         tracker: makeTracker([false]),
       }),
     ).resolves.toBe(CANCEL);
@@ -103,8 +99,7 @@ describe('setup interrupt confirmation', () => {
 
     await expect(
       withSetupInterruptConfirmation(prompt, {
-        confirmExit: vi.fn(async () => CANCEL),
-        isCancel: (value): value is symbol => value === CANCEL,
+        confirmExit: vi.fn(async (): Promise<typeof CANCEL> => CANCEL),
         tracker: makeTracker([true]),
       }),
     ).rejects.toBeInstanceOf(KtxSetupExitError);

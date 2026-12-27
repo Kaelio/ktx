@@ -102,6 +102,9 @@ the published package smoke test, creates a GitHub release, and pushes the
 `vX.Y.Z` tag. semantic-release graduates from the most recent rc tag, so the
 prior rc lineage is consumed cleanly.
 
+The smoke test waits up to 30 minutes for npm to make the new version
+available, so the job can look idle after the publish step.
+
 ## Release metadata
 
 semantic-release calls `scripts/update-public-release-version.mjs` during the

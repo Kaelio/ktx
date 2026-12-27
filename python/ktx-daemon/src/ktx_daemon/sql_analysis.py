@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from sqlglot import exp
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify_tables import qualify_tables
+from sqlglot.optimizer.scope import traverse_scope
 
 SqlAnalysisClause = Literal["select", "where", "join", "groupBy", "having", "orderBy"]
 
@@ -75,6 +76,8 @@ _READ_WRITE_NODE_TYPES = (
     exp.Execute,
     exp.Grant,
     exp.Insert,
+    exp.Into,
+    exp.Lock,
     exp.Merge,
     exp.Pragma,
     exp.Refresh,
@@ -228,11 +231,21 @@ def _table_refs(
 ) -> list[SqlAnalysisTableRef]:
     normalized_tree = normalize_identifiers(tree, dialect=dialect)
     qualified_tree = qualify_tables(normalized_tree, dialect=dialect)
-    cte_names = {cte.alias_or_name.lower() for cte in qualified_tree.find_all(exp.CTE)}
+    cte_table_ids: set[int] = set()
+    if qualified_tree.find(exp.CTE) is not None:
+        for scope in traverse_scope(qualified_tree):
+            visible_ctes = {name.lower() for name in scope.cte_sources}
+            for table in scope.tables:
+                if (
+                    not table.args.get("db")
+                    and not table.args.get("catalog")
+                    and table.name.lower() in visible_ctes
+                ):
+                    cte_table_ids.add(id(table))
     refs: list[SqlAnalysisTableRef] = []
     seen: set[tuple[str | None, str | None, str]] = set()
     for table in qualified_tree.find_all(exp.Table):
-        if table.name.lower() in cte_names:
+        if id(table) in cte_table_ids:
             continue
         raw = _raw_table_ref(table, dialect)
         if raw is None:
