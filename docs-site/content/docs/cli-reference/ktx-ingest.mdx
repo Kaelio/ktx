@@ -95,8 +95,9 @@ Database enrichment runs three stages: `descriptions` (one LLM call per table),
 `embeddings` (vectors over the schema and descriptions), and `relationships`
 (join detection, optionally LLM-proposed). Each stage is cached on a **per-stage
 hash of only its own inputs**, so changing one stage's inputs invalidates only
-that stage. Switching the LLM re-runs `descriptions` and `relationships`; upgrading
-the embeddings model re-runs only `embeddings`; turning on
+that stage. Switching the description LLM re-runs `descriptions` and
+`relationships`, which both use it, and `embeddings` if the texts change;
+upgrading the embeddings model re-runs only `embeddings`; turning on
 `scan.relationships.llmProposals` re-runs only `relationships`. The expensive
 per-table descriptions are never thrown away because an unrelated setting moved.
 
