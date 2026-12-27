@@ -22,8 +22,9 @@ export {
 
 const execFileAsync = promisify(execFile);
 const SMOKE_TIMEOUT_MS = 180_000;
-const TRANSIENT_LOOKUP_RETRY_ATTEMPTS = 6;
-const TRANSIENT_LOOKUP_RETRY_DELAY_MS = 10_000;
+// npm processes a new version after `npm publish` returns, which has taken over 10 minutes.
+const TRANSIENT_LOOKUP_RETRY_ATTEMPTS = 91;
+const TRANSIENT_LOOKUP_RETRY_DELAY_MS = 20_000;
 
 const VERSION_LABELS = new Set([
   'published package npx version',
