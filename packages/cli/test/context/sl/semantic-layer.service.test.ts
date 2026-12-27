@@ -1320,7 +1320,7 @@ describe('validateWithProposedSource', () => {
             { name: 'net_amount', type: 'number', expr },
             { name: 'doubled', type: 'number', expr: `${expr} * 2` },
             { name: '金额_元', type: 'number', expr: quoted('金额', '元') },
-            { name: 'rate', type: 'number', expr: quoted('rate', '[%]') },
+            { name: 'share', type: 'number', expr: quoted('rate', '[%]') },
           ],
           [{ name: 'total', expr: 'sum(net_amount) + sum(金额_元)', filter: `sales_checked.${expr} > 0` }],
         ),
@@ -1343,6 +1343,20 @@ describe('validateWithProposedSource', () => {
           'sales_checked: computed column "halved" references unknown column(s): amount',
         ]);
       }
+    });
+
+    it('lets measures and segments use the physical column only when the source declares it', async () => {
+      const errorsFor = async (columns: SemanticLayerSource['columns']) => {
+        const source = sale(columns, [{ name: 'total', expr: `sum(${expr})` }]);
+        const segments = [{ name: 'paid', expr: `${expr} > 0` }];
+        return (await service.validateWithProposedSource('conn-1', { ...source, segments })).errors;
+      };
+
+      expect(await errorsFor([{ name: 'net_amount', type: 'number', expr }])).toEqual([]);
+      expect(await errorsFor([])).toEqual([
+        'sales_checked: segment "paid" references unknown column(s): amount',
+        'sales_checked: measure "total" references unknown column(s): amount',
+      ]);
     });
 
     it('rejects a longer path that starts with the physical column', async () => {

@@ -1373,18 +1373,17 @@ function columnPattern(...spellings: string[]): RegExp {
 }
 
 /**
- * Matches a dotted physical column in the spellings that its warehouse reads as that column: the whole name in
- * quotes, a path of names on BigQuery, and either on ClickHouse.
+ * Matches a dotted physical column, given as quoted in the manifest, in the spellings that its warehouse reads as
+ * that column: the whole name in quotes, a path of names on BigQuery, and either on ClickHouse.
  */
 function dottedColumnPattern(expr: string, connectionType: string | undefined): RegExp {
-  const name = normalizeSqlExpressionForIdentifierScan(expr);
+  const name = expr.slice(1, -1);
   const path = name
-    .split('.')
+    .split(/`?\.`?/)
     .map((part) => `(?:${[escapeRegExp(part), ...quotedSpellings(part)].join('|')})`)
     .join('\\s*\\.\\s*');
   const driver = driverForConnectionType(connectionType);
   return columnPattern(
-    escapeRegExp(expr),
     ...(driver === 'bigquery' ? [] : quotedSpellings(name)),
     ...(driver === 'bigquery' || driver === 'clickhouse' ? [path] : []),
   );
