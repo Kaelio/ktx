@@ -5,6 +5,7 @@ import { generateText, wrapLanguageModel as defaultWrapLanguageModel, type Langu
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { AiSdkKtxLlmRuntime } from '../../src/context/llm/ai-sdk-runtime.js';
+import { directAnthropicModels } from '../../src/llm/anthropic-models.js';
 import { createKtxLlmProvider, type KtxLlmProviderFactoryDeps } from '../../src/llm/model-provider.js';
 
 const languageModel = (modelId: string, provider = 'test'): LanguageModel => ({ modelId, provider }) as LanguageModel;
@@ -161,8 +162,7 @@ describe('createKtxLlmProvider', () => {
     expect(anthropic).toHaveBeenCalledWith('claude-sonnet-4-6');
   });
 
-  it('uses a native schema and supported parameters for direct Sonnet 5.5 extraction', async () => {
-    const model = 'claude-sonnet-5-5';
+  it.each([...new Set(Object.values(directAnthropicModels))])('uses a native schema and supported parameters for direct %s extraction', async (model) => {
     const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({
       type: 'message', role: 'assistant', id: 'msg_1', model,
       content: [{ type: 'text', text: '{"table":"orders"}' }],
@@ -183,12 +183,14 @@ describe('createKtxLlmProvider', () => {
     const request = JSON.parse(String(init?.body));
     expect(request.output_config?.format).toMatchObject({ type: 'json_schema' });
     expect(request).not.toHaveProperty('temperature');
+    expect(request).not.toHaveProperty('tool_choice');
     expect(new Headers(init?.headers).get('anthropic-beta') ?? '').not.toContain('interleaved-thinking-2025-05-14');
   });
 
   it.each([
     { location: 'eu', host: 'aiplatform.eu.rep.googleapis.com', model: 'claude-haiku-5-5', expectedTemperature: undefined },
     { location: 'us', host: 'aiplatform.us.rep.googleapis.com', model: 'claude-opus-5-5', expectedTemperature: undefined },
+    { location: 'us', host: 'aiplatform.us.rep.googleapis.com', model: 'claude-sonnet-5-6', expectedTemperature: undefined },
     { location: 'europe-west1', host: 'europe-west1-aiplatform.googleapis.com', model: 'claude-opus-4-6', expectedTemperature: 0 },
     { location: 'global', host: 'aiplatform.googleapis.com', model: 'claude-sonnet-4-6', expectedTemperature: 0 },
   ])('sends a compatible $model request to the $location Vertex endpoint', async ({ location, host, model, expectedTemperature }) => {

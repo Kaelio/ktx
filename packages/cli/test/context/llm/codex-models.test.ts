@@ -3,8 +3,8 @@ import { resolveCodexModel } from '../../../src/context/llm/codex-models.js';
 
 describe('resolveCodexModel', () => {
   it.each([
-    ['codex', 'gpt-5.5'],
-    ['default', 'gpt-5.5'],
+    ['codex', 'gpt-6.2-sol'],
+    ['default', 'gpt-6.2-sol'],
     ['gpt-5.3-codex-spark', 'gpt-5.3-codex-spark'],
     ['gpt-5.4', 'gpt-5.4'],
   ])('maps %s to %s', (input, expected) => {

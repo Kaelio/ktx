@@ -80,7 +80,7 @@ describe('ClaudeCodeKtxLlmRuntime', () => {
       prompt: 'say hello',
       options: expect.objectContaining({
         cwd: '/tmp/project',
-        model: 'claude-sonnet-4-6',
+        model: 'claude-sonnet-5-6',
         maxTurns: 1,
         settingSources: [],
         skills: [],
