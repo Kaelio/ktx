@@ -85,12 +85,14 @@ describe('scan enrichment state', () => {
   });
 
   // Regression for #347: a rescan of an unchanged schema stamps a fresh
-  // extractedAt (and may carry per-run warnings); stage hashes must not move,
-  // or every scan re-runs all enrichment LLM calls.
-  it('ignores per-scan extractedAt and warnings so an unchanged schema hashes equal across scans', () => {
+  // extractedAt, may carry per-run warnings and sees new row counts; stage
+  // hashes must not move, or every scan re-runs all enrichment LLM calls.
+  it('ignores per-scan values so an unchanged schema hashes equal across scans', () => {
     const rescanned: KtxSchemaSnapshot = {
       ...snapshot,
       extractedAt: '2026-04-29T13:30:00.000Z',
+      metadata: { ...snapshot.metadata, file_size: 8192 },
+      tables: snapshot.tables.map((table) => ({ ...table, estimatedRows: 2 })),
       warnings: [{ code: 'sampling_failed', message: 'transient sampling failure', recoverable: true }],
     };
     const descriptionDigest = computeKtxScanDescriptionDigest(['orders.id (integer)']);

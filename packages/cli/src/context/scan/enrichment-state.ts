@@ -101,14 +101,16 @@ export interface KtxRelationshipsStageHashInput {
 
 /**
  * Snapshot content that identifies a schema for stage hashing. `extractedAt`
- * is a fresh wall-clock timestamp on every scan and `warnings` are per-run
- * diagnostics; hashing either would re-key every stage on each scan of an
- * unchanged schema (see `stableLiveDatabaseHashContent` for the ingest-side
- * equivalent).
+ * is a fresh wall-clock timestamp on every scan, `warnings` are per-run
+ * diagnostics, and row estimates and the SQLite file size move with the data;
+ * hashing any of them would re-key every stage on each scan of an unchanged
+ * schema (see `stableLiveDatabaseHashContent` for the ingest-side equivalent).
  */
-function stableSnapshotHashContent(snapshot: KtxSchemaSnapshot): Omit<KtxSchemaSnapshot, 'extractedAt' | 'warnings'> {
+function stableSnapshotHashContent(snapshot: KtxSchemaSnapshot): Record<string, unknown> {
   const { extractedAt: _extractedAt, warnings: _warnings, ...stable } = snapshot;
-  return stable;
+  const { file_size: _fileSize, ...metadata } = snapshot.metadata;
+  const tables = snapshot.tables.map(({ estimatedRows: _estimatedRows, ...table }) => table);
+  return { ...stable, metadata, tables };
 }
 
 export function computeKtxDescriptionsStageHash(input: KtxDescriptionsStageHashInput): string {

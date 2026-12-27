@@ -946,6 +946,58 @@ describe('local scan enrichment', () => {
     }
   });
 
+  it.each([
+    { reason: 'was cancelled', signal: AbortSignal.abort(), error: undefined },
+    { reason: 'lost its LLM call', signal: undefined, error: new Error('429 rate limited') },
+  ])('does not replay a relationship stage that $reason', async ({ signal, error }) => {
+    const executor = new InMemorySqliteExecutor();
+    try {
+      executor.db.exec(`
+        CREATE TABLE accounts (id INTEGER NOT NULL);
+        CREATE TABLE orders (id INTEGER NOT NULL, account_id INTEGER NOT NULL);
+        INSERT INTO accounts (id) VALUES (1), (2);
+        INSERT INTO orders (id, account_id) VALUES (10, 1), (11, 1), (12, 2);
+      `);
+      const scanConnector = {
+        ...connector(),
+        driver: 'sqlite' as const,
+        capabilities: createKtxConnectorCapabilities({ readOnlySql: true, columnStats: true }),
+        introspect: vi.fn(async () => noDeclaredRelationshipSnapshot()),
+        executeReadOnly: executor.executeReadOnly.bind(executor),
+      };
+      const stateStore = memoryEnrichmentStateStore();
+      const providers = createDeterministicLocalScanEnrichmentProviders();
+      if (error) {
+        vi.spyOn(providers.llmRuntime, 'generateObject').mockRejectedValueOnce(error);
+      }
+      const run = (runId: string, runSignal?: AbortSignal) =>
+        runLocalScanEnrichment({
+          connectionId: 'warehouse',
+          mode: 'relationships',
+          detectRelationships: true,
+          connector: scanConnector,
+          context: { runId, ...(runSignal ? { signal: runSignal } : {}) },
+          providers,
+          stateStore,
+          syncId: runId,
+        });
+
+      const first = await run('gap-run-1', signal);
+      expect(first.relationshipPartial).toEqual(signal ? { reason: 'aborted' } : null);
+      expect(first.summary.llmRelationshipValidation === 'failed').toBe(error !== undefined);
+
+      const second = await run('gap-run-2');
+      expect(second.state.resumedStages).not.toContain('relationships');
+      expect(second.relationshipPartial).toBeNull();
+
+      // The complete result is what later runs replay.
+      const third = await run('gap-run-3');
+      expect(third.state.resumedStages).toContain('relationships');
+    } finally {
+      executor.close();
+    }
+  });
+
   it('checkpoints descriptions and embeddings before the relationship stage queries the database', async () => {
     const executor = new InMemorySqliteExecutor();
     try {

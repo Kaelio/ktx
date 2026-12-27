@@ -860,6 +860,8 @@ export async function runLocalScanEnrichment(
       resumedStages: state.resumedStages,
       completedStages: state.completedStages,
       failedStages: state.failedStages,
+      // A spent budget is replayed: a retry would stop too until the setting, which is hashed, is raised.
+      reusable: (output) => output.partial?.reason !== 'aborted' && output.llmRelationshipValidation !== 'failed',
       compute: async () => {
         await relationshipProgress?.update(0, 'Detecting relationships');
         const detection = await discoverKtxRelationships({
