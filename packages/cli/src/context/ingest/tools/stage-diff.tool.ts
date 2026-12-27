@@ -1,4 +1,4 @@
-import { tool } from 'ai';
+import { tool, type Tool } from 'ai';
 import { z } from 'zod';
 import { memoryActionIdentity } from '../action-identity.js';
 import type { StageIndex } from '../stages/stage-index.types.js';
@@ -7,14 +7,16 @@ export interface StageDiffDeps {
   stageIndex: StageIndex;
 }
 
-export function createStageDiffTool(deps: StageDiffDeps) {
+const inputSchema = z.object({
+  unitKeyA: z.string(),
+  unitKeyB: z.string(),
+});
+
+export function createStageDiffTool(deps: StageDiffDeps): Tool<z.infer<typeof inputSchema>, string> {
   return tool({
     description:
       'Compare two WorkUnits by their writes. SL writes overlap only when target connection and artifact key both match; same-key SL actions on different target connections are non-overlapping.',
-    inputSchema: z.object({
-      unitKeyA: z.string(),
-      unitKeyB: z.string(),
-    }),
+    inputSchema,
     execute: ({ unitKeyA, unitKeyB }) => {
       const a = deps.stageIndex.workUnits.find((wu) => wu.unitKey === unitKeyA);
       const b = deps.stageIndex.workUnits.find((wu) => wu.unitKey === unitKeyB);

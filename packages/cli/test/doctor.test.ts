@@ -59,7 +59,7 @@ function fakeDoctorHistoricSqlRunner() {
 describe('formatDoctorReport', () => {
   it('shows the failing check and its fix in plain output', () => {
     const checks: DoctorCheck[] = [
-      { id: 'node', label: 'Node 22+', status: 'pass', detail: 'v22.16.0 ABI 127', group: 'toolchain' },
+      { id: 'node', label: 'Node 22.22+', status: 'pass', detail: 'v22.22.0 ABI 127', group: 'toolchain' },
       {
         id: 'native-sqlite',
         label: 'Native SQLite',
@@ -81,14 +81,14 @@ describe('formatDoctorReport', () => {
 
   it('lists what was checked when a group has all passing checks', () => {
     const checks: DoctorCheck[] = [
-      { id: 'node', label: 'Node 22+', status: 'pass', detail: 'v22.16.0', group: 'toolchain' },
+      { id: 'node', label: 'Node 22.22+', status: 'pass', detail: 'v22.22.0', group: 'toolchain' },
       { id: 'pnpm', label: 'pnpm 10.20+', status: 'pass', detail: '10.28.0', group: 'toolchain' },
     ];
 
     const output = formatDoctorReport({ title: 'ktx status', checks });
     expect(output).toContain('✓ Environment');
-    expect(output).toContain('Node 22+ · pnpm 10.20+');
-    expect(output).not.toContain('v22.16.0');
+    expect(output).toContain('Node 22.22+ · pnpm 10.20+');
+    expect(output).not.toContain('v22.22.0');
     expect(output).toContain('Everything ready.');
     expect(output).toContain('ktx status --json');
     expect(output).toContain('ktx sl');
@@ -115,11 +115,11 @@ describe('formatDoctorReport', () => {
 
   it('lists every check in verbose mode', () => {
     const checks: DoctorCheck[] = [
-      { id: 'node', label: 'Node 22+', status: 'pass', detail: 'v22.16.0', group: 'toolchain' },
+      { id: 'node', label: 'Node 22.22+', status: 'pass', detail: 'v22.22.0', group: 'toolchain' },
     ];
 
     const output = formatDoctorReport({ title: 'ktx status', checks }, { verbose: true });
-    expect(output).toContain('✓ Node 22+: v22.16.0');
+    expect(output).toContain('✓ Node 22.22+: v22.22.0');
   });
 });
 
@@ -238,7 +238,7 @@ describe('runKtxDoctor', () => {
         testIo.io,
         {
           runSetupChecks: async () => [
-            { id: 'node', label: 'Node 22+', status: 'pass', detail: 'v22.16.0 ABI 127' },
+            { id: 'node', label: 'Node 22.22+', status: 'pass', detail: 'v22.22.0 ABI 127' },
             {
               id: 'package-build',
               label: 'TypeScript package build',
@@ -268,7 +268,7 @@ describe('runKtxDoctor', () => {
         testIo.io,
         {
           runSetupChecks: async () => [
-            { id: 'node', label: 'Node 22+', status: 'pass', detail: 'v22.16.0', group: 'toolchain' },
+            { id: 'node', label: 'Node 22.22+', status: 'pass', detail: 'v22.22.0', group: 'toolchain' },
             {
               id: 'corepack',
               label: 'Corepack',
@@ -287,7 +287,7 @@ describe('runKtxDoctor', () => {
     expect(out).toContain('Run');
     expect(out).toContain('ktx setup');
     expect(out).not.toContain('Corepack');
-    expect(out).not.toContain('Node 22+');
+    expect(out).not.toContain('Node 22.22+');
   });
 
   it('prints JSON setup report', async () => {
@@ -299,7 +299,7 @@ describe('runKtxDoctor', () => {
         testIo.io,
         {
           runSetupChecks: async () => [
-            { id: 'node', label: 'Node 22+', status: 'pass', detail: 'v22.16.0 ABI 127' },
+            { id: 'node', label: 'Node 22.22+', status: 'pass', detail: 'v22.22.0 ABI 127' },
           ],
         },
       ),
@@ -307,7 +307,7 @@ describe('runKtxDoctor', () => {
 
     expect(JSON.parse(testIo.stdout())).toEqual({
       title: 'ktx status',
-      checks: [{ id: 'node', label: 'Node 22+', status: 'pass', detail: 'v22.16.0 ABI 127' }],
+      checks: [{ id: 'node', label: 'Node 22.22+', status: 'pass', detail: 'v22.22.0 ABI 127' }],
     });
   });
 

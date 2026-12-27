@@ -44,5 +44,12 @@ export function createSimpleGit(baseDir: string, identity?: { name: string; emai
     env.GIT_COMMITTER_NAME = identity.name;
     env.GIT_COMMITTER_EMAIL = identity.email;
   }
-  return simpleGit({ baseDir, config: ['commit.gpgsign=false'], unsafe: { allowUnsafeAskPass: true } }).env(env);
+  // simple-git rejects any GIT_ variable passed to `.env()` that is not listed in `allowEnvironment`.
+  return simpleGit({
+    baseDir,
+    config: ['commit.gpgsign=false'],
+    allowConfig: ['commit.gpgsign', 'gc.autoDetach', 'maintenance.autoDetach'],
+    allowEnvironment: Object.keys(env),
+    unsafe: { allowUnsafeAskPass: true },
+  }).env(env);
 }

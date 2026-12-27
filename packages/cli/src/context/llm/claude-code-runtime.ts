@@ -26,7 +26,7 @@ import type {
 } from './runtime-port.js';
 
 type QueryResult = AsyncIterable<SDKMessage> & {
-  interrupt?: () => void | Promise<void>;
+  interrupt?: () => unknown;
 };
 
 type QueryFn = (params: Parameters<typeof defaultQuery>[0]) => QueryResult;
@@ -77,8 +77,8 @@ const KTX_MCP_SERVER_NAME = 'ktx';
 
 // SDK-internal pseudo-tool that the Claude Code CLI announces in its
 // system/init message whenever outputFormat: { type: 'json_schema' } is set.
-// Structured output is returned via result.structured_output (not through
-// canUseTool), so the tool only needs to be whitelisted for generateObject's
+// Structured output is returned via result.structured_output (not through a
+// permission check), so the tool only needs to be whitelisted for generateObject's
 // init isolation check; generateText / runAgentLoop never see it.
 const STRUCTURED_OUTPUT_TOOL_NAME = 'StructuredOutput';
 
@@ -130,7 +130,8 @@ function assertInitIsolation(
   const activeMcpServerNames = message.mcp_servers.map((server) => server.name);
   const unexpectedMcpServers = activeMcpServerNames.filter((name) => !expectedMcpServerNames.has(name));
   const missingMcpServers = [...expectedMcpServerNames].filter((name) => !activeMcpServerNames.includes(name));
-  const unexpectedPlugins = message.plugins.map((plugin) => plugin.name);
+  // Plugins compiled into the Claude Code binary report the path "builtin"; host plugins report a directory.
+  const unexpectedPlugins = message.plugins.filter((plugin) => plugin.path !== 'builtin').map((plugin) => plugin.name);
   if (
     unexpectedTools.length > 0 ||
     missingTools.length > 0 ||
@@ -256,7 +257,6 @@ function baseOptions(input: {
   tools?: KtxRuntimeToolSet;
 }): Options {
   const toolIds = mcpToolIds(input.tools ?? {});
-  const allowedToolIds = new Set(toolIds);
   const expectedServerNames = [...expectedMcpServerNames(input.tools)];
   return {
     cwd: input.projectDir,
@@ -270,14 +270,7 @@ function baseOptions(input: {
     strictMcpConfig: true,
     allowedTools: toolIds,
     disallowedTools: BUILTIN_TOOLS,
-    canUseTool: async (toolName, _toolInput, options) =>
-      allowedToolIds.has(toolName)
-        ? { behavior: 'allow', toolUseID: options.toolUseID }
-        : {
-            behavior: 'deny',
-            message: `ktx claude-code runtime only permits current ktx MCP tools; denied ${toolName}.`,
-            toolUseID: options.toolUseID,
-          },
+    // dontAsk denies every tool that allowedTools does not list.
     permissionMode: 'dontAsk',
     persistSession: false,
     env: createKtxClaudeCodeEnv(input.env),

@@ -32,5 +32,10 @@ export function createSimpleGit(baseDir?: string): SimpleGit {
   for (const key of SANITIZED_GIT_ENV_KEYS) {
     delete env[key];
   }
-  return simpleGit({ baseDir, unsafe: { allowUnsafeAskPass: true } }).env(env);
+  // simple-git rejects any GIT_ variable passed to `.env()` that is not listed in `allowEnvironment`.
+  return simpleGit({
+    baseDir,
+    allowEnvironment: Object.keys(env),
+    unsafe: { allowUnsafeAskPass: true },
+  }).env(env);
 }

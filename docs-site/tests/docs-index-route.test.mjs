@@ -12,6 +12,8 @@ import { fileURLToPath } from "node:url";
 
 const configuredDocsSiteUrl = process.env.DOCS_SITE_URL;
 const docsBasePath = "/ktx";
+// Spawned directly because a package-manager wrapper can exit without stopping the server.
+const nextBin = fileURLToPath(import.meta.resolve("next/dist/bin/next"));
 let docsSiteUrl = configuredDocsSiteUrl;
 let docsServer;
 let docsServerOutput = "";
@@ -74,8 +76,8 @@ before(async () => {
   const port = await getAvailablePort();
   docsSiteUrl = `http://127.0.0.1:${port}`;
   docsServer = spawn(
-    "pnpm",
-    ["exec", "next", "dev", "--hostname", "127.0.0.1", "--port", `${port}`],
+    process.execPath,
+    [nextBin, "dev", "--hostname", "127.0.0.1", "--port", `${port}`],
     {
       cwd: docsSiteDir,
       env: { ...process.env, NEXT_TELEMETRY_DISABLED: "1" },

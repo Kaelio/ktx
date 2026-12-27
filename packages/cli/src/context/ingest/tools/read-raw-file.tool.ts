@@ -1,6 +1,6 @@
 import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute, join, normalize, relative, resolve } from 'node:path';
-import { tool } from 'ai';
+import { tool, type Tool } from 'ai';
 import { z } from 'zod';
 
 interface ReadRawFileDeps {
@@ -14,15 +14,17 @@ function normalizeRawPath(path: string): string {
   return normalize(path).replace(/^[/\\]+/, '').replace(/\\/g, '/');
 }
 
-export function createReadRawFileTool(deps: ReadRawFileDeps) {
+const inputSchema = z.object({
+  path: z.string().describe('Path relative to the staged bundle root. Example: "views/customers/customer.lkml".'),
+});
+
+export function createReadRawFileTool(deps: ReadRawFileDeps): Tool<z.infer<typeof inputSchema>, string> {
   const stagedRoot = resolve(deps.stagedDir);
   const allowedPaths = new Set([...deps.allowedPaths].map(normalizeRawPath));
   return tool({
     description:
       "Read the full text content of a raw source file inside this WorkUnit. `path` must be relative to the staged bundle root (no leading slash, no `..`) and must appear in the WorkUnit's rawFiles or dependencyPaths list.",
-    inputSchema: z.object({
-      path: z.string().describe('Path relative to the staged bundle root. Example: "views/customers/customer.lkml".'),
-    }),
+    inputSchema,
     execute: async ({ path }) => {
       const normalized = normalizeRawPath(path);
       if (normalized.startsWith('..') || !allowedPaths.has(normalized)) {

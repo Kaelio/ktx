@@ -1,6 +1,6 @@
 import { styleText } from 'node:util';
 import { PasswordPrompt, type PasswordOptions } from '@clack/core';
-import { S_BAR, S_BAR_END, S_PASSWORD_MASK, settings, symbol } from '@clack/prompts';
+import { type CANCEL_SYMBOL, S_BAR, S_BAR_END, S_PASSWORD_MASK, settings, symbol } from '@clack/prompts';
 
 // How many trailing characters of a pasted secret to leave visible so the user
 // can confirm what landed (e.g. `••••••a1b2`). Kept small on purpose.
@@ -79,7 +79,7 @@ export interface RevealPasswordOptions {
  * characters of the entered value while typing. Resolves to the raw value or the
  * clack cancel symbol, matching `password()`'s contract.
  */
-export function revealPassword(options: RevealPasswordOptions): Promise<string | symbol> {
+export function revealPassword(options: RevealPasswordOptions): Promise<string | typeof CANCEL_SYMBOL> {
   const prompt = new RevealTailPasswordPrompt({
     mask: options.mask ?? S_PASSWORD_MASK,
     tail: options.tail ?? REVEAL_TAIL_COUNT,
@@ -89,5 +89,5 @@ export function revealPassword(options: RevealPasswordOptions): Promise<string |
       return renderPasswordFrame(this, options.message);
     },
   });
-  return prompt.prompt() as Promise<string | symbol>;
+  return prompt.prompt() as Promise<string | typeof CANCEL_SYMBOL>;
 }

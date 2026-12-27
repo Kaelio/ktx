@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // memory-agent.service.spec.ts so the existing pure-helper tests don't load the mock.
 vi.mock('ai', () => ({
   generateText: vi.fn().mockResolvedValue({ text: '', toolCalls: [] }),
-  stepCountIs: (n: number) => n,
+  isStepCount: (n: number) => n,
   tool: (def: unknown) => def,
 }));
 

@@ -1,4 +1,4 @@
-import { tool } from 'ai';
+import { tool, type Tool } from 'ai';
 import { z } from 'zod';
 import type { ArtifactResolutionRecord, StageIndex } from '../stages/stage-index.types.js';
 
@@ -16,17 +16,19 @@ function sameArtifactResolution(left: ArtifactResolutionRecord, right: ArtifactR
   );
 }
 
-export function createEmitArtifactResolutionTool(deps: EmitArtifactResolutionDeps) {
+const inputSchema = z.object({
+  rawPath: z.string().min(1),
+  artifactKind: z.enum(['sl', 'wiki']),
+  artifactKey: z.string().min(1),
+  actionType: z.enum(['merged', 'subsumed']),
+  reason: z.string().min(1),
+});
+
+export function createEmitArtifactResolutionTool(deps: EmitArtifactResolutionDeps): Tool<z.infer<typeof inputSchema>, string> {
   return tool({
     description:
       'Record one explicit artifact resolution for ingest provenance. Use when reconciliation merges or subsumes an artifact without creating a new wiki or SL write action.',
-    inputSchema: z.object({
-      rawPath: z.string().min(1),
-      artifactKind: z.enum(['sl', 'wiki']),
-      artifactKey: z.string().min(1),
-      actionType: z.enum(['merged', 'subsumed']),
-      reason: z.string().min(1),
-    }),
+    inputSchema,
     execute: async (input): Promise<string> => {
       if (!deps.allowedPaths.has(input.rawPath)) {
         return `Error: rawPath "${input.rawPath}" is not available to this ingest stage`;
