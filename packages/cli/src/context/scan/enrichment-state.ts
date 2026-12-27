@@ -101,25 +101,34 @@ export interface KtxRelationshipsStageHashInput {
 
 /**
  * Snapshot content that identifies a schema for stage hashing. `extractedAt`
- * is a fresh wall-clock timestamp on every scan, `warnings` are per-run
- * diagnostics, and row estimates and the SQLite file size move with the data;
- * hashing any of them would re-key every stage on each scan of an unchanged
- * schema (see `stableLiveDatabaseHashContent` for the ingest-side equivalent).
+ * is a fresh wall-clock timestamp on every scan and `warnings` are per-run
+ * diagnostics; hashing either would re-key every stage on each scan of an
+ * unchanged schema (see `stableLiveDatabaseHashContent` for the ingest-side
+ * equivalent).
  */
-function stableSnapshotHashContent(snapshot: KtxSchemaSnapshot): Record<string, unknown> {
+function stableSnapshotHashContent(snapshot: KtxSchemaSnapshot): Omit<KtxSchemaSnapshot, 'extractedAt' | 'warnings'> {
   const { extractedAt: _extractedAt, warnings: _warnings, ...stable } = snapshot;
+  return stable;
+}
+
+/**
+ * The same without row estimates and the SQLite file size. They move with the
+ * data, which descriptions and embeddings are not rebuilt for. Relationships
+ * are checked against the data, so their hash keeps them.
+ */
+function schemaOnlyHashContent(snapshot: KtxSchemaSnapshot): Record<string, unknown> {
   const { file_size: _fileSize, ...metadata } = snapshot.metadata;
   const tables = snapshot.tables.map(({ estimatedRows: _estimatedRows, ...table }) => table);
-  return { ...stable, metadata, tables };
+  return { ...stableSnapshotHashContent(snapshot), metadata, tables };
 }
 
 export function computeKtxDescriptionsStageHash(input: KtxDescriptionsStageHashInput): string {
-  return stableContentHash({ snapshot: stableSnapshotHashContent(input.snapshot), llmIdentity: input.llmIdentity });
+  return stableContentHash({ snapshot: schemaOnlyHashContent(input.snapshot), llmIdentity: input.llmIdentity });
 }
 
 export function computeKtxEmbeddingsStageHash(input: KtxEmbeddingsStageHashInput): string {
   return stableContentHash({
-    snapshot: stableSnapshotHashContent(input.snapshot),
+    snapshot: schemaOnlyHashContent(input.snapshot),
     embeddingIdentity: input.embeddingIdentity,
     descriptionDigest: input.descriptionDigest,
   });

@@ -547,7 +547,10 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
           priorDescriptionUpdates
             ? Promise.resolve(priorDescriptionUpdates)
             : loadOnDiskDescriptionUpdates(options.project, options.connectionId, enrichedSnapshot),
-        llmIdentity: localScanLlmIdentity(options.project.config.llm),
+        // Without this, output made before the LLM was in use would be replayed once it is.
+        ...(enrichmentProviders && options.project.config.scan.enrichment.mode === 'llm'
+          ? { llmIdentity: localScanLlmIdentity(options.project.config.llm) }
+          : {}),
         embeddingIdentity: localScanEmbeddingIdentity(options.project.config.scan.enrichment),
         relationshipSettings: options.project.config.scan.relationships,
         now: options.now,

@@ -7,6 +7,7 @@ import type { SourceAdapter } from '../../../src/context/ingest/types.js';
 import type { KtxLlmRuntimePort } from '../../../src/context/llm/runtime-port.js';
 import { initKtxProject, type KtxLocalProject, loadKtxProject } from '../../../src/context/project/project.js';
 import { resolveEnabledTables } from '../../../src/context/scan/enabled-tables.js';
+import type { KtxLocalScanEnrichmentProviders } from '../../../src/context/scan/local-enrichment.js';
 import { getLocalScanReport, getLocalScanStatus, runLocalScan } from '../../../src/context/scan/local-scan.js';
 import { tableRefKey, tableRefSet, type KtxTableRefKey } from '../../../src/context/scan/table-ref.js';
 import type {
@@ -1776,6 +1777,84 @@ describe('local scan', () => {
     );
     expect(manifestRaw).toContain('ai: |-');
     expect(manifestRaw).toContain('Deterministic description');
+  });
+
+  it('detects relationships again once the scan uses the configured LLM', async () => {
+    project.config.llm = { ...project.config.llm, models: { default: 'test-model' } };
+    const snapshot: KtxSchemaSnapshot = {
+      connectionId: 'warehouse',
+      driver: 'postgres',
+      extractedAt: '2026-04-29T09:21:00.000Z',
+      scope: { schemas: ['public'] },
+      metadata: {},
+      tables: ['customers', 'orders'].map((name) => ({
+        catalog: null,
+        db: 'public',
+        name,
+        kind: 'table',
+        comment: null,
+        estimatedRows: 1,
+        foreignKeys: [],
+        columns: [
+          {
+            name: 'id',
+            nativeType: 'integer',
+            normalizedType: 'integer',
+            dimensionType: 'number',
+            nullable: false,
+            primaryKey: true,
+            comment: null,
+          },
+        ],
+      })),
+    };
+    const connector: KtxScanConnector = {
+      id: 'test:warehouse',
+      driver: 'postgres',
+      capabilities: {
+        structuralIntrospection: true,
+        tableSampling: false,
+        columnSampling: false,
+        columnStats: false,
+        readOnlySql: false,
+        nestedAnalysis: false,
+        eventStreamDiscovery: false,
+        formalForeignKeys: false,
+        estimatedRowCounts: false,
+      },
+      ...connectorScopeListing,
+      introspect: async () => snapshot,
+    };
+    const scan = (jobId: string, enrichmentProviders?: KtxLocalScanEnrichmentProviders) =>
+      runLocalScan({
+        project,
+        adapters: [fetchOnlyAdapter({ snapshot })],
+        connectionId: 'warehouse',
+        mode: 'enriched',
+        connector,
+        enrichmentProviders,
+        jobId,
+      });
+
+    const withoutLlm = await scan('scan-without-llm');
+    expect(withoutLlm.report.enrichmentState.completedStages).toEqual(['relationships']);
+    const again = await scan('scan-without-llm-again');
+    expect(again.report.enrichmentState.resumedStages).toEqual(['relationships']);
+
+    project.config.scan.enrichment = { ...project.config.scan.enrichment, mode: 'llm' };
+    const withLlm = await scan('scan-with-llm', {
+      llmRuntime: deterministicLlmRuntime(),
+      embedding: {
+        dimensions: 1,
+        maxBatchSize: 64,
+        embedBatch: async (texts) => texts.map(() => [0.5]),
+      },
+    });
+    expect(withLlm.report.enrichmentState).toEqual({
+      resumedStages: [],
+      completedStages: ['descriptions', 'embeddings', 'relationships'],
+      failedStages: [],
+    });
   });
 
   it('resumes completed local enrichment stages when an enriched scan run is retried', async () => {

@@ -85,14 +85,12 @@ describe('scan enrichment state', () => {
   });
 
   // Regression for #347: a rescan of an unchanged schema stamps a fresh
-  // extractedAt, may carry per-run warnings and sees new row counts; stage
-  // hashes must not move, or every scan re-runs all enrichment LLM calls.
+  // extractedAt and may carry per-run warnings; stage hashes must not move,
+  // or every scan re-runs all enrichment LLM calls.
   it('ignores per-scan values so an unchanged schema hashes equal across scans', () => {
     const rescanned: KtxSchemaSnapshot = {
       ...snapshot,
       extractedAt: '2026-04-29T13:30:00.000Z',
-      metadata: { ...snapshot.metadata, file_size: 8192 },
-      tables: snapshot.tables.map((table) => ({ ...table, estimatedRows: 2 })),
       warnings: [{ code: 'sampling_failed', message: 'transient sampling failure', recoverable: true }],
     };
     const descriptionDigest = computeKtxScanDescriptionDigest(['orders.id (integer)']);
@@ -131,6 +129,26 @@ describe('scan enrichment state', () => {
     expect(computeKtxRelationshipsStageHash({ snapshot: changedColumn, relationshipSettings, llmIdentity })).not.toBe(
       computeKtxRelationshipsStageHash({ snapshot, relationshipSettings, llmIdentity }),
     );
+  });
+
+  it('re-keys only relationships when the data grows and the schema stays the same', () => {
+    const grown: KtxSchemaSnapshot[] = [
+      { ...snapshot, metadata: { ...snapshot.metadata, file_size: 8192 } },
+      { ...snapshot, tables: snapshot.tables.map((table) => ({ ...table, estimatedRows: 2 })) },
+    ];
+    const descriptionDigest = computeKtxScanDescriptionDigest(['orders.id (integer)']);
+
+    for (const rescanned of grown) {
+      expect(computeKtxDescriptionsStageHash({ snapshot: rescanned, llmIdentity })).toBe(
+        computeKtxDescriptionsStageHash({ snapshot, llmIdentity }),
+      );
+      expect(computeKtxEmbeddingsStageHash({ snapshot: rescanned, embeddingIdentity, descriptionDigest })).toBe(
+        computeKtxEmbeddingsStageHash({ snapshot, embeddingIdentity, descriptionDigest }),
+      );
+      expect(computeKtxRelationshipsStageHash({ snapshot: rescanned, relationshipSettings, llmIdentity })).not.toBe(
+        computeKtxRelationshipsStageHash({ snapshot, relationshipSettings, llmIdentity }),
+      );
+    }
   });
 
   it('isolates per-stage invalidation: one input changes only its own stage', () => {
