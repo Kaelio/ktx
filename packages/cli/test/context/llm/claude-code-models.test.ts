@@ -3,9 +3,9 @@ import { resolveClaudeCodeModel } from '../../../src/context/llm/claude-code-mod
 
 describe('resolveClaudeCodeModel', () => {
   it.each([
-    ['sonnet', 'claude-sonnet-4-6'],
-    ['opus', 'claude-opus-4-7'],
-    ['haiku', 'claude-haiku-4-5'],
+    ['sonnet', 'claude-sonnet-5-6'],
+    ['opus', 'claude-opus-5-6'],
+    ['haiku', 'claude-haiku-5-5'],
     ['claude-sonnet-4-6', 'claude-sonnet-4-6'],
   ])('maps %s to %s', (input, expected) => {
     expect(resolveClaudeCodeModel(input)).toBe(expected);

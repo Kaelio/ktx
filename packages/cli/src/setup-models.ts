@@ -111,7 +111,7 @@ const ANTHROPIC_CREDENTIAL_PROMPT_CONTEXT =
 const VERTEX_PROJECT_PROMPT_CONTEXT =
   'ktx stores the selected Google Cloud project ID in ktx.yaml and uses Application Default Credentials for ' +
   'access. Project visibility depends on the signed-in Google account and organization permissions.';
-const DEFAULT_VERTEX_LOCATION = 'us-east5';
+const DEFAULT_VERTEX_LOCATION = 'us';
 
 type KtxSetupModels = KtxLlmConfig['modelSlots'];
 type KtxSetupModelPreset = Required<KtxSetupModels>;
@@ -666,7 +666,7 @@ async function chooseVertexLocation(
 
   const prompts = deps.prompts ?? createPromptAdapter();
   const input = await prompts.text({
-    message: withTextInputNavigation('Vertex AI location for your Claude model (e.g. eu, global, or us-east5)'),
+    message: withTextInputNavigation('Vertex AI location for your Claude model (us, eu, or global; single regions only serve Sonnet 4.6 and older)'),
     placeholder: current.status === 'ready' ? current.value : locationRef,
   });
   if (input === undefined) return { status: 'back' };
@@ -806,7 +806,7 @@ async function chooseVertexModels(
     );
     if (!interactive) {
       if (!selection && !configured) {
-        io.stderr.write('Pass --vertex-model with a Claude model ID enabled in Model Garden for your project and location.\n');
+        io.stderr.write('Pass --vertex-model with a Claude model ID enabled in Model Garden for your project and location, or use location us, eu, or global.\n');
       }
       return { status: 'failed' };
     }

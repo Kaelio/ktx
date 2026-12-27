@@ -20,7 +20,7 @@ export function TerminalPreview() {
         <div>
           <span className="term-dim">◇</span>{" "}
           <span className="term-key">LLM</span>{" "}
-          <span className="term-ok">✓ claude-sonnet-4-6</span>
+          <span className="term-ok">✓ claude-sonnet-5-6</span>
         </div>
         <div>
           <span className="term-dim">◇</span>{" "}

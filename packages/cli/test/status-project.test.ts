@@ -55,7 +55,7 @@ function withCodexLlm(config: KtxProjectConfig): KtxProjectConfig {
     llm: {
       ...config.llm,
       provider: { backend: 'codex' },
-      models: { ...config.llm.models, default: 'gpt-5.5' },
+      models: { ...config.llm.models, default: 'gpt-6.2-sol' },
     },
   };
 }
@@ -540,7 +540,7 @@ describe('buildProjectStatus codex', () => {
 
     expect(status.llm).toMatchObject({
       backend: 'codex',
-      model: 'gpt-5.5',
+      model: 'gpt-6.2-sol',
       status: 'ok',
       detail: 'local Codex session authenticated',
     });
@@ -577,7 +577,7 @@ describe('buildProjectStatus codex', () => {
     const status = await buildProjectStatus(project, {
       codexAuthProbe: async () => ({
         ok: false,
-        message: 'Codex is authenticated, but the configured model "gpt-5.5" is not available...',
+        message: 'Codex is authenticated, but the configured model "gpt-6.2-sol" is not available...',
         fix: 'Run `codex` to see the models your account supports, then set llm.models.default in ktx.yaml (or rerun `ktx setup`).',
       }),
     });

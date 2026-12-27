@@ -98,12 +98,12 @@ function makePromptAdapter(options: {
 }
 
 const anthropicPreset = {
-  default: 'claude-sonnet-5-5',
-  triage: 'claude-haiku-4-5',
-  candidateExtraction: 'claude-sonnet-5-5',
-  curator: 'claude-opus-4-7',
-  reconcile: 'claude-opus-4-7',
-  repair: 'claude-haiku-4-5',
+  default: 'claude-sonnet-5-6',
+  triage: 'claude-haiku-5-5',
+  candidateExtraction: 'claude-sonnet-5-6',
+  curator: 'claude-opus-5-6',
+  reconcile: 'claude-opus-5-6',
+  repair: 'claude-haiku-5-5',
 };
 
 const claudeCodePreset = {
@@ -116,12 +116,12 @@ const claudeCodePreset = {
 };
 
 const codexPreset = {
-  default: 'gpt-5.5',
-  triage: 'gpt-5.5',
-  candidateExtraction: 'gpt-5.5',
-  curator: 'gpt-5.5',
-  reconcile: 'gpt-5.5',
-  repair: 'gpt-5.5',
+  default: 'gpt-6.2-sol',
+  triage: 'gpt-6.2-sol',
+  candidateExtraction: 'gpt-6.2-sol',
+  curator: 'gpt-6.2-sol',
+  reconcile: 'gpt-6.2-sol',
+  repair: 'gpt-6.2-sol',
 };
 
 describe('setup Anthropic model step', () => {
@@ -246,17 +246,17 @@ describe('setup Anthropic model step', () => {
       models: codexPreset,
     });
     expect(codexAuthProbe).toHaveBeenCalledTimes(1);
-    expect(codexAuthProbe).toHaveBeenCalledWith(expect.objectContaining({ projectDir: tempDir, model: 'gpt-5.5' }));
+    expect(codexAuthProbe).toHaveBeenCalledWith(expect.objectContaining({ projectDir: tempDir, model: 'gpt-6.2-sol' }));
     expect(spinnerEvents).toEqual([
-      'start:Checking Codex LLM (gpt-5.5).',
-      'stop:LLM test passed (Codex, gpt-5.5)',
+      'start:Checking Codex LLM (gpt-6.2-sol).',
+      'stop:LLM test passed (Codex, gpt-6.2-sol)',
     ]);
     // The warning carries the clack gutter so it renders inside the setup frame.
     expect(io.stderr()).toContain('│  Codex backend isolation is limited');
     expect(io.stderr()).toContain('may still load user Codex config');
   });
 
-  it('defaults the Codex model to gpt-5.5 when none is provided non-interactively', async () => {
+  it('defaults the Codex model to gpt-6.2-sol when none is provided non-interactively', async () => {
     const io = makeIo();
     const codexAuthProbe = vi.fn(async () => ({ ok: true as const }));
     const { spinner } = makeSpinnerEvents();
@@ -279,7 +279,7 @@ describe('setup Anthropic model step', () => {
       models: codexPreset,
     });
     expect(codexAuthProbe).toHaveBeenCalledTimes(1);
-    expect(codexAuthProbe).toHaveBeenCalledWith(expect.objectContaining({ projectDir: tempDir, model: 'gpt-5.5' }));
+    expect(codexAuthProbe).toHaveBeenCalledWith(expect.objectContaining({ projectDir: tempDir, model: 'gpt-6.2-sol' }));
   });
 
   it('warns during Claude Code setup when existing prompt-caching fields will be ignored', async () => {
@@ -372,12 +372,12 @@ describe('setup Anthropic model step', () => {
     expect(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8')).not.toContain('completed_steps:');
     expect((await readKtxSetupState(tempDir)).completed_steps).toContain('llm');
     expect(spinnerEvents).toEqual([
-      'start:Checking Anthropic API LLM (claude-sonnet-5-5).',
-      'stop:LLM test passed (Anthropic API, claude-sonnet-5-5)',
-      'start:Checking Anthropic API LLM (claude-haiku-4-5).',
-      'stop:LLM test passed (Anthropic API, claude-haiku-4-5)',
-      'start:Checking Anthropic API LLM (claude-opus-4-7).',
-      'stop:LLM test passed (Anthropic API, claude-opus-4-7)',
+      'start:Checking Anthropic API LLM (claude-sonnet-5-6).',
+      'stop:LLM test passed (Anthropic API, claude-sonnet-5-6)',
+      'start:Checking Anthropic API LLM (claude-haiku-5-5).',
+      'stop:LLM test passed (Anthropic API, claude-haiku-5-5)',
+      'start:Checking Anthropic API LLM (claude-opus-5-6).',
+      'stop:LLM test passed (Anthropic API, claude-opus-5-6)',
     ]);
     expect(io.stdout()).toContain('LLM ready: yes');
     expect(io.stdout()).not.toContain('sk-ant-test');
@@ -391,10 +391,10 @@ describe('setup Anthropic model step', () => {
     const result = await runKtxSetupAnthropicModelStep(
       { projectDir: tempDir, inputMode: 'disabled', anthropicApiKeyEnv: 'TEST_KEY', skipLlm: false }, // pragma: allowlist secret
       makeIo().io,
-      { env: { TEST_KEY: 'test', CURATOR_MODEL: 'claude-opus-4-7' }, healthCheck, spinner: makeSpinnerEvents().spinner },
+      { env: { TEST_KEY: 'test', CURATOR_MODEL: 'claude-opus-5-6' }, healthCheck, spinner: makeSpinnerEvents().spinner },
     );
     expect(result.status).toBe('ready');
-    expect(healthCheck.mock.calls.map(([config]) => config.modelSlots.default)).toEqual(['claude-sonnet-4-6', 'claude-opus-4-7']);
+    expect(healthCheck.mock.calls.map(([config]) => config.modelSlots.default)).toEqual(['claude-sonnet-4-6', 'claude-opus-5-6']);
     expect(parseKtxProjectConfig(await readFile(path, 'utf8')).llm.models).toEqual(models);
   });
 
@@ -425,23 +425,23 @@ describe('setup Anthropic model step', () => {
     expect(result.status).toBe('ready');
     const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
     expect(config.llm.models).toMatchObject({
-      default: 'claude-sonnet-5-5',
-      triage: 'claude-sonnet-5-5',
-      candidateExtraction: 'claude-sonnet-5-5',
-      curator: 'claude-opus-4-7',
-      reconcile: 'claude-opus-4-7',
-      repair: 'claude-sonnet-5-5',
+      default: 'claude-sonnet-5-6',
+      triage: 'claude-sonnet-5-6',
+      candidateExtraction: 'claude-sonnet-5-6',
+      curator: 'claude-opus-5-6',
+      reconcile: 'claude-opus-5-6',
+      repair: 'claude-sonnet-5-6',
     });
     expect(io.stderr()).toContain(
-      'LLM model claude-haiku-4-5 is unavailable for triage, repair; using claude-sonnet-5-5 for those roles.',
+      'LLM model claude-haiku-5-5 is unavailable for triage, repair; using claude-sonnet-5-6 for those roles.',
     );
     expect(spinnerEvents).toEqual([
-      'start:Checking Anthropic API LLM (claude-sonnet-5-5).',
-      'stop:LLM test passed (Anthropic API, claude-sonnet-5-5)',
-      'start:Checking Anthropic API LLM (claude-haiku-4-5).',
+      'start:Checking Anthropic API LLM (claude-sonnet-5-6).',
+      'stop:LLM test passed (Anthropic API, claude-sonnet-5-6)',
+      'start:Checking Anthropic API LLM (claude-haiku-5-5).',
       'error:LLM test failed',
-      'start:Checking Anthropic API LLM (claude-opus-4-7).',
-      'stop:LLM test passed (Anthropic API, claude-opus-4-7)',
+      'start:Checking Anthropic API LLM (claude-opus-5-6).',
+      'stop:LLM test passed (Anthropic API, claude-opus-5-6)',
     ]);
   });
 
@@ -456,7 +456,7 @@ describe('setup Anthropic model step', () => {
         inputMode: 'disabled',
         llmBackend: 'vertex',
         vertexProject: 'local-gcp-project',
-        vertexLocation: 'us-east5',
+        vertexLocation: 'us',
         skipLlm: false,
       },
       io.io,
@@ -466,43 +466,43 @@ describe('setup Anthropic model step', () => {
     expect(result.status).toBe('ready');
     expect(healthCheck).toHaveBeenNthCalledWith(1, {
       backend: 'vertex',
-      vertex: { project: 'local-gcp-project', location: 'us-east5' },
-      modelSlots: { default: 'claude-sonnet-4-6' },
+      vertex: { project: 'local-gcp-project', location: 'us' },
+      modelSlots: { default: 'claude-sonnet-5-6' },
       promptCaching: { enabled: true, vertexFallbackTo5m: true },
     });
     expect(healthCheck).toHaveBeenNthCalledWith(2, {
       backend: 'vertex',
-      vertex: { project: 'local-gcp-project', location: 'us-east5' },
-      modelSlots: { default: 'claude-haiku-4-5' },
+      vertex: { project: 'local-gcp-project', location: 'us' },
+      modelSlots: { default: 'claude-haiku-5-5' },
       promptCaching: { enabled: true, vertexFallbackTo5m: true },
     });
     expect(healthCheck).toHaveBeenNthCalledWith(3, {
       backend: 'vertex',
-      vertex: { project: 'local-gcp-project', location: 'us-east5' },
-      modelSlots: { default: 'claude-opus-4-7' },
+      vertex: { project: 'local-gcp-project', location: 'us' },
+      modelSlots: { default: 'claude-opus-5-5' },
       promptCaching: { enabled: true, vertexFallbackTo5m: true },
     });
     const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
     expect(config.llm).toMatchObject({
       provider: {
         backend: 'vertex',
-        vertex: { project: 'local-gcp-project', location: 'us-east5' },
+        vertex: { project: 'local-gcp-project', location: 'us' },
       },
-      models: { ...anthropicPreset, default: 'claude-sonnet-4-6', candidateExtraction: 'claude-sonnet-4-6' },
+      models: { ...anthropicPreset, curator: 'claude-opus-5-5', reconcile: 'claude-opus-5-5' },
       promptCaching: { enabled: true, vertexFallbackTo5m: true },
     });
     expect(config.scan.enrichment.mode).toBe('llm');
     expect(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8')).not.toContain('completed_steps:');
     expect((await readKtxSetupState(tempDir)).completed_steps).toContain('llm');
     expect(spinnerEvents).toEqual([
-      'start:Checking Vertex AI LLM (claude-sonnet-4-6).',
-      'stop:LLM test passed (Vertex AI, claude-sonnet-4-6)',
-      'start:Checking Vertex AI LLM (claude-haiku-4-5).',
-      'stop:LLM test passed (Vertex AI, claude-haiku-4-5)',
-      'start:Checking Vertex AI LLM (claude-opus-4-7).',
-      'stop:LLM test passed (Vertex AI, claude-opus-4-7)',
+      'start:Checking Vertex AI LLM (claude-sonnet-5-6).',
+      'stop:LLM test passed (Vertex AI, claude-sonnet-5-6)',
+      'start:Checking Vertex AI LLM (claude-haiku-5-5).',
+      'stop:LLM test passed (Vertex AI, claude-haiku-5-5)',
+      'start:Checking Vertex AI LLM (claude-opus-5-5).',
+      'stop:LLM test passed (Vertex AI, claude-opus-5-5)',
     ]);
-    expect(io.stdout()).toContain('LLM ready: yes (claude-sonnet-4-6)');
+    expect(io.stdout()).toContain('LLM ready: yes (claude-sonnet-5-6)');
   });
 
   it.each(['auto', 'disabled'] as const)('uses only the selected Model Garden ID in %s setup', async (inputMode) => {
@@ -723,14 +723,14 @@ describe('setup Anthropic model step', () => {
     );
     expect(healthCheck).toHaveBeenCalledWith({
       backend: 'vertex',
-      vertex: { project: 'local-gcp-project', location: 'us-east5' },
-      modelSlots: { default: 'claude-sonnet-4-6' },
+      vertex: { project: 'local-gcp-project', location: 'us' },
+      modelSlots: { default: 'claude-sonnet-5-6' },
       promptCaching: { enabled: true, vertexFallbackTo5m: true },
     });
     const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
     expect(config.llm.provider).toMatchObject({
       backend: 'vertex',
-      vertex: { project: 'local-gcp-project', location: 'us-east5' },
+      vertex: { project: 'local-gcp-project', location: 'us' },
     });
   });
 
@@ -765,7 +765,7 @@ describe('setup Anthropic model step', () => {
     expect(healthCheck).toHaveBeenCalledWith(
       expect.objectContaining({
         backend: 'vertex',
-        vertex: { project: 'local-gcp-project', location: 'us-east5' },
+        vertex: { project: 'local-gcp-project', location: 'us' },
       }),
     );
   });
@@ -793,14 +793,14 @@ describe('setup Anthropic model step', () => {
     expect(result.status).toBe('ready');
     expect(healthCheck).toHaveBeenCalledWith({
       backend: 'vertex',
-      vertex: { project: 'other-gcp-project', location: 'us-east5' },
-      modelSlots: { default: 'claude-sonnet-4-6' },
+      vertex: { project: 'other-gcp-project', location: 'us' },
+      modelSlots: { default: 'claude-sonnet-5-6' },
       promptCaching: { enabled: true, vertexFallbackTo5m: true },
     });
     const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
     expect(config.llm.provider).toMatchObject({
       backend: 'vertex',
-      vertex: { project: 'other-gcp-project', location: 'us-east5' },
+      vertex: { project: 'other-gcp-project', location: 'us' },
     });
   });
 
@@ -838,7 +838,7 @@ describe('setup Anthropic model step', () => {
     );
     expect(healthCheck).toHaveBeenCalledWith(
       expect.objectContaining({
-        vertex: { project: 'manual-gcp-project', location: 'us-east5' },
+        vertex: { project: 'manual-gcp-project', location: 'us' },
       }),
     );
   });
@@ -896,7 +896,7 @@ describe('setup Anthropic model step', () => {
     );
     expect(healthCheck).toHaveBeenCalledWith(
       expect.objectContaining({
-        vertex: { project: 'other-gcp-project', location: 'us-east5' },
+        vertex: { project: 'other-gcp-project', location: 'us' },
       }),
     );
   });
@@ -973,21 +973,21 @@ describe('setup Anthropic model step', () => {
       1,
       expect.objectContaining({
         anthropic: { apiKey: 'sk-ant-file' }, // pragma: allowlist secret
-        modelSlots: { default: 'claude-sonnet-5-5' },
+        modelSlots: { default: 'claude-sonnet-5-6' },
       }),
     );
     expect(healthCheck).toHaveBeenNthCalledWith(
       2,
       expect.objectContaining({
         anthropic: { apiKey: 'sk-ant-file' }, // pragma: allowlist secret
-        modelSlots: { default: 'claude-haiku-4-5' },
+        modelSlots: { default: 'claude-haiku-5-5' },
       }),
     );
     expect(healthCheck).toHaveBeenNthCalledWith(
       3,
       expect.objectContaining({
         anthropic: { apiKey: 'sk-ant-file' }, // pragma: allowlist secret
-        modelSlots: { default: 'claude-opus-4-7' },
+        modelSlots: { default: 'claude-opus-5-6' },
       }),
     );
     const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
