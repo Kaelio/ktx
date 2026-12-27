@@ -869,6 +869,38 @@ describe('local scan enrichment', () => {
     expect(second.descriptionUpdates.every((update) => update.tableDescription !== null)).toBe(true);
   });
 
+  it('fails the descriptions stage when no table could be described, then retries it', async () => {
+    const stateStore = memoryEnrichmentStateStore();
+    const providers = createDeterministicLocalScanEnrichmentProviders();
+    const run = (runId: string) =>
+      runLocalScanEnrichment({
+        connectionId: 'warehouse',
+        mode: 'enriched',
+        detectRelationships: false,
+        connector: connector(),
+        context: { runId },
+        providers,
+        stateStore,
+        syncId: runId,
+        llmIdentity: { model: 'fake', baseUrlConfigured: false },
+      });
+    const generateObject = vi
+      .spyOn(providers.llmRuntime, 'generateObject')
+      .mockRejectedValue(new Error('404 Not Found'));
+
+    await expect(run('outage-run-1')).rejects.toThrow(
+      /no descriptions were generated for any of 2 tables\. First failure: .*404 Not Found/,
+    );
+    expect(await stateStore.listRunStages('outage-run-1')).toMatchObject([
+      { stage: 'descriptions', status: 'failed' },
+    ]);
+
+    generateObject.mockRestore();
+    const second = await run('outage-run-2');
+    expect(second.state.resumedStages).not.toContain('descriptions');
+    expect(second.descriptionUpdates.every((update) => update.tableDescription !== null)).toBe(true);
+  });
+
   it('marks a budget-truncated relationship stage partial, persists it, and re-runs only when the budget is raised', async () => {
     const executor = new InMemorySqliteExecutor();
     try {
