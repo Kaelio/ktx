@@ -73,6 +73,7 @@ async function runSetupSmoke(projectDir) {
       '--skip-databases',
       '--skip-sources',
       '--skip-agents',
+      '--skip-embeddings',
     ],
     { timeoutMs: 600_000 },
   );
