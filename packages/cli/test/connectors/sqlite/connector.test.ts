@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import type { ChildProcess } from 'node:child_process';
+import { ChildProcess } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -346,6 +346,62 @@ describe('KtxSqliteScanConnector', () => {
           child.kill('SIGKILL');
         }
       }
+    });
+
+    function startRead(signal?: AbortSignal) {
+      const child = Object.assign(new ChildProcess(), { send: vi.fn(() => true), kill: vi.fn(() => true) });
+      const connector = new KtxSqliteScanConnector({
+        connectionId: 'warehouse',
+        connection: { driver: 'sqlite', path: dbPath },
+        spawnReadQueryChild: () => child,
+      });
+      const result = connector.executeReadOnly(
+        { connectionId: 'warehouse', sql: 'select 6 as n' },
+        { runId: 'ipc-order', signal },
+      );
+      return { child, result };
+    }
+
+    it('accepts a result delivered between normal exit and close', async () => {
+      const { child, result } = startRead();
+      child.emit('exit', 0, null);
+      child.emit('message', { ok: true, headers: ['n'], rows: [{ n: 6 }], totalRows: 1 });
+      child.emit('close', 0, null);
+      await expect(result).resolves.toEqual({ headers: ['n'], rows: [[6]], totalRows: 1, rowCount: 1 });
+      expect(child.send).toHaveBeenCalledTimes(1);
+    });
+
+    it('preserves a SQL error delivered between normal exit and close', async () => {
+      const { child, result } = startRead();
+      child.emit('exit', 0, null);
+      child.emit('message', { ok: false, message: 'no such table: missing' });
+      child.emit('close', 0, null);
+      await expect(result).rejects.toThrow('no such table: missing');
+    });
+
+    it('rejects a normal exit with no message when the channel closes', async () => {
+      const { child, result } = startRead();
+      child.emit('exit', 0, null);
+      child.emit('close', 0, null);
+      await expect(result).rejects.toThrow('exited before returning a result (code 0, signal null)');
+    });
+
+    it('honors cancellation while waiting for the last message', async () => {
+      const controller = new AbortController();
+      const { child, result } = startRead(controller.signal);
+      child.emit('exit', 0, null);
+      controller.abort();
+      child.emit('message', { ok: true, headers: [], rows: [], totalRows: 0 });
+      child.emit('close', 0, null);
+      await expect(result).rejects.toThrow('query exceeded');
+    });
+
+    it('keeps an abnormal exit terminal even if a message follows', async () => {
+      const { child, result } = startRead();
+      child.emit('exit', 1, null);
+      child.emit('message', { ok: true, headers: [], rows: [], totalRows: 0 });
+      child.emit('close', 1, null);
+      await expect(result).rejects.toThrow('exited before returning a result (code 1, signal null)');
     });
 
     it('terminates a pathological query at the deadline, keeps the event loop free, and reaps the child', async () => {
