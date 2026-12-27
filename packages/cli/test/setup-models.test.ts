@@ -111,8 +111,8 @@ const bedrockPreset = {
   default: 'us.anthropic.claude-sonnet-5-5',
   triage: 'us.anthropic.claude-haiku-5-5',
   candidateExtraction: 'us.anthropic.claude-sonnet-5-5',
-  curator: 'us.anthropic.claude-opus-4-7',
-  reconcile: 'us.anthropic.claude-opus-4-7',
+  curator: 'us.anthropic.claude-opus-5-5',
+  reconcile: 'us.anthropic.claude-opus-5-5',
   repair: 'us.anthropic.claude-haiku-5-5',
 };
 
