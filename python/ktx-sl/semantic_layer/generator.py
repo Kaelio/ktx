@@ -397,30 +397,45 @@ class SqlGenerator:
     ) -> str:
         """Combine two aggregates, each unique per dimension tuple, into one.
 
-        Grouping matches NULL dimension values, which join equality does not.
-        Only two inputs are unioned because Postgres types a column that is NULL
-        in the first two branches as text.
+        Window partitions match NULL dimension values, which join equality does
+        not, and FIRST_VALUE accepts measure types that MAX rejects. Only two
+        inputs are unioned because Postgres types a column that is NULL in the
+        first two branches as text.
         """
         measures = left[1] + right[1]
         branches = []
-        for alias, own_measures in (left, right):
+        for side, (alias, own_measures) in enumerate((left, right)):
             cols = [f"{alias}.{d}" for d in dim_aliases]
             cols += [
                 f"{alias}.{m}" if m in own_measures else f"NULL AS {m}"
                 for m in measures
             ]
-            branches.append(f"    SELECT {', '.join(cols)} FROM {alias}")
+            cols.append(f"{side} AS ktx_side")
+            branches.append(f"      SELECT {', '.join(cols)} FROM {alias}")
 
-        select_cols = dim_aliases + [f"MAX({m}) AS {m}" for m in measures]
-        parts = [
-            "  SELECT\n    " + ",\n    ".join(select_cols),
-            "  FROM (\n" + "\n    UNION ALL\n".join(branches) + "\n  ) AS facts",
+        partition = f"PARTITION BY {', '.join(dim_aliases)} " if dim_aliases else ""
+        left_first = f"OVER ({partition}ORDER BY ktx_side)"
+        right_first = f"OVER ({partition}ORDER BY ktx_side DESC)"
+        paired_cols = [
+            *dim_aliases,
+            *(f"FIRST_VALUE({m}) {left_first} AS {m}" for m in left[1]),
+            *(f"FIRST_VALUE({m}) {right_first} AS {m}" for m in right[1]),
+            f"ROW_NUMBER() {left_first} AS ktx_row",
+            f"COUNT(*) OVER ({partition.strip()}) AS ktx_sides",
         ]
-        if dim_aliases:
-            parts.append("  GROUP BY " + ", ".join(dim_aliases))
-        if not include_empty:
-            parts.append("  HAVING COUNT(*) = 2")
-        return "\n".join(parts)
+        where = "ktx_row = 1" if include_empty else "ktx_row = 1 AND ktx_sides = 2"
+        return "\n".join(
+            [
+                "  SELECT\n    " + ",\n    ".join([*dim_aliases, *measures]),
+                "  FROM (",
+                "    SELECT\n      " + ",\n      ".join(paired_cols),
+                "    FROM (",
+                "\n      UNION ALL\n".join(branches),
+                "    ) AS facts",
+                "  ) AS paired_facts",
+                f"  WHERE {where}",
+            ]
+        )
 
     def _build_dim_key_exprs(
         self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]

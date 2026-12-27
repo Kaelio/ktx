@@ -1615,7 +1615,7 @@ class TestIncludeEmpty:
                 "include_empty": True,
             }
         )
-        assert "HAVING" not in result.sql.upper()
+        assert "ktx_sides = 2" not in result.sql
         assert_valid_sql(result.sql)
 
     def test_include_empty_false_locality_requires_both_facts(self):
@@ -1673,7 +1673,7 @@ class TestIncludeEmpty:
                 "include_empty": False,
             }
         )
-        assert "HAVING COUNT(*) = 2" in result.sql.upper()
+        assert "ktx_sides = 2" in result.sql
         assert_valid_sql(result.sql)
 
 

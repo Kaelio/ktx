@@ -160,7 +160,7 @@ class TestChasmTrapLocality:
 
         # Verify the aggregates are merged by dimension key
         assert sql.count("UNION ALL") == 1
-        assert "GROUP BY segment" in sql
+        assert "PARTITION BY segment ORDER BY" in sql
 
         # Verify SQL is valid
         sqlglot.parse(sql)
@@ -177,7 +177,7 @@ class TestChasmTrapLocality:
         assert "orders_agg" in sql
         assert "tickets_agg" in sql
         # Both dimensions form the merge key
-        assert "GROUP BY segment, region" in sql
+        assert "PARTITION BY segment, region ORDER BY" in sql
         sqlglot.parse(sql)
 
     def test_pre_defined_measures_in_chasm(self):
@@ -1240,13 +1240,9 @@ class TestDerivedChain3LevelLocality:
         sql = gen.generate(plan, sources)
 
         # WHERE clause must not reference 'profit' or 'margin' as bare aliases
-        where_idx = sql.upper().find("WHERE")
-        where_clause = sql[where_idx:] if where_idx >= 0 else ""
-        assert (
-            "margin" not in where_clause.split("AS")[-1]
-            if "AS" in where_clause
-            else True
-        )
+        where_clause = sql[sql.rindex("WHERE") : sql.rindex("ORDER BY")]
+        assert "margin" not in where_clause
+        assert "profit" not in where_clause
         # Must contain inlined CTE references
         assert "sales_agg.revenue" in sql
         assert "costs_agg.total_cost" in sql
