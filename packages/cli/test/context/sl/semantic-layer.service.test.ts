@@ -653,6 +653,10 @@ describe('projectManifestEntry', () => {
     expect(postgresQuoter?.('net.amount')).toBe('"net.amount"');
     // Driver-form input (local project config) resolves the same quoter.
     expect(manifestIdentifierQuoterForConnectionType('postgres')?.('net.amount')).toBe('"net.amount"');
+    // BigQuery has no dotted column names; the dots are STRUCT field access.
+    const bigQueryQuoter = manifestIdentifierQuoterForConnectionType('BIGQUERY');
+    expect(bigQueryQuoter?.('address.city')).toBe('`address`.`city`');
+    expect(bigQueryQuoter?.('hits.page.path')).toBe('`hits`.`page`.`path`');
     // Non-SQL connections have no dialect to quote for.
     expect(manifestIdentifierQuoterForConnectionType('mongodb')).toBeNull();
     expect(manifestIdentifierQuoterForConnectionType(undefined)).toBeNull();

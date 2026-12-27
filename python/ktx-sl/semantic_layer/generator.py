@@ -16,6 +16,7 @@ from semantic_layer.models import (
     SourceDefinition,
 )
 from semantic_layer.parser import (
+    _SQL_RESERVED,
     ExpressionParser,
     parse_predicate,
     quote_reserved_identifiers,
@@ -37,8 +38,6 @@ logger = logging.getLogger(__name__)
 
 def _qi(name: str) -> str:
     """Quote an identifier if it is a SQL reserved word."""
-    from semantic_layer.parser import _SQL_RESERVED
-
     if name.lower() in _SQL_RESERVED:
         return f'"{name}"'
     return name
@@ -1278,15 +1277,18 @@ class SqlGenerator:
                 read=self.dialect,
             )
 
+            reserved = source_name.lower() in _SQL_RESERVED
+
             def _qualify(node: exp.Expression) -> exp.Expression:
+                # Declared names have no dot, so a dotted identifier is a physical column.
                 if (
                     isinstance(node, exp.Column)
                     and not node.table
-                    and node.name in col_names
+                    and (node.name in col_names or "." in node.name)
                 ):
                     return exp.Column(
                         this=node.this.copy(),
-                        table=exp.to_identifier(source_name),
+                        table=exp.to_identifier(source_name, quoted=reserved or None),
                     )
                 return node
 

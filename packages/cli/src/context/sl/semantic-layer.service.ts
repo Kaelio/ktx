@@ -1146,10 +1146,8 @@ export interface ManifestTableEntry {
 export type ManifestIdentifierQuoter = (identifier: string) => string;
 
 /**
- * Native-dialect identifier quoter for manifest projection, or null for
- * non-SQL connections (their sources are searchable but never SQL-queried).
- * The Python planner parses column `expr` in the connection's dialect, so the
- * physical reference must be quoted with that dialect's identifier character.
+ * Quotes a physical column reference in the dialect the Python planner parses
+ * `expr` with. Null for non-SQL connections, which are never SQL-queried.
  */
 export function manifestIdentifierQuoterForConnectionType(
   connectionType: string | undefined,
@@ -1159,13 +1157,19 @@ export function manifestIdentifierQuoterForConnectionType(
     return null;
   }
   const dialect = getSqlDialectForDriver(driver);
+  if (driver === 'bigquery') {
+    // BigQuery column names cannot contain '.', so a dotted name is a path into a STRUCT.
+    return (path) =>
+      path
+        .split('.')
+        .map((field) => dialect.quoteIdentifier(field))
+        .join('.');
+  }
   return (identifier) => dialect.quoteIdentifier(identifier);
 }
 
-// Physical column names may legally contain '.' (quoted warehouse identifiers,
-// MongoDB field names), but the contract requires unqualified output names — a
-// dot in `name` reads as a table qualification (#337). Dotted physical names
-// get a deterministic '_' alias; the physical reference survives in `expr`.
+// A physical column name may contain '.', but the contract reads a dot in `name`
+// as a table qualification (#337), so dotted names get a deterministic '_' alias.
 function manifestColumnRenames(physicalNames: readonly string[]): Map<string, string> {
   const renames = new Map<string, string>();
   const taken = new Set(physicalNames.filter((name) => !name.includes('.')));
