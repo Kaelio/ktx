@@ -786,6 +786,13 @@ class SqlGenerator:
                 return func_name, inner
         return None, None
 
+    def _parse_operand(self, expr: str) -> exp.Expression:
+        """Parse an expression to inline into another, e.g. `a - b` into `x / c`."""
+        node = sqlglot.parse_one(f"SELECT {expr}", read=self.dialect).expressions[0]
+        if isinstance(node, (exp.Binary, exp.Predicate, exp.Not)):
+            return exp.paren(node, copy=False)
+        return node
+
     def _substitute_measure_refs(self, expr: str, replacements: dict[str, str]) -> str:
         """Replace bare measure name references in an expression using AST transform."""
         if not replacements:
@@ -801,10 +808,7 @@ class SqlGenerator:
                 and not node.table
                 and node.name in replacements
             ):
-                replacement_sql = replacements[node.name]
-                return sqlglot.parse_one(
-                    f"SELECT {replacement_sql}", read=self.dialect
-                ).expressions[0]
+                return self._parse_operand(replacements[node.name])
             return node
 
         transformed = tree.transform(_replace)
@@ -1385,16 +1389,10 @@ class SqlGenerator:
                         qualified = f"{table}.{col_name}"
                         if qualified in measure_expr_map:
                             changed = True
-                            return sqlglot.parse_one(
-                                f"SELECT {measure_expr_map[qualified]}",
-                                read=self.dialect,
-                            ).expressions[0]
+                            return self._parse_operand(measure_expr_map[qualified])
                     elif col_name in measure_expr_map:
                         changed = True
-                        return sqlglot.parse_one(
-                            f"SELECT {measure_expr_map[col_name]}",
-                            read=self.dialect,
-                        ).expressions[0]
+                        return self._parse_operand(measure_expr_map[col_name])
                 return node
 
             new_where = condition.transform(_replace)
