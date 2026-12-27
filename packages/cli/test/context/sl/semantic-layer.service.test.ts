@@ -1267,10 +1267,21 @@ describe('validateWithProposedSource', () => {
   });
 
   describe.each([
-    { connectionType: 'POSTGRESQL', expr: '"net.amount"', cjkExpr: '"金额.元"', readsUnquoted: false },
-    { connectionType: 'BIGQUERY', expr: '`net`.`amount`', cjkExpr: '`金额`.`元`', readsUnquoted: true },
-    { connectionType: 'CLICKHOUSE', expr: '`net.amount`', cjkExpr: '`金额.元`', readsUnquoted: true },
-  ])('with a dotted physical column on $connectionType', ({ connectionType, expr, cjkExpr, readsUnquoted }) => {
+    { connectionType: 'POSTGRESQL', expr: '"net.amount"', alsoRead: [], notRead: ['net.amount'] },
+    {
+      connectionType: 'BIGQUERY',
+      expr: '`net`.`amount`',
+      alsoRead: ['net.amount', 'net.`amount`'],
+      notRead: ['`net.amount`'],
+    },
+    {
+      connectionType: 'CLICKHOUSE',
+      expr: '`net.amount`',
+      alsoRead: ['net.amount', '"net.amount"', '`net`.`amount`'],
+      notRead: [],
+    },
+  ])('with a dotted physical column on $connectionType', ({ connectionType, expr, alsoRead, notRead }) => {
+    const quoted = (first: string, second: string) => expr.replace('net', first).replace('amount', second);
     const sale = (columns: SemanticLayerSource['columns'], measures: SemanticLayerSource['measures'] = []) => ({
       name: 'sales_checked',
       table: 'main.sales',
@@ -1295,6 +1306,7 @@ describe('validateWithProposedSource', () => {
           '      - { name: id, type: number, pk: true }',
           '      - { name: net.amount, type: number }',
           '      - { name: 金额.元, type: number }',
+          '      - { name: "rate.[%]", type: number }',
         ].join('\n'),
       });
       pythonPort.validateSources.mockResolvedValue({ data: { errors: [], warnings: [] } });
@@ -1307,7 +1319,8 @@ describe('validateWithProposedSource', () => {
           [
             { name: 'net_amount', type: 'number', expr },
             { name: 'doubled', type: 'number', expr: `${expr} * 2` },
-            { name: '金额_元', type: 'number', expr: cjkExpr },
+            { name: '金额_元', type: 'number', expr: quoted('金额', '元') },
+            { name: 'rate', type: 'number', expr: quoted('rate', '[%]') },
           ],
           [{ name: 'total', expr: 'sum(net_amount) + sum(金额_元)', filter: `sales_checked.${expr} > 0` }],
         ),
@@ -1316,15 +1329,30 @@ describe('validateWithProposedSource', () => {
       expect(result.errors).toEqual([]);
     });
 
-    it('checks a dotted name without quotes the way the warehouse reads it', async () => {
-      const result = await service.validateWithProposedSource(
-        'conn-1',
-        sale([{ name: 'halved', type: 'number', expr: 'net.amount / 2' }]),
-      );
+    it('accepts only the spellings that the warehouse reads as the column', async () => {
+      const halved = (spelling: string) => ({ name: `half of ${spelling}`, type: 'number', expr: `${spelling} / 2` });
+      const result = await service.validateWithProposedSource('conn-1', sale([...alsoRead, ...notRead].map(halved)));
 
       expect(result.errors).toEqual(
-        readsUnquoted ? [] : ['sales_checked: computed column "halved" references unknown column(s): amount'],
+        notRead.map(
+          (spelling) => `sales_checked: computed column "half of ${spelling}" references unknown column(s): amount`,
+        ),
       );
+    });
+
+    it('rejects a longer path that starts with the physical column', async () => {
+      const result = await service.validateWithProposedSource(
+        'conn-1',
+        sale(
+          [
+            { name: 'net_amount', type: 'number', expr },
+            { name: 'tax', type: 'number', expr: 'id * 2' },
+          ],
+          [{ name: 'taxes', expr: 'sum(net.amount.tax)' }],
+        ),
+      );
+
+      expect(result.errors).toEqual(['sales_checked: measure "taxes" references unknown column(s): amount']);
     });
 
     it('rejects an expression on the alias when the source does not declare it', async () => {
@@ -1343,7 +1371,8 @@ describe('validateWithProposedSource', () => {
 
       expect(result.errors).toEqual([
         'sales_checked: table "main.sales" matched manifest sales, but declared column(s) absent from physical table: ' +
-          `net_amount. Available columns: id, net_amount (expr: ${expr}), 金额_元 (expr: ${cjkExpr})`,
+          `net_amount. Available columns: id, net_amount (expr: ${expr}), 金额_元 (expr: ${quoted('金额', '元')}), ` +
+          `rate_[%] (expr: ${quoted('rate', '[%]')})`,
       ]);
     });
   });

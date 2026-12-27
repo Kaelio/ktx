@@ -602,10 +602,9 @@ export class SemanticLayerService {
       const manifestColumns = new Map(manifestSource.columns.map((c) => [c.name.toLowerCase(), c.name]));
       // The table has no column named like the alias of a dotted column, so a source has to give the expr.
       const connectionType = await this.connectionTypeFor(manifestMatch.connectionId);
-      const dottedColumns = manifestSource.columns
-        .flatMap(({ name, expr }) => (expr ? [{ name, physicalName: normalizeSqlExpressionForIdentifierScan(expr) }] : []))
-        .sort((left, right) => right.physicalName.length - left.physicalName.length)
-        .map(({ name, physicalName }) => ({ name, pattern: dottedColumnPattern(physicalName, connectionType) }));
+      const dottedColumns = manifestSource.columns.flatMap(({ name, expr }) =>
+        expr ? [{ name, pattern: dottedColumnPattern(expr, connectionType) }] : [],
+      );
       const aliases = new Set(dottedColumns.map((c) => c.name.toLowerCase()));
       const isPhysicalColumn = (name: string) =>
         manifestColumns.has(name.toLowerCase()) && !aliases.has(name.toLowerCase());
@@ -623,7 +622,9 @@ export class SemanticLayerService {
           if (isDeclared || physicalColumnsAreKnown) {
             text = text.replace(pattern, () => KNOWN_DOTTED_COLUMN);
           }
-          return isDeclared ? text.replace(columnPattern(name), () => KNOWN_DOTTED_COLUMN) : text;
+          return isDeclared
+            ? text.replace(columnPattern(escapeRegExp(name), ...quotedSpellings(name)), () => KNOWN_DOTTED_COLUMN)
+            : text;
         }, expr);
       const measureNames = new Set((source.measures ?? []).map((m) => m.name.toLowerCase()));
       const manifestLabel =
@@ -1358,18 +1359,35 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** Matches a column name, quoted or not, that is not part of a longer name. */
-function columnPattern(...path: string[]): RegExp {
-  const parts = path.map((part) => `["\`[]?${escapeRegExp(part)}["\`\\]]?`);
-  return new RegExp(`(?<![\\p{L}\\p{N}_$])${parts.join('\\s*\\.\\s*')}(?![\\p{L}\\p{N}_$])`, 'giu');
+function quotedSpellings(name: string): string[] {
+  const text = escapeRegExp(name);
+  return [`"${text}"`, `\`${text}\``, `\\[${text}\\]`];
 }
 
-/** Matches a dotted physical column. Without quotes, only BigQuery and ClickHouse read `net.amount` as that column. */
-function dottedColumnPattern(physicalName: string, connectionType: string | undefined): RegExp {
+/** Matches a column in any of the given spellings, unless it is part of a longer name or path. */
+function columnPattern(...spellings: string[]): RegExp {
+  return new RegExp(
+    `(?<![\\p{L}\\p{N}_$"\`])(?:${spellings.join('|')})(?![\\p{L}\\p{N}_$"\`]|\\s*\\.)`,
+    'giu',
+  );
+}
+
+/**
+ * Matches a dotted physical column in the spellings that its warehouse reads as that column: the whole name in
+ * quotes, a path of names on BigQuery, and either on ClickHouse.
+ */
+function dottedColumnPattern(expr: string, connectionType: string | undefined): RegExp {
+  const name = normalizeSqlExpressionForIdentifierScan(expr);
+  const path = name
+    .split('.')
+    .map((part) => `(?:${[escapeRegExp(part), ...quotedSpellings(part)].join('|')})`)
+    .join('\\s*\\.\\s*');
   const driver = driverForConnectionType(connectionType);
-  return driver === 'bigquery' || driver === 'clickhouse'
-    ? columnPattern(...physicalName.split('.'))
-    : new RegExp(`["\`[]${escapeRegExp(physicalName)}["\`\\]]`, 'giu');
+  return columnPattern(
+    escapeRegExp(expr),
+    ...(driver === 'bigquery' ? [] : quotedSpellings(name)),
+    ...(driver === 'bigquery' || driver === 'clickhouse' ? [path] : []),
+  );
 }
 
 function extractSqlIdentifierRefs(expr: string): Array<{ qualifier?: string; name: string }> {
