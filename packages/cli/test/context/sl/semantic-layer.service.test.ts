@@ -1330,14 +1330,19 @@ describe('validateWithProposedSource', () => {
     });
 
     it('accepts only the spellings that the warehouse reads as the column', async () => {
-      const halved = (spelling: string) => ({ name: `half of ${spelling}`, type: 'number', expr: `${spelling} / 2` });
-      const result = await service.validateWithProposedSource('conn-1', sale([...alsoRead, ...notRead].map(halved)));
+      const errorsFor = async (spelling: string) => {
+        const halved = { name: 'halved', type: 'number', expr: `${spelling} / 2` };
+        return (await service.validateWithProposedSource('conn-1', sale([halved]))).errors;
+      };
 
-      expect(result.errors).toEqual(
-        notRead.map(
-          (spelling) => `sales_checked: computed column "half of ${spelling}" references unknown column(s): amount`,
-        ),
-      );
+      for (const spelling of alsoRead) {
+        expect(await errorsFor(spelling), spelling).toEqual([]);
+      }
+      for (const spelling of notRead) {
+        expect(await errorsFor(spelling), spelling).toEqual([
+          'sales_checked: computed column "halved" references unknown column(s): amount',
+        ]);
+      }
     });
 
     it('rejects a longer path that starts with the physical column', async () => {
