@@ -39,14 +39,7 @@ export default async function Page(props: {
   const hero = isHeroPage(params.slug);
 
   return (
-    <DocsPage
-      toc={page.data.toc}
-      className="!mx-0 min-w-0 justify-self-start md:!mx-auto"
-      style={{
-        width: "calc(100vw - 2rem)",
-        maxWidth: "900px",
-      }}
-    >
+    <DocsPage toc={page.data.toc} className="min-w-0">
       {!hero && (
         <>
           <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
