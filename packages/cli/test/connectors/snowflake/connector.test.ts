@@ -73,9 +73,9 @@ function fakeDriverFactory(): KtxSnowflakeDriverFactory {
   return { createDriver: vi.fn(() => driver) };
 }
 
-function fakeSnowflakeStatement(headers: string[] = ['ONE']) {
+function fakeSnowflakeStatement(headers: string[] = ['ONE'], types: string[] = ['TEXT']) {
   return {
-    getColumns: () => headers.map((header) => ({ getName: () => header, getType: () => 'TEXT' })),
+    getColumns: () => headers.map((header, index) => ({ getName: () => header, getType: () => types[index]! })),
   };
 }
 
@@ -424,6 +424,7 @@ describe('KtxSnowflakeScanConnector', () => {
         password: 'fixture-pass', // pragma: allowlist secret
         clientSessionKeepAlive: true,
         clientSessionKeepAliveHeartbeatFrequency: 900,
+        jsTreatIntegerAsBigInt: true,
         application: 'ktx-test',
       }),
       expect.objectContaining({
@@ -440,6 +441,45 @@ describe('KtxSnowflakeScanConnector', () => {
     expect(pool.drain).toHaveBeenCalledBefore(pool.clear);
     expect(pool.clear).toHaveBeenCalledTimes(1);
     expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps whole numbers beyond 2^53 exact', async () => {
+    const { connection } = installSnowflakePoolMock();
+    const columns: Array<{ name: string; type: string; value: unknown }> = [
+      { name: 'ID', type: 'fixed', value: { toString: () => '40866386515853313' } },
+      { name: 'NEGATIVE', type: 'fixed', value: { toString: () => '-9007199254740993' } },
+      { name: 'ORDERS', type: 'fixed', value: { toString: () => '42' } },
+      { name: 'MISSING', type: 'fixed', value: null },
+      { name: 'PRICE', type: 'fixed', value: 12.5 },
+      { name: 'PAYLOAD', type: 'variant', value: { id: 1 } },
+    ];
+    connection.execute.mockImplementation((input) => {
+      input.complete(
+        null,
+        fakeSnowflakeStatement(columns.map(({ name }) => name), columns.map(({ type }) => type)),
+        [Object.fromEntries(columns.map(({ name, value }) => [name, value]))],
+      );
+    });
+    const connector = new KtxSnowflakeScanConnector({
+      connectionId: 'warehouse',
+      connection: {
+        driver: 'snowflake',
+        authMethod: 'password',
+        account: 'acct',
+        warehouse: 'WH',
+        database: 'ANALYTICS',
+        schema_name: 'PUBLIC',
+        username: 'reader',
+        password: 'fixture-pass', // pragma: allowlist secret
+      },
+    });
+
+    const result = await connector.executeReadOnly(
+      { connectionId: 'warehouse', sql: 'select * from ORDERS', maxRows: 1 },
+      { runId: 'exact-numbers' },
+    );
+
+    expect(result.rows).toEqual([['40866386515853313', '-9007199254740993', 42, null, 12.5, { id: 1 }]]);
   });
 
   it('sets STATEMENT_TIMEOUT_IN_SECONDS to the resolved deadline and maps a Snowflake timeout to KtxQueryError', async () => {
