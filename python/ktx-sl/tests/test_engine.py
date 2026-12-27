@@ -376,6 +376,127 @@ class TestCrossSourceRuntime:
         sqlglot.parse(result.sql)
 
 
+def _sales_engine():
+    customer_join = JoinDeclaration(
+        to="customers",
+        on="customer_id = customers.id",
+        relationship="many_to_one",
+    )
+    return SemanticEngine.from_sources(
+        {
+            "customers": SourceDefinition(
+                name="customers",
+                table="customers",
+                grain=["id"],
+                columns=[
+                    SourceColumn(name="id", type="number"),
+                    SourceColumn(name="region", type="string"),
+                ],
+            ),
+            "orders": SourceDefinition(
+                name="orders",
+                table="orders",
+                grain=["id"],
+                columns=[
+                    SourceColumn(name="id", type="number"),
+                    SourceColumn(name="customer_id", type="number"),
+                    SourceColumn(name="amount", type="number"),
+                    SourceColumn(name="cost", type="number"),
+                    SourceColumn(name="status", type="string"),
+                ],
+                joins=[customer_join],
+            ),
+            "tickets": SourceDefinition(
+                name="tickets",
+                table="tickets",
+                grain=["id"],
+                columns=[
+                    SourceColumn(name="id", type="number"),
+                    SourceColumn(name="customer_id", type="number"),
+                ],
+                joins=[customer_join],
+            ),
+        },
+        dialect="duckdb",
+    )
+
+
+def _run_on_sales_data(query):
+    duckdb = pytest.importorskip("duckdb")
+    with duckdb.connect() as conn:
+        conn.execute(
+            "CREATE TABLE customers AS FROM (VALUES (1, 'eu'), (2, 'us')) t(id, region)"
+        )
+        conn.execute(
+            "CREATE TABLE orders AS FROM (VALUES "
+            "(1, 1, 100, 60, 'paid'), (2, 1, 60, 40, 'pending'), "
+            "(3, 2, 240, 140, 'paid'), (4, 2, 40, 20, 'refunded')"
+            ") t(id, customer_id, amount, cost, status)"
+        )
+        conn.execute(
+            "CREATE TABLE tickets AS FROM (VALUES (1, 1), (2, 2), (3, 2)) t(id, customer_id)"
+        )
+        return conn.execute(_sales_engine().query(query).sql).fetchall()
+
+
+class TestFiltersWithOr:
+    """Filters are combined with AND, even when one of them contains an OR."""
+
+    PAID_OR_PENDING = "orders.status = 'paid' OR orders.status = 'pending'"
+
+    @pytest.mark.parametrize(
+        "filters",
+        [
+            [PAID_OR_PENDING, "orders.customer_id = 2"],
+            ["orders.customer_id = 2", PAID_OR_PENDING],
+        ],
+    )
+    def test_where(self, filters):
+        rows = _run_on_sales_data(
+            {"measures": ["sum(orders.amount)"], "filters": filters}
+        )
+        assert rows == [(240,)]
+
+    def test_having(self):
+        rows = _run_on_sales_data(
+            {
+                "measures": ["sum(orders.amount)", "count(orders.id)"],
+                "dimensions": ["customers.region"],
+                "filters": [
+                    "sum(orders.amount) > 200 OR count(orders.id) > 1",
+                    "sum(orders.amount) < 200",
+                ],
+            }
+        )
+        assert rows == [("eu", 160, 2)]
+
+    def test_where_across_two_facts(self):
+        rows = _run_on_sales_data(
+            {
+                "measures": ["sum(orders.amount)", "count(tickets.id)"],
+                "dimensions": ["customers.region"],
+                "filters": [
+                    "customers.id = 2 OR customers.id = 1",
+                    "customers.region = 'eu'",
+                ],
+            }
+        )
+        assert rows == [("eu", 160, 1)]
+
+    def test_having_across_two_facts(self):
+        rows = _run_on_sales_data(
+            {
+                "measures": ["sum(orders.amount)", "count(tickets.id)"],
+                "dimensions": ["customers.region"],
+                "filters": [
+                    "sum(orders.amount) > 200 OR count(tickets.id) > 0",
+                    "sum(orders.amount) < 200",
+                ],
+            }
+        )
+        assert rows == [("eu", 160, 1)]
+
+
 class TestGlobalAggregates:
     def test_no_dimensions(self, engine):
         """Measures without dimensions — should produce single-row result."""

@@ -127,7 +127,7 @@ class SqlGenerator:
             where_clauses = [
                 self._qualify_filter(f, sources, plan) for f in plan.where_filters
             ]
-            parts.append("WHERE " + " AND ".join(where_clauses))
+            parts.append("WHERE " + self._and_join(where_clauses))
 
         # GROUP BY (skip for dimension-only queries — DISTINCT handles dedup)
         dim_exprs = self._build_group_by_exprs(plan, sources)
@@ -140,7 +140,7 @@ class SqlGenerator:
                 self._expand_having_filter(f, plan, sources)
                 for f in plan.having_filters
             ]
-            parts.append("HAVING " + " AND ".join(having_clauses))
+            parts.append("HAVING " + self._and_join(having_clauses))
 
         # ORDER BY
         if plan.order_by:
@@ -319,7 +319,7 @@ class SqlGenerator:
                     f, plan, measure_cte_map, derived_inline_map
                 )
                 having_clauses.append(resolved_f)
-            parts.append("WHERE " + " AND ".join(having_clauses))
+            parts.append("WHERE " + self._and_join(having_clauses))
 
         # ORDER BY
         if plan.order_by:
@@ -393,7 +393,7 @@ class SqlGenerator:
                 where_clauses = [
                     self._qualify_filter(f, sources, plan) for f in relevant_where
                 ]
-                parts.append("  WHERE " + " AND ".join(where_clauses))
+                parts.append("  WHERE " + self._and_join(where_clauses))
 
         # GROUP BY dimension keys
         if dim_keys:
@@ -1339,6 +1339,17 @@ class SqlGenerator:
     def _qualify_expr(self, expr: str, sources: dict[str, SourceDefinition]) -> str:
         """Expand computed column references in expressions."""
         return self._expand_computed_columns(expr, sources)
+
+    def _and_join(self, clauses: list[str]) -> str:
+        """Combine filters with AND, keeping `a OR b` as one condition."""
+        if len(clauses) == 1:
+            return clauses[0]
+        return " AND ".join(
+            f"({c})"
+            if isinstance(parse_predicate(c, self.dialect), (exp.Or, exp.Xor))
+            else c
+            for c in clauses
+        )
 
     def _qualify_filter(
         self, f: str, sources: dict[str, SourceDefinition], plan: ResolvedPlan
