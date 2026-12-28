@@ -128,6 +128,7 @@ describe('ensureManagedLocalEmbeddingsDaemon', () => {
       }),
     ).resolves.toEqual({
       baseUrl: 'http://127.0.0.1:61234',
+      pid: 12345,
       stdoutLog: '/work/proj/.ktx/runtime/daemon.stdout.log',
       stderrLog: '/work/proj/.ktx/runtime/daemon.stderr.log',
     });
@@ -189,6 +190,7 @@ describe('tryUseManagedLocalEmbeddingsDaemon', () => {
     });
     expect(result).toEqual({
       baseUrl: 'http://127.0.0.1:4321',
+      pid: 123,
       stdoutLog: '/tmp/stdout.log',
       stderrLog: '/tmp/stderr.log',
     });

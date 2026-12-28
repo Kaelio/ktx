@@ -16,7 +16,7 @@ import {
   type ManagedPythonCommandRuntime,
 } from './managed-python-command.js';
 import { startManagedPythonDaemon, type ManagedPythonDaemonStartResult } from './managed-python-daemon.js';
-import { managedPythonDaemonLayout } from './managed-python-runtime.js';
+import { managedPythonDaemonLayout, type KtxRuntimeFeature } from './managed-python-runtime.js';
 
 /** @internal */
 export type ManagedPythonHttpJsonRunner = (
@@ -39,12 +39,12 @@ export interface ManagedPythonCoreDaemonOptions {
     cliVersion: string;
     installPolicy: KtxManagedPythonInstallPolicy;
     io: KtxCliIo;
-    feature: 'core';
+    feature: KtxRuntimeFeature;
   }) => Promise<ManagedPythonCommandRuntime>;
   startDaemon?: (options: {
     cliVersion: string;
     projectDir: string;
-    features: ['core'];
+    features: [KtxRuntimeFeature];
     force: false;
   }) => Promise<ManagedPythonDaemonStartResult>;
 }
@@ -122,10 +122,13 @@ class ManagedPythonDaemonUnavailableError extends Error {
   }
 }
 
-interface ManagedDaemonEndpoint {
+interface ManagedDaemonAddress {
   baseUrl: string;
   pid: number;
   stderrLog: string;
+}
+
+interface ManagedDaemonEndpoint extends ManagedDaemonAddress {
   generation: number;
 }
 
@@ -135,6 +138,12 @@ class ManagedDaemonEndpoints {
   private current: ManagedDaemonEndpoint | undefined;
   private pending: Promise<ManagedDaemonEndpoint> | undefined;
   private generation = 0;
+
+  publish(address: ManagedDaemonAddress): ManagedDaemonEndpoint {
+    this.generation += 1;
+    this.current = { ...address, generation: this.generation };
+    return this.current;
+  }
 
   resolve(acquire: AcquireManagedDaemon): Promise<ManagedDaemonEndpoint> {
     return this.current ? Promise.resolve(this.current) : this.acquireOnce(acquire);
@@ -158,14 +167,11 @@ class ManagedDaemonEndpoints {
     this.pending ??= acquire().then(
       (daemon) => {
         this.pending = undefined;
-        this.generation += 1;
-        this.current = {
+        return this.publish({
           baseUrl: daemon.baseUrl,
           pid: daemon.state.pid,
           stderrLog: daemon.state.stderrLog,
-          generation: this.generation,
-        };
-        return this.current;
+        });
       },
       (error: unknown) => {
         this.pending = undefined;
@@ -176,14 +182,14 @@ class ManagedDaemonEndpoints {
   }
 }
 
-// Keyed by lifecycle implementation and daemon state file, so every runner for one managed daemon in
-// this process shares a single in-flight start or recovery. Other processes are not coordinated here.
+// Keyed by lifecycle implementation, daemon state file, and feature, so runners that need the same
+// daemon in this process share one in-flight start or recovery. Other processes are not coordinated here.
 const managedDaemonEndpoints = new WeakMap<object, Map<string, ManagedDaemonEndpoints>>();
 
-function endpointsForDaemon(options: ManagedPythonCoreDaemonOptions): ManagedDaemonEndpoints {
+function endpointsForDaemon(options: ManagedPythonCoreDaemonOptions, feature: KtxRuntimeFeature): ManagedDaemonEndpoints {
   const startDaemon = options.startDaemon ?? startManagedPythonDaemon;
   const { daemonStatePath } = managedPythonDaemonLayout({ cliVersion: options.cliVersion, projectDir: options.projectDir });
-  const key = `${options.cliVersion}\0${resolvePath(daemonStatePath)}`;
+  const key = `${options.cliVersion}\0${resolvePath(daemonStatePath)}\0${feature}`;
   let byStatePath = managedDaemonEndpoints.get(startDaemon);
   if (!byStatePath) {
     byStatePath = new Map();
@@ -205,7 +211,10 @@ function elapsedMs(startedAt: number): number {
   return Math.round(performance.now() - startedAt);
 }
 
-function managedDaemonAcquirer(options: ManagedPythonCoreDaemonOptions): AcquireManagedDaemon {
+function managedDaemonAcquirer(
+  options: ManagedPythonCoreDaemonOptions,
+  feature: KtxRuntimeFeature,
+): AcquireManagedDaemon {
   const ensureRuntime = options.ensureRuntime ?? ensureManagedPythonCommandRuntime;
   const startDaemon = options.startDaemon ?? startManagedPythonDaemon;
   return async () => {
@@ -213,13 +222,13 @@ function managedDaemonAcquirer(options: ManagedPythonCoreDaemonOptions): Acquire
       cliVersion: options.cliVersion,
       installPolicy: options.installPolicy,
       io: options.io,
-      feature: 'core',
+      feature,
     });
     const startedAt = performance.now();
     const daemon = await startDaemon({
       cliVersion: options.cliVersion,
       projectDir: options.projectDir,
-      features: ['core'],
+      features: [feature],
       force: false,
     });
     writeDiagnostic(
@@ -329,8 +338,35 @@ export function createManagedDaemonHttpJsonRunner(
     const { resolveBaseUrl } = options;
     return async (path, payload) => postJson(await resolveBaseUrl(), path, payload);
   }
-  const endpoints = endpointsForDaemon(options);
-  const acquire = managedDaemonAcquirer(options);
+  return createRecoveringJsonRunner({
+    endpoints: endpointsForDaemon(options, 'core'),
+    acquire: managedDaemonAcquirer(options, 'core'),
+    postJson,
+    io: options.io,
+  });
+}
+
+/** Runs embedding requests against an already running managed daemon, following it if it is replaced. */
+export function createManagedEmbeddingsHttpJsonRunner(
+  options: ManagedPythonCoreDaemonOptions & { running: ManagedDaemonAddress },
+): ManagedPythonHttpJsonRunner {
+  const endpoints = endpointsForDaemon(options, 'local-embeddings');
+  endpoints.publish(options.running);
+  return createRecoveringJsonRunner({
+    endpoints,
+    acquire: managedDaemonAcquirer(options, 'local-embeddings'),
+    postJson: postManagedDaemonJson,
+    io: options.io,
+  });
+}
+
+function createRecoveringJsonRunner(input: {
+  endpoints: ManagedDaemonEndpoints;
+  acquire: AcquireManagedDaemon;
+  postJson: ManagedPythonHttpPostJson;
+  io: KtxCliIo;
+}): ManagedPythonHttpJsonRunner {
+  const { endpoints, acquire, postJson, io } = input;
   return async (path, payload) => {
     const endpoint = await endpoints.resolve(acquire);
     const startedAt = performance.now();
@@ -347,7 +383,7 @@ export function createManagedDaemonHttpJsonRunner(
         path,
         payload,
         postJson,
-        io: options.io,
+        io,
         startedAt,
       });
     }

@@ -39,6 +39,7 @@ const noopIo = {
 
 const fakeDaemon: ManagedLocalEmbeddingsDaemon = {
   baseUrl: 'http://127.0.0.1:51234',
+  pid: 1234,
   stdoutLog: '/tmp/o',
   stderrLog: '/tmp/e',
 };
@@ -103,6 +104,7 @@ describe('resolveProjectEmbeddingProvider', () => {
           pathPrefix: '',
         }),
       }),
+      { postJson: expect.any(Function) },
     );
   });
 

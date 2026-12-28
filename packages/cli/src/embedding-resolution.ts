@@ -7,7 +7,9 @@ import type { KtxCliIo } from './cli-runtime.js';
 import {
   ensureManagedLocalEmbeddingsDaemon as defaultEnsureManagedDaemon,
   tryUseManagedLocalEmbeddingsDaemon as defaultTryUseManagedDaemon,
+  type ManagedLocalEmbeddingsDaemon,
 } from './managed-local-embeddings.js';
+import { createManagedEmbeddingsHttpJsonRunner } from './managed-python-http.js';
 import type { KtxManagedPythonInstallPolicy } from './managed-python-command.js';
 
 type EmbeddingResolutionMode = 'ensure' | 'use-if-running';
@@ -46,14 +48,13 @@ export async function resolveProjectEmbeddingProvider(
   if (embeddings.backend === 'none') {
     return { kind: 'disabled' };
   }
-  const createProvider = options.createKtxEmbeddingProvider ?? defaultCreateKtxEmbeddingProvider;
 
   if (!usesManagedDaemon(embeddings)) {
     const resolved = resolveLocalKtxEmbeddingConfig(embeddings, process.env);
     if (!resolved) {
       return { kind: 'managed-unavailable', reason: 'embedding config missing required fields' };
     }
-    const provider = createProvider(resolved);
+    const provider = (options.createKtxEmbeddingProvider ?? defaultCreateKtxEmbeddingProvider)(resolved);
     const baseUrl = embeddings.sentenceTransformers?.base_url ?? '';
     return { kind: 'configured', provider, baseUrl };
   }
@@ -62,7 +63,7 @@ export async function resolveProjectEmbeddingProvider(
   const running = await tryUse({ cliVersion: options.cliVersion, projectDir: project.projectDir });
 
   if (running) {
-    const provider = buildManagedProvider(embeddings, running.baseUrl, createProvider);
+    const provider = buildManagedProvider(embeddings, running, project, options);
     return provider
       ? { kind: 'managed-running', provider, baseUrl: running.baseUrl }
       : { kind: 'managed-unavailable', reason: 'failed to build embedding provider from running daemon' };
@@ -82,7 +83,7 @@ export async function resolveProjectEmbeddingProvider(
     installPolicy: options.installPolicy,
     io: options.io,
   });
-  const provider = buildManagedProvider(embeddings, daemon.baseUrl, createProvider);
+  const provider = buildManagedProvider(embeddings, daemon, project, options);
   return provider
     ? { kind: 'managed-started', provider, baseUrl: daemon.baseUrl }
     : { kind: 'managed-unavailable', reason: 'failed to build embedding provider after starting daemon' };
@@ -90,17 +91,30 @@ export async function resolveProjectEmbeddingProvider(
 
 function buildManagedProvider(
   embeddings: KtxProjectEmbeddingConfig,
-  baseUrl: string,
-  createProvider: typeof defaultCreateKtxEmbeddingProvider,
+  daemon: ManagedLocalEmbeddingsDaemon,
+  project: KtxLocalProject,
+  options: ResolveProjectEmbeddingProviderOptions,
 ): KtxEmbeddingProvider | null {
   const merged: KtxProjectEmbeddingConfig = {
     ...embeddings,
     sentenceTransformers: {
       ...embeddings.sentenceTransformers,
-      base_url: baseUrl,
+      base_url: daemon.baseUrl,
       pathPrefix: '',
     },
   };
   const resolved = resolveLocalKtxEmbeddingConfig(merged, process.env);
-  return resolved ? createProvider(resolved) : null;
+  if (!resolved) {
+    return null;
+  }
+  const createProvider = options.createKtxEmbeddingProvider ?? defaultCreateKtxEmbeddingProvider;
+  return createProvider(resolved, {
+    postJson: createManagedEmbeddingsHttpJsonRunner({
+      cliVersion: options.cliVersion,
+      projectDir: project.projectDir,
+      installPolicy: options.installPolicy ?? 'never',
+      io: options.io,
+      running: daemon,
+    }),
+  });
 }

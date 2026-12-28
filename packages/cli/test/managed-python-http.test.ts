@@ -16,6 +16,7 @@ import {
   createManagedDaemonHttpJsonRunner,
   createManagedDaemonLookerTableIdentifierParser,
   createManagedDaemonSqlAnalysisPort,
+  createManagedEmbeddingsHttpJsonRunner,
   externalDaemonSqlAnalysisBaseUrl,
   managedDaemonDatabaseIntrospectionOptions,
   resolveSqlAnalysisPort,
@@ -168,6 +169,47 @@ async function writeDaemonState(projectDir: string, state: { pid: number; port: 
   );
   return statePath;
 }
+
+describe('createManagedEmbeddingsHttpJsonRunner', () => {
+  it('uses the running daemon and restores an embeddings daemon after a refused connection', async () => {
+    const testIo = io();
+    const running = await startJsonServer();
+    const replacement = await startJsonServer();
+    const startDaemon = vi.fn<StartDaemon>(async () => daemonStart(replacement.baseUrl));
+    const options = managedOptions({ io: testIo.io, installPolicy: 'never', startDaemon });
+    const runner = createManagedEmbeddingsHttpJsonRunner({
+      ...options,
+      running: { baseUrl: running.baseUrl, pid: 1, stderrLog: '/work/daemon.stderr.log' },
+    });
+
+    await expect(runner('/embeddings/compute', { text: 'a' })).resolves.toEqual({ ok: true });
+    expect(startDaemon).not.toHaveBeenCalled();
+    expect(testIo.stderr()).toBe('');
+
+    await running.close();
+    await expect(runner('/embeddings/compute', { text: 'b' })).resolves.toEqual({ ok: true });
+    expect(replacement.requests).toEqual(['/embeddings/compute']);
+    expect(startDaemon).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ features: ['local-embeddings'] }));
+    expect(options.ensureRuntime).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ feature: 'local-embeddings', installPolicy: 'never' }),
+    );
+  });
+
+  it('does not share its endpoint with requests that only need the core daemon', async () => {
+    const embeddings = await startJsonServer();
+    const core = await startJsonServer();
+    const options = managedOptions({ startDaemon: vi.fn<StartDaemon>(async () => daemonStart(core.baseUrl)) });
+    createManagedEmbeddingsHttpJsonRunner({
+      ...options,
+      running: { baseUrl: embeddings.baseUrl, pid: 1, stderrLog: '/work/daemon.stderr.log' },
+    });
+
+    await createManagedDaemonHttpJsonRunner(options)('/sql/analyze-batch', { items: [] });
+
+    expect(core.requests).toEqual(['/sql/analyze-batch']);
+    expect(embeddings.requests).toEqual([]);
+  });
+});
 
 describe('createManagedDaemonHttpJsonRunner managed mode', () => {
   it('ensures the core runtime and starts the daemon once across requests', async () => {
