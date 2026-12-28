@@ -485,9 +485,9 @@ describe('verification snippets', () => {
     assert.match(source, /command: 'cmd\.exe'/);
     assert.match(source, /args: \['\/d', '\/s', '\/c', 'pnpm', \.\.\.args\]/);
     assert.match(source, /import \{ setTimeout as delay \} from 'node:timers\/promises';/);
-    assert.match(source, /async function rmWithRetry\(path\)/);
+    assert.match(source, /async function removeTempDir\(path\)/);
     assert.match(source, /await delay\(500\)/);
-    assert.match(source, /await rmWithRetry\(root\)/);
+    assert.match(source, /await removeTempDir\(root\)/);
     assert.match(source, /ktx public package version/);
     assert.match(source, /installedPackageVersionPattern/);
     assert.doesNotMatch(source, /@kaelio\\\/ktx 0\\\.1\\\.0/);

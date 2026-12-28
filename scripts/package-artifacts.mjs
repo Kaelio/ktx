@@ -400,6 +400,16 @@ export async function copyRuntimeWheelAssets(layout, pythonArtifacts) {
   return { assetDir, wheelPath, manifestPath };
 }
 
+// On Windows a process that outlives its killed parent keeps the directory locked.
+// Warn instead of throwing, so the check's own error stays visible.
+async function removeTempDir(path) {
+  try {
+    await rm(path, { recursive: true, force: true, maxRetries: 4, retryDelay: 500 });
+  } catch (error) {
+    process.stderr.write(`Could not remove ${path}: ${error.message}\n`);
+  }
+}
+
 function runCommand(command, args, options = {}) {
   const cwd = options.cwd ?? process.cwd();
   process.stdout.write(`$ ${command} ${args.join(' ')}\n`);
@@ -571,20 +581,7 @@ function requireIncludes(values, expected, label) {
   assert.ok(values.includes(expected), label + ' did not include ' + expected + ': ' + values.join(', '));
 }
 
-async function rmWithRetry(path) {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await rm(path, { recursive: true, force: true });
-      return;
-    } catch (error) {
-      const code = typeof error?.code === 'string' ? error.code : '';
-      if (attempt >= 4 || !['EBUSY', 'ENOTEMPTY', 'EPERM'].includes(code)) {
-        throw error;
-      }
-      await delay(500);
-    }
-  }
-}
+${removeTempDir}
 
 async function writeSqliteWarehouse(projectDir) {
   const database = new DatabaseSync(join(projectDir, 'warehouse.db'));
@@ -883,7 +880,7 @@ try {
   } else {
     process.env.KTX_RUNTIME_ROOT = previousRuntimeRoot;
   }
-  await rmWithRetry(root);
+  await removeTempDir(root);
 }
 `;
 }
@@ -939,6 +936,8 @@ function requireStdout(label, result, pattern) {
   assert.match(result.stdout, pattern, label + ' stdout did not match ' + pattern);
 }
 
+${removeTempDir}
+
 const root = await mkdtemp(join(tmpdir(), 'ktx-cli-smoke-'));
 try {
   const packageJson = JSON.parse(await readFile(join(process.cwd(), 'package.json'), 'utf8'));
@@ -962,7 +961,7 @@ try {
   requireStdout('ktx status setup', doctor, /Node 22\\.22\\+/);
   assert.equal(doctor.stderr, '', 'ktx status setup wrote unexpected stderr');
 } finally {
-  await rm(root, { recursive: true, force: true });
+  await removeTempDir(root);
 }
 `;
 }
@@ -1048,31 +1047,26 @@ async function verifyNpmCliArtifacts(layout, tmpRoot) {
   await runCommand('node', ['verify-installed-cli-commands.mjs'], { cwd: projectDir });
 }
 
-// On Windows a process that outlives its killed parent keeps the directory locked,
-// so a failed cleanup must not replace the error that caused it.
-async function withTempDir(prefix, callback) {
-  const path = await mkdtemp(join(tmpdir(), prefix));
-  try {
-    await callback(path);
-  } catch (error) {
-    await rm(path, { recursive: true, force: true }).catch((cleanupError) => {
-      process.stderr.write(`Could not remove ${path}: ${cleanupError.message}\n`);
-    });
-    throw error;
-  }
-  await rm(path, { recursive: true, force: true });
-}
-
 async function verifyArtifacts(layout) {
   await verifyArtifactManifest(layout);
 
-  await withTempDir('ktx-artifacts-', (tmpRoot) => verifyNpmArtifacts(layout, tmpRoot));
+  const tmpRoot = await mkdtemp(join(tmpdir(), 'ktx-artifacts-'));
+  try {
+    await verifyNpmArtifacts(layout, tmpRoot);
+  } finally {
+    await removeTempDir(tmpRoot);
+  }
 }
 
 async function verifyCliArtifacts(layout) {
   await verifyArtifactManifest(layout);
 
-  await withTempDir('ktx-cli-artifacts-', (tmpRoot) => verifyNpmCliArtifacts(layout, tmpRoot));
+  const tmpRoot = await mkdtemp(join(tmpdir(), 'ktx-cli-artifacts-'));
+  try {
+    await verifyNpmCliArtifacts(layout, tmpRoot);
+  } finally {
+    await removeTempDir(tmpRoot);
+  }
 }
 
 async function main() {
