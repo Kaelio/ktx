@@ -1,0 +1,45 @@
+name: tmp windows slow network
+on:
+  push:
+    branches: [claude/project-thread-k08zgr]
+permissions:
+  contents: read
+env:
+  DO_NOT_TRACK: "1"
+  KTX_TELEMETRY_DISABLED: "1"
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        script: [old-artifacts, package-artifacts]
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          run_install: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - run: uv sync --all-packages
+      - run: node scripts/${{ matrix.script }}.mjs build
+      - name: installed CLI check on a slow network
+        shell: bash
+        env:
+          BPS: "500000"
+          DELAY_MS: "6000"
+        run: |
+          node scripts/slowproxy.mjs > slow.log 2>&1 &
+          sleep 2
+          export UV_CACHE_DIR="$RUNNER_TEMP/uvc" HTTPS_PROXY=http://127.0.0.1:8877 NO_PROXY=127.0.0.1,localhost,registry.npmjs.org
+          node scripts/${{ matrix.script }}.mjs verify; code=$?
+          sort slow.log | uniq -c; exit $code
