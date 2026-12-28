@@ -2,6 +2,7 @@ import OpenAI from 'openai';
 import type { KtxEmbeddingConfig, KtxEmbeddingProvider } from './types.js';
 
 type FetchFn = typeof fetch;
+type PostJson = (path: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
 
 export interface KtxEmbeddingProviderDeps {
   createOpenAIClient?: (options: { apiKey?: string; baseURL?: string }) => {
@@ -15,6 +16,8 @@ export interface KtxEmbeddingProviderDeps {
     };
   };
   fetch?: FetchFn;
+  /** Replaces direct HTTP for a sentence-transformers server whose address can change. */
+  postJson?: PostJson;
 }
 
 const DEFAULT_BATCH_SIZE = 100;
@@ -118,7 +121,7 @@ class SentenceTransformersEmbeddingProvider implements KtxEmbeddingProvider {
   private readonly fetch: FetchFn;
   private readonly baseURL: string;
   private readonly pathPrefix: string;
-  private readonly startupProbe: Promise<void>;
+  private readonly requestJson: PostJson;
 
   constructor(config: KtxEmbeddingConfig, deps: KtxEmbeddingProviderDeps) {
     if (!config.sentenceTransformers?.baseURL) {
@@ -129,20 +132,16 @@ class SentenceTransformersEmbeddingProvider implements KtxEmbeddingProvider {
     this.fetch = deps.fetch ?? fetch;
     this.baseURL = config.sentenceTransformers.baseURL;
     this.pathPrefix = config.sentenceTransformers.pathPrefix ?? '/api';
-    this.startupProbe = this.requestSingle('__ktx_embedding_probe__').then((embedding) => {
-      assertVectorDimensions(embedding, this.dimensions, 'sentence-transformers');
-    });
+    this.requestJson = deps.postJson ?? ((path, body) => this.postJson(path, body));
   }
 
   async embed(text: string): Promise<number[]> {
     assertNonEmptyText(text);
-    await this.startupProbe;
     return assertVectorDimensions(await this.requestSingle(text), this.dimensions, 'sentence-transformers');
   }
 
   async embedMany(texts: string[]): Promise<number[][]> {
     assertBatchSize(texts, this.maxBatchSize);
-    await this.startupProbe;
     const response = await this.requestJson('/embeddings/compute-bulk', { texts });
     if (
       !response ||
@@ -169,10 +168,6 @@ class SentenceTransformersEmbeddingProvider implements KtxEmbeddingProvider {
       throw new Error('Embedding provider sentence-transformers returned malformed single response');
     }
     return response.embedding;
-  }
-
-  private async requestJson(path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return await this.postJson(path, body);
   }
 
   private async postJson(path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {

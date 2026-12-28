@@ -55,6 +55,7 @@ function managedDaemon(
 ) {
   return {
     baseUrl,
+    pid: 1234,
     stdoutLog: logs.stdoutLog ?? '/tmp/ktx-daemon.stdout.log',
     stderrLog: logs.stderrLog ?? '/tmp/ktx-daemon.stderr.log',
   };

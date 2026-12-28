@@ -15,6 +15,7 @@ import {
 
 export interface ManagedLocalEmbeddingsDaemon {
   baseUrl: string;
+  pid: number;
   stdoutLog: string;
   stderrLog: string;
 }
@@ -85,6 +86,7 @@ export async function ensureManagedLocalEmbeddingsDaemon(
 
   return {
     baseUrl: daemon.baseUrl,
+    pid: daemon.state.pid,
     stdoutLog: daemon.state.stdoutLog,
     stderrLog: daemon.state.stderrLog,
   };
@@ -112,6 +114,7 @@ export async function tryUseManagedLocalEmbeddingsDaemon(
   }
   return {
     baseUrl: status.baseUrl,
+    pid: status.state.pid,
     stdoutLog: status.state.stdoutLog,
     stderrLog: status.state.stderrLog,
   };
