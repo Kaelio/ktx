@@ -91,6 +91,18 @@ _READ_WRITE_NODE_TYPES = (
     exp.Update,
     exp.Use,
 )
+# T-SQL table hints that take stronger or longer locks than a plain read.
+_LOCKING_TABLE_HINTS = frozenset(
+    {
+        "HOLDLOCK",
+        "REPEATABLEREAD",
+        "SERIALIZABLE",
+        "TABLOCK",
+        "TABLOCKX",
+        "UPDLOCK",
+        "XLOCK",
+    }
+)
 
 
 def _ordered_unique(values: list[str]) -> list[str]:
@@ -312,6 +324,13 @@ def validate_read_only_sql_response(
                 ok=False,
                 error=f"SQL contains read/write operation: {type(node).__name__}",
             )
+        if isinstance(node, exp.WithTableHint):
+            for hint in node.expressions:
+                if hint.name.upper() in _LOCKING_TABLE_HINTS:
+                    return ValidateReadOnlySqlResponse(
+                        ok=False,
+                        error=f"SQL contains locking table hint: {hint.name.upper()}",
+                    )
 
     return ValidateReadOnlySqlResponse(ok=True, error=None)
 
