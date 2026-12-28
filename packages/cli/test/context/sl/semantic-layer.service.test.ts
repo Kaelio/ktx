@@ -11,6 +11,7 @@ import {
   ConflictingExcludeAndOverrideError,
   enrichColumnsFromManifest,
   findDanglingSegmentRefs,
+  manifestIdentifierQuoterForConnectionType,
   projectManifestEntry,
   SemanticLayerService,
   toResolvedWire,
@@ -589,19 +590,23 @@ describe('toResolvedWire', () => {
 
 describe('projectManifestEntry', () => {
   it('projects manifest usage onto the semantic-layer source', () => {
-    const source = projectManifestEntry('orders', {
-      table: 'public.orders',
-      usage: {
-        narrative: 'Orders are frequently filtered by status.',
-        frequencyTier: 'high',
-        commonFilters: ['status'],
-        commonJoins: [{ table: 'public.customers', on: ['customer_id'] }],
+    const source = projectManifestEntry(
+      'orders',
+      {
+        table: 'public.orders',
+        usage: {
+          narrative: 'Orders are frequently filtered by status.',
+          frequencyTier: 'high',
+          commonFilters: ['status'],
+          commonJoins: [{ table: 'public.customers', on: ['customer_id'] }],
+        },
+        columns: [
+          { name: 'id', type: 'string', pk: true },
+          { name: 'status', type: 'string' },
+        ],
       },
-      columns: [
-        { name: 'id', type: 'string', pk: true },
-        { name: 'status', type: 'string' },
-      ],
-    });
+      null,
+    );
 
     expect(source.usage).toEqual({
       narrative: 'Orders are frequently filtered by status.',
@@ -609,6 +614,109 @@ describe('projectManifestEntry', () => {
       commonFilters: ['status'],
       commonJoins: [{ table: 'public.customers', on: ['customer_id'] }],
     });
+  });
+
+  // Regression for #337: physical column names may contain '.' (quoted
+  // warehouse identifiers, MongoDB fields). Projection must emit
+  // contract-valid output names or the source hard-fails on every query.
+  it('aliases dotted physical columns and threads the quoted physical reference through expr', () => {
+    const quoteIdentifier = manifestIdentifierQuoterForConnectionType('SNOWFLAKE');
+    if (!quoteIdentifier) {
+      throw new Error('Expected a quoter for SNOWFLAKE');
+    }
+    const source = projectManifestEntry(
+      'sales',
+      {
+        table: 'analytics.sales',
+        columns: [
+          { name: 'id', type: 'string', pk: true },
+          { name: '注文.金額', type: 'number' },
+          { name: 'net.amount', type: 'number' },
+        ],
+      },
+      quoteIdentifier,
+    );
+
+    expect(source.columns.map((c) => c.name)).toEqual(['id', '注文_金額', 'net_amount']);
+    expect(source.columns[1]?.expr).toBe('"注文.金額"');
+    expect(source.columns[2]?.expr).toBe('"net.amount"');
+    expect(source.columns[0]?.expr).toBeUndefined();
+    expect(source.grain).toEqual(['id']);
+    // The projected source must satisfy the very contract that #337 tripped.
+    expect(() => toResolvedWire(source)).not.toThrow();
+  });
+
+  it('quotes the physical reference with the connection dialect identifier character', () => {
+    const mysqlQuoter = manifestIdentifierQuoterForConnectionType('MYSQL');
+    expect(mysqlQuoter?.('net.amount')).toBe('`net.amount`');
+    const postgresQuoter = manifestIdentifierQuoterForConnectionType('POSTGRESQL');
+    expect(postgresQuoter?.('net.amount')).toBe('"net.amount"');
+    // Driver-form input (local project config) resolves the same quoter.
+    expect(manifestIdentifierQuoterForConnectionType('postgres')?.('net.amount')).toBe('"net.amount"');
+    // BigQuery has no dotted column names; the dots are STRUCT field access.
+    const bigQueryQuoter = manifestIdentifierQuoterForConnectionType('BIGQUERY');
+    expect(bigQueryQuoter?.('address.city')).toBe('`address`.`city`');
+    expect(bigQueryQuoter?.('hits.page.path')).toBe('`hits`.`page`.`path`');
+    // Non-SQL connections have no dialect to quote for.
+    expect(manifestIdentifierQuoterForConnectionType('mongodb')).toBeNull();
+    expect(manifestIdentifierQuoterForConnectionType(undefined)).toBeNull();
+  });
+
+  it('keeps aliases deterministic and collision-free, and aliases dotted grain columns', () => {
+    const source = projectManifestEntry(
+      'events',
+      {
+        table: 'main.events',
+        columns: [
+          { name: 'A_B', type: 'string' },
+          { name: 'a.b', type: 'string', pk: true },
+        ],
+      },
+      manifestIdentifierQuoterForConnectionType('POSTGRESQL'),
+    );
+
+    expect(source.columns.map((c) => c.name)).toEqual(['A_B', 'a_b_2']);
+    expect(source.grain).toEqual(['a_b_2']);
+    expect(() => toResolvedWire(source)).not.toThrow();
+  });
+
+  it('leaves out joins on a dotted column of either table', () => {
+    const joins = [
+      { to: 'accounts', on: 'orders.account_id = accounts.id' },
+      { to: 'accounts', on: 'orders.account.id = accounts.id' },
+      { to: 'accounts', on: 'orders.region = accounts.region AND orders.account_id = accounts.legacy.id' },
+      { to: 'eu.accounts', on: 'orders.account_id = eu.accounts.id' },
+      { to: 'orders', on: 'orders.parent.id = orders.id' },
+    ].map((join) => ({ ...join, relationship: 'many_to_one' as const, source: 'inferred' as const }));
+
+    const source = projectManifestEntry(
+      'orders',
+      { table: 'main.orders', columns: [{ name: 'account_id', type: 'string' }], joins },
+      manifestIdentifierQuoterForConnectionType('POSTGRESQL'),
+    );
+
+    expect(source.joins.map((join) => join.on)).toEqual([
+      'orders.account_id = accounts.id',
+      'orders.account_id = eu.accounts.id',
+    ]);
+  });
+
+  it('aliases dotted columns without expr for non-SQL connections', () => {
+    const source = projectManifestEntry(
+      'people',
+      {
+        table: 'crm.people',
+        columns: [
+          { name: '_id', type: 'string', pk: true },
+          { name: 'address.city', type: 'string' },
+        ],
+      },
+      manifestIdentifierQuoterForConnectionType('mongodb'),
+    );
+
+    expect(source.columns.map((c) => c.name)).toEqual(['_id', 'address_city']);
+    expect(source.columns[1]?.expr).toBeUndefined();
+    expect(() => toResolvedWire(source)).not.toThrow();
   });
 });
 
@@ -1156,6 +1264,136 @@ describe('validateWithProposedSource', () => {
     });
 
     expect(result.errors).toEqual([]);
+  });
+
+  describe.each([
+    { connectionType: 'POSTGRESQL', expr: '"net.amount"', alsoRead: [], notRead: ['net.amount'] },
+    {
+      connectionType: 'BIGQUERY',
+      expr: '`net`.`amount`',
+      alsoRead: ['net.amount', 'net.`amount`'],
+      notRead: ['`net.amount`'],
+    },
+    {
+      connectionType: 'CLICKHOUSE',
+      expr: '`net.amount`',
+      alsoRead: ['net.amount', '"net.amount"', '`net`.`amount`'],
+      notRead: [],
+    },
+  ])('with a dotted physical column on $connectionType', ({ connectionType, expr, alsoRead, notRead }) => {
+    const quoted = (first: string, second: string) => expr.replace('net', first).replace('amount', second);
+    const sale = (columns: SemanticLayerSource['columns'], measures: SemanticLayerSource['measures'] = []) => ({
+      name: 'sales_checked',
+      table: 'main.sales',
+      grain: ['id'],
+      columns: [{ name: 'id', type: 'number' }, ...columns],
+      joins: [],
+      measures,
+    });
+
+    beforeEach(() => {
+      service = new SemanticLayerService(configService as never, connectionCatalog(connectionType), pythonPort);
+      const schemaPath = 'semantic-layer/conn-1/_schema/main.yaml';
+      configService.listFiles.mockImplementation((dir: string) =>
+        Promise.resolve({ files: 'semantic-layer/conn-1/_schema'.startsWith(dir) ? [schemaPath] : [] }),
+      );
+      configService.readFile.mockResolvedValue({
+        content: [
+          'tables:',
+          '  sales:',
+          '    table: main.sales',
+          '    columns:',
+          '      - { name: id, type: number, pk: true }',
+          '      - { name: net.amount, type: number }',
+          '      - { name: 金额.元, type: number }',
+          '      - { name: "rate.[%]", type: number }',
+        ].join('\n'),
+      });
+      pythonPort.validateSources.mockResolvedValue({ data: { errors: [], warnings: [] } });
+    });
+
+    it('accepts the manifest source and expressions on the physical column', async () => {
+      const result = await service.validateWithProposedSource(
+        'conn-1',
+        sale(
+          [
+            { name: 'net_amount', type: 'number', expr },
+            { name: 'doubled', type: 'number', expr: `${expr} * 2` },
+            { name: '金额_元', type: 'number', expr: quoted('金额', '元') },
+            { name: 'share', type: 'number', expr: quoted('rate', '[%]') },
+          ],
+          [{ name: 'total', expr: 'sum(net_amount) + sum(金额_元)', filter: `sales_checked.${expr} > 0` }],
+        ),
+      );
+
+      expect(result.errors).toEqual([]);
+    });
+
+    it('accepts only the spellings that the warehouse reads as the column', async () => {
+      const errorsFor = async (spelling: string) => {
+        const halved = { name: 'halved', type: 'number', expr: `${spelling} / 2` };
+        return (await service.validateWithProposedSource('conn-1', sale([halved]))).errors;
+      };
+
+      for (const spelling of [`${expr}[1]`, ...alsoRead]) {
+        expect(await errorsFor(spelling), spelling).toEqual([]);
+      }
+      for (const spelling of notRead) {
+        expect(await errorsFor(spelling), spelling).toEqual([
+          'sales_checked: computed column "halved" references unknown column(s): amount',
+        ]);
+      }
+    });
+
+    it('lets measures and segments use the physical column only when the source declares it', async () => {
+      const errorsFor = async (columns: SemanticLayerSource['columns']) => {
+        const source = sale(columns, [{ name: 'total', expr: `sum(${expr})` }]);
+        const segments = [{ name: 'paid', expr: `${expr} > 0` }];
+        return (await service.validateWithProposedSource('conn-1', { ...source, segments })).errors;
+      };
+
+      expect(await errorsFor([{ name: 'net_amount', type: 'number', expr }])).toEqual([]);
+      expect(await errorsFor([])).toEqual([
+        'sales_checked: segment "paid" references unknown column(s): amount',
+        'sales_checked: measure "total" references unknown column(s): amount',
+      ]);
+    });
+
+    it('rejects a longer path that starts with the physical column', async () => {
+      const result = await service.validateWithProposedSource(
+        'conn-1',
+        sale(
+          [
+            { name: 'net_amount', type: 'number', expr },
+            { name: 'tax', type: 'number', expr: 'id * 2' },
+          ],
+          [{ name: 'taxes', expr: 'sum(net.amount.tax)' }],
+        ),
+      );
+
+      expect(result.errors).toEqual(['sales_checked: measure "taxes" references unknown column(s): amount']);
+    });
+
+    it('rejects an expression on the alias when the source does not declare it', async () => {
+      const result = await service.validateWithProposedSource(
+        'conn-1',
+        sale([{ name: 'doubled', type: 'number', expr: 'net_amount * 2' }]),
+      );
+
+      expect(result.errors).toEqual([
+        'sales_checked: computed column "doubled" references unknown column(s): net_amount',
+      ]);
+    });
+
+    it('rejects the alias of the physical column without its expression', async () => {
+      const result = await service.validateWithProposedSource('conn-1', sale([{ name: 'net_amount', type: 'number' }]));
+
+      expect(result.errors).toEqual([
+        'sales_checked: table "main.sales" matched manifest sales, but declared column(s) absent from physical table: ' +
+          `net_amount. Available columns: id, net_amount (expr: ${expr}), 金额_元 (expr: ${quoted('金额', '元')}), ` +
+          `rate_[%] (expr: ${quoted('rate', '[%]')})`,
+      ]);
+    });
   });
 
   it('allows SQL syntax tokens and cast types in physical expression validation', async () => {

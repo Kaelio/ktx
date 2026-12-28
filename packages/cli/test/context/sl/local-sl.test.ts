@@ -219,6 +219,39 @@ describe('local semantic-layer helpers', () => {
     expect(result.errors.join('\n')).toContain('absent from physical table');
   });
 
+  it('validates expressions on a dotted physical column with the quoting of the connection', async () => {
+    project.config.connections.warehouse = { driver: 'mysql' };
+    await project.fileStore.writeFile(
+      'semantic-layer/warehouse/_schema/public.yaml',
+      `tables:
+  sales:
+    table: public.sales
+    columns:
+      - { name: id, type: number }
+      - { name: net.amount, type: number }
+`,
+      'ktx',
+      'ktx@example.com',
+      'Add warehouse manifest',
+    );
+    const source = (column: string) =>
+      ['name: sales_checked', 'table: public.sales', 'grain: [id]', 'columns:', '  - { name: id, type: number }', column].join(
+        '\n',
+      );
+
+    await expect(
+      validateLocalSlSource(source("  - { name: net_amount, type: number, expr: '`net.amount`' }"), {
+        project,
+        connectionId: 'warehouse',
+      }),
+    ).resolves.toMatchObject({ valid: true, errors: [] });
+    const withoutExpr = await validateLocalSlSource(source('  - { name: net_amount, type: number }'), {
+      project,
+      connectionId: 'warehouse',
+    });
+    expect(withoutExpr.errors.join('\n')).toContain('net_amount (expr: `net.amount`)');
+  });
+
   it('lists and reads manifest-backed scan sources as queryable sources', async () => {
     await project.fileStore.writeFile(
       'semantic-layer/warehouse/_schema/public.yaml',

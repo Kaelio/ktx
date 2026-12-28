@@ -15,8 +15,10 @@ import {
   type DisabledJoin,
 } from './join-suppression.js';
 import { sourceDefinitionSchema, sourceOverlaySchema } from './schemas.js';
+import { localConnectionInfoFromConfig } from '../connections/local-warehouse-descriptor.js';
 import {
   composeOverlay,
+  manifestIdentifierQuoterForConnectionType,
   type ManifestTableEntry,
   projectManifestEntry,
   SemanticLayerService,
@@ -213,6 +215,9 @@ async function loadSingleConnectionSources(
   const listed = await project.fileStore.listFiles(dir);
   const paths = listed.files.filter(isSlYamlPath).sort();
   const manifest = new Map<string, { path: string; source: SemanticLayerSource }>();
+  const quoteIdentifier = manifestIdentifierQuoterForConnectionType(
+    localConnectionInfoFromConfig(connectionId, project.config.connections[connectionId])?.connectionType,
+  );
 
   for (const path of paths.filter((file) => file.startsWith(`${schemaDir}/`))) {
     const raw = await project.fileStore.readFile(path);
@@ -226,7 +231,7 @@ async function loadSingleConnectionSources(
       continue;
     }
     for (const [name, entry] of Object.entries(tables)) {
-      manifest.set(name, { path: `${path}#${name}`, source: projectManifestEntry(name, entry) });
+      manifest.set(name, { path: `${path}#${name}`, source: projectManifestEntry(name, entry, quoteIdentifier) });
     }
   }
 
@@ -341,7 +346,9 @@ export async function validateLocalSlSource(
     const errors: string[] = [];
 
     if (options?.project && options.connectionId && 'table' in result && result.table) {
-      const service = new SemanticLayerService(options.project.fileStore, {} as never, {} as never);
+      const { connections } = options.project.config;
+      const catalog = { getConnectionById: async (id: string) => localConnectionInfoFromConfig(id, connections[id]) };
+      const service = new SemanticLayerService(options.project.fileStore, catalog as never, {} as never);
       errors.push(
         ...(await service.validatePhysicalTableReferences(options.connectionId, [result as SemanticLayerSource])),
       );

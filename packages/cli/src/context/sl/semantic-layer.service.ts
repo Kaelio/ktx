@@ -3,6 +3,8 @@ import type { KtxFileStorePort } from '../../context/core/file-store.js';
 import type { KtxLogger } from '../../context/core/config.js';
 import { noopLogger } from '../../context/core/config.js';
 import { dialectForConnectionType } from '../connections/connection-type-dialect.js';
+import { getSqlDialectForDriver, isSqlQueryableDriver } from '../connections/dialects.js';
+import { driverForConnectionType } from '../connections/local-warehouse-descriptor.js';
 import type { TableUsageOutput } from '../ingest/adapters/historic-sql/skill-schemas.js';
 import type { SlConnectionCatalogPort, SlPythonPort } from './ports.js';
 import { normalizeSemanticLayerDescriptions } from './description-normalization.js';
@@ -110,6 +112,20 @@ export class SemanticLayerService {
     private readonly python: SlPythonPort,
     private readonly logger: KtxLogger = noopLogger,
   ) {}
+
+  // An unknown or unresolvable connection projects without a quoter: its
+  // sources stay searchable, and querying it fails earlier at executeQuery.
+  private async manifestQuoterFor(connectionId: string): Promise<ManifestIdentifierQuoter | null> {
+    return manifestIdentifierQuoterForConnectionType(await this.connectionTypeFor(connectionId));
+  }
+
+  private async connectionTypeFor(connectionId: string): Promise<string | undefined> {
+    try {
+      return (await this.connections.getConnectionById(connectionId))?.connectionType;
+    } catch {
+      return undefined;
+    }
+  }
 
   /**
    * Return a clone of this service whose disk reads/writes go through a worktree-scoped
@@ -286,13 +302,14 @@ export class SemanticLayerService {
       return { manifest, files, loadErrors };
     }
 
+    const quoteIdentifier = await this.manifestQuoterFor(connectionId);
     for (const filePath of allFiles.filter((f) => f.startsWith(`${schemaDir}/`))) {
       try {
         const { content } = await this.configService.readFile(filePath);
         const shard = YAML.parse(content) as { tables?: Record<string, ManifestTableEntry> };
         if (shard?.tables) {
           for (const [name, entry] of Object.entries(shard.tables)) {
-            manifest.set(name, projectManifestEntry(name, entry));
+            manifest.set(name, projectManifestEntry(name, entry, quoteIdentifier));
           }
         }
       } catch (e) {
@@ -482,7 +499,7 @@ export class SemanticLayerService {
           const shard = YAML.parse(content) as { tables?: Record<string, ManifestTableEntry> };
           const entry = shard?.tables?.[sourceName];
           if (entry) {
-            return projectManifestEntry(sourceName, entry);
+            return projectManifestEntry(sourceName, entry, await this.manifestQuoterFor(connectionId));
           }
         } catch {
           // skip unparseable shards
@@ -531,7 +548,7 @@ export class SemanticLayerService {
         for (const [name, entry] of Object.entries(shard.tables)) {
           const tablePath = entry.table?.toLowerCase() ?? '';
           if (tablePath === lowered || tablePath.endsWith(dotSuffix)) {
-            return projectManifestEntry(name, entry);
+            return projectManifestEntry(name, entry, await this.manifestQuoterFor(connectionId));
           }
         }
       } catch {
@@ -583,13 +600,34 @@ export class SemanticLayerService {
 
       const manifestSource = manifestMatch.source;
       const manifestColumns = new Map(manifestSource.columns.map((c) => [c.name.toLowerCase(), c.name]));
+      // The table has no column named like the alias of a dotted column, so a source has to give the expr.
+      const connectionType = await this.connectionTypeFor(manifestMatch.connectionId);
+      const dottedColumns = manifestSource.columns.flatMap(({ name, expr }) =>
+        expr ? [{ name, pattern: dottedColumnPattern(expr, connectionType) }] : [],
+      );
+      const aliases = new Set(dottedColumns.map((c) => c.name.toLowerCase()));
+      const isPhysicalColumn = (name: string) =>
+        manifestColumns.has(name.toLowerCase()) && !aliases.has(name.toLowerCase());
       const declaredColumns = source.columns ?? [];
       const declaredByLower = new Map(declaredColumns.map((c) => [c.name.toLowerCase(), c]));
       const validOutputColumns = new Set(
         declaredColumns
-          .filter((c) => c.expr || manifestColumns.has(c.name.toLowerCase()))
+          .filter((c) => c.expr || isPhysicalColumn(c.name))
           .map((c) => c.name.toLowerCase()),
       );
+      // The identifier scan would read `net.amount` as `table.column`, and only knows ASCII names.
+      // The space keeps a subscript apart, because the scan removes the brackets of `net.amount[1]`.
+      const knownColumn = () => `${KNOWN_DOTTED_COLUMN} `;
+      const withKnownDottedColumns = (expr: string, physicalColumnsAreKnown = false) =>
+        dottedColumns.reduce((text, { name, pattern }) => {
+          const isDeclared = validOutputColumns.has(name.toLowerCase());
+          if (isDeclared || physicalColumnsAreKnown) {
+            text = text.replace(pattern, knownColumn);
+          }
+          return isDeclared
+            ? text.replace(columnPattern(escapeRegExp(name), ...quotedSpellings(name)), knownColumn)
+            : text;
+        }, expr);
       const measureNames = new Set((source.measures ?? []).map((m) => m.name.toLowerCase()));
       const manifestLabel =
         manifestMatch.connectionId === connectionId
@@ -597,19 +635,19 @@ export class SemanticLayerService {
           : `${manifestMatch.connectionId}/${manifestSource.name}`;
 
       const absentDeclaredColumns = declaredColumns
-        .filter((c) => !c.expr && !manifestColumns.has(c.name.toLowerCase()))
+        .filter((c) => !c.expr && !isPhysicalColumn(c.name))
         .map((c) => c.name);
       if (absentDeclaredColumns.length > 0) {
         errors.push(
           `${source.name}: table "${source.table}" matched manifest ${manifestLabel}, ` +
             `but declared column(s) absent from physical table: ${absentDeclaredColumns.join(', ')}. ` +
-            `Available columns: ${[...manifestColumns.values()].join(', ')}`,
+            `Available columns: ${manifestSource.columns.map((c) => (c.expr ? `${c.name} (expr: ${c.expr})` : c.name)).join(', ')}`,
         );
       }
 
       const missingGrainColumns = (source.grain ?? []).filter((grain) => {
         const declared = declaredByLower.get(grain.toLowerCase());
-        return !declared || (!declared.expr && !manifestColumns.has(grain.toLowerCase()));
+        return !declared || (!declared.expr && !isPhysicalColumn(grain));
       });
       if (missingGrainColumns.length > 0) {
         errors.push(
@@ -622,10 +660,10 @@ export class SemanticLayerService {
           continue;
         }
         const missing = missingLocalExpressionRefs({
-          expr: column.expr,
+          expr: withKnownDottedColumns(column.expr, true),
           sourceName: source.name,
           sourceNames,
-          validColumns: new Set([...manifestColumns.keys(), ...validOutputColumns]),
+          validColumns: new Set([...[...manifestColumns.keys()].filter(isPhysicalColumn), ...validOutputColumns]),
           validMeasures: new Set(),
         });
         if (missing.length > 0) {
@@ -637,7 +675,7 @@ export class SemanticLayerService {
 
       for (const segment of source.segments ?? []) {
         const missing = missingLocalExpressionRefs({
-          expr: segment.expr,
+          expr: withKnownDottedColumns(segment.expr),
           sourceName: source.name,
           sourceNames,
           validColumns: validOutputColumns,
@@ -652,7 +690,7 @@ export class SemanticLayerService {
 
       for (const measure of source.measures ?? []) {
         const exprMissing = missingLocalExpressionRefs({
-          expr: measure.expr,
+          expr: withKnownDottedColumns(measure.expr),
           sourceName: source.name,
           sourceNames,
           validColumns: validOutputColumns,
@@ -666,7 +704,7 @@ export class SemanticLayerService {
 
         if (measure.filter) {
           const filterMissing = missingLocalExpressionRefs({
-            expr: measure.filter,
+            expr: withKnownDottedColumns(measure.filter),
             sourceName: source.name,
             sourceNames,
             validColumns: validOutputColumns,
@@ -907,8 +945,9 @@ export class SemanticLayerService {
       try {
         const { content } = await this.configService.readFile(filePath);
         const shard = YAML.parse(content) as { tables?: Record<string, ManifestTableEntry> };
+        const quoteIdentifier = await this.manifestQuoterFor(connectionId);
         for (const [name, entry] of Object.entries(shard?.tables ?? {})) {
-          entries.push({ connectionId, source: projectManifestEntry(name, entry) });
+          entries.push({ connectionId, source: projectManifestEntry(name, entry, quoteIdentifier) });
         }
       } catch {
         // skip unparseable shards
@@ -1119,19 +1158,83 @@ export interface ManifestTableEntry {
   usage?: TableUsageOutput;
 }
 
-export function projectManifestEntry(name: string, entry: ManifestTableEntry): SemanticLayerSource {
+export type ManifestIdentifierQuoter = (identifier: string) => string;
+
+/**
+ * Quotes a physical column reference in the dialect the Python planner parses
+ * `expr` with. Null for non-SQL connections, which are never SQL-queried.
+ */
+export function manifestIdentifierQuoterForConnectionType(
+  connectionType: string | undefined,
+): ManifestIdentifierQuoter | null {
+  const driver = driverForConnectionType(connectionType);
+  if (!driver || !isSqlQueryableDriver(driver)) {
+    return null;
+  }
+  const dialect = getSqlDialectForDriver(driver);
+  if (driver === 'bigquery') {
+    // BigQuery column names cannot contain '.', so a dotted name is a path into a STRUCT.
+    return (path) =>
+      path
+        .split('.')
+        .map((field) => dialect.quoteIdentifier(field))
+        .join('.');
+  }
+  return (identifier) => dialect.quoteIdentifier(identifier);
+}
+
+// A physical column name may contain '.', but the contract reads a dot in `name`
+// as a table qualification (#337), so dotted names get a deterministic '_' alias.
+// Aliases are unique ignoring case, because overlays look columns up that way.
+function manifestColumnRenames(physicalNames: readonly string[]): Map<string, string> {
+  const renames = new Map<string, string>();
+  const taken = new Set(physicalNames.filter((name) => !name.includes('.')).map((name) => name.toLowerCase()));
+  for (const name of physicalNames) {
+    if (!name.includes('.') || renames.has(name)) {
+      continue;
+    }
+    const base = name.replace(/\./g, '_');
+    let candidate = base;
+    for (let suffix = 2; taken.has(candidate.toLowerCase()); suffix += 1) {
+      candidate = `${base}_${suffix}`;
+    }
+    taken.add(candidate.toLowerCase());
+    renames.set(name, candidate);
+  }
+  return renames;
+}
+
+// In a join condition the engine reads `orders.account.id` as column `id`. A join on
+// a dotted column is left out, because it would match the wrong rows without an error.
+function joinsOnDottedColumn(join: { to: string; on: string }, sourceName: string): boolean {
+  const sides = join.on.trim().split(/\s+and\s+|\s*=\s*/i);
+  return sides.some((side) => {
+    const columns = [sourceName, join.to]
+      .filter((table) => side.startsWith(`${table}.`))
+      .map((table) => side.slice(table.length + 1));
+    return columns.length > 0 && columns.every((column) => column.includes('.'));
+  });
+}
+
+export function projectManifestEntry(
+  name: string,
+  entry: ManifestTableEntry,
+  quoteIdentifier: ManifestIdentifierQuoter | null,
+): SemanticLayerSource {
+  const renames = manifestColumnRenames(entry.columns.map((c) => c.name));
   const columns = entry.columns.map((c) => ({
-    name: c.name,
+    name: renames.get(c.name) ?? c.name,
     type: c.type,
     role: c.type === 'time' ? 'time' : undefined,
     descriptions: c.descriptions,
     constraints: c.constraints,
     enum_values: c.enum_values,
     tests: c.tests,
+    ...(renames.has(c.name) && quoteIdentifier ? { expr: quoteIdentifier(c.name) } : {}),
   }));
 
-  const pkColumns = entry.columns.filter((c) => c.pk).map((c) => c.name);
-  const grain = pkColumns.length > 0 ? pkColumns : entry.columns.map((c) => c.name);
+  const pkColumns = entry.columns.filter((c) => c.pk).map((c) => renames.get(c.name) ?? c.name);
+  const grain = pkColumns.length > 0 ? pkColumns : columns.map((c) => c.name);
 
   // Table-level dbt config from manifest shards is surfaced on the source for search / tools.
   const source: SemanticLayerSource = {
@@ -1140,7 +1243,9 @@ export function projectManifestEntry(name: string, entry: ManifestTableEntry): S
     descriptions: entry.descriptions,
     grain,
     columns,
-    joins: (entry.joins ?? []).map((j) => ({ to: j.to, on: j.on, relationship: j.relationship })),
+    joins: (entry.joins ?? [])
+      .filter((j) => !joinsOnDottedColumn(j, name))
+      .map((j) => ({ to: j.to, on: j.on, relationship: j.relationship })),
     measures: [],
     ...(entry.tags?.dbt?.length ? { tags: entry.tags } : {}),
     ...(entry.freshness?.dbt ? { freshness: entry.freshness } : {}),
@@ -1249,6 +1354,43 @@ function normalizeSqlExpressionForIdentifierScan(expr: string): string {
     .replace(/::\s*[A-Za-z_][\w$]*(?:\s*\([^)]*\))?/g, ' ');
 }
 
+// Stands for a dotted column that an expression may use.
+const KNOWN_DOTTED_COLUMN = 'dotted$column';
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function quotedSpellings(name: string): string[] {
+  const text = escapeRegExp(name);
+  return [`"${text}"`, `\`${text}\``, `\\[${text}\\]`];
+}
+
+/** Matches a column in any of the given spellings, unless it is part of a longer name or path. */
+function columnPattern(...spellings: string[]): RegExp {
+  return new RegExp(
+    `(?<![\\p{L}\\p{N}_$"\`])(?:${spellings.join('|')})(?![\\p{L}\\p{N}_$"\`]|\\s*\\.)`,
+    'giu',
+  );
+}
+
+/**
+ * Matches a dotted physical column, given as quoted in the manifest, in the spellings that its warehouse reads as
+ * that column: the whole name in quotes, a path of names on BigQuery, and either on ClickHouse.
+ */
+function dottedColumnPattern(expr: string, connectionType: string | undefined): RegExp {
+  const name = expr.slice(1, -1);
+  const path = name
+    .split(/`?\.`?/)
+    .map((part) => `(?:${[escapeRegExp(part), ...quotedSpellings(part)].join('|')})`)
+    .join('\\s*\\.\\s*');
+  const driver = driverForConnectionType(connectionType);
+  return columnPattern(
+    ...(driver === 'bigquery' ? [] : quotedSpellings(name)),
+    ...(driver === 'bigquery' || driver === 'clickhouse' ? [path] : []),
+  );
+}
+
 function extractSqlIdentifierRefs(expr: string): Array<{ qualifier?: string; name: string }> {
   const normalized = normalizeSqlExpressionForIdentifierScan(expr);
   const refs = new Map<string, { qualifier?: string; name: string }>();
@@ -1301,7 +1443,7 @@ function missingLocalExpressionRefs(input: {
       continue;
     }
     const name = ref.name.toLowerCase();
-    if (!input.validColumns.has(name) && !input.validMeasures.has(name)) {
+    if (name !== KNOWN_DOTTED_COLUMN && !input.validColumns.has(name) && !input.validMeasures.has(name)) {
       missing.add(ref.name);
     }
   }
