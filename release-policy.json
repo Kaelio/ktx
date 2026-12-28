@@ -19,7 +19,7 @@
   },
   "publishedPackageSmoke": {
     "packageName": "@kaelio/ktx",
-    "version": "0.18.0",
+    "version": "0.18.1",
     "registry": null
   },
   "runtimeInstaller": {
