@@ -32,6 +32,7 @@ describe('standalone ktx CI workflow', () => {
       'name: Python checks',
       'artifact-checks:',
       'name: Artifact checks',
+      'name: Windows artifact checks',
       'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
       'pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115',
       'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce',

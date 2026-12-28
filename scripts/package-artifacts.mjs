@@ -477,6 +477,8 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url);
+// Covers the first managed runtime install, which downloads Python packages.
+const COMMAND_TIMEOUT_MS = 300_000;
 
 function pnpmCommand(args) {
   if (process.platform === 'win32') {
@@ -491,14 +493,14 @@ async function run(command, args, options = {}) {
     const result = await execFileAsync(command, args, {
       cwd: options.cwd,
       encoding: 'utf8',
-      timeout: 30_000,
+      timeout: COMMAND_TIMEOUT_MS,
     });
     return { code: 0, stdout: result.stdout, stderr: result.stderr };
   } catch (error) {
     return {
       code: typeof error.code === 'number' ? error.code : 1,
       stdout: error.stdout ?? '',
-      stderr: error.stderr ?? error.message,
+      stderr: (error.stderr ?? error.message) + (error.killed ? '\\nTimed out after ' + COMMAND_TIMEOUT_MS + ' ms' : ''),
     };
   }
 }
@@ -896,6 +898,8 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
+// Covers the first managed runtime install, which downloads Python packages.
+const COMMAND_TIMEOUT_MS = 300_000;
 
 function pnpmCommand(args) {
   if (process.platform === 'win32') {
@@ -911,14 +915,14 @@ async function run(command, args, options = {}) {
       cwd: options.cwd,
       env: options.env ?? process.env,
       encoding: 'utf8',
-      timeout: 45_000,
+      timeout: COMMAND_TIMEOUT_MS,
     });
     return { code: 0, stdout: result.stdout, stderr: result.stderr };
   } catch (error) {
     return {
       code: typeof error.code === 'number' ? error.code : 1,
       stdout: error.stdout ?? '',
-      stderr: error.stderr ?? error.message,
+      stderr: (error.stderr ?? error.message) + (error.killed ? '\\nTimed out after ' + COMMAND_TIMEOUT_MS + ' ms' : ''),
     };
   }
 }
