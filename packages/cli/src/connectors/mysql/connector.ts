@@ -59,6 +59,7 @@ export interface KtxMysqlPoolConfig {
   waitForConnections: true;
   supportBigNumbers: true;
   bigNumberStrings: false;
+  dateStrings: true;
   allowPublicKeyRetrieval: true;
   ssl?: { rejectUnauthorized: boolean };
 }
@@ -393,6 +394,9 @@ export function mysqlConnectionPoolConfigFromConfig(input: {
     // values as exact strings, matching the DuckDB connector's jsonSafeBigint behavior.
     supportBigNumbers: true,
     bigNumberStrings: false,
+    // mysql2 parses DATE, DATETIME and TIMESTAMP into a JS Date in the machine's local zone, so
+    // east of UTC 2026-01-15 serializes as 2026-01-14T18:30:00.000Z. Keep the text MySQL sends.
+    dateStrings: true,
     // Without TLS, mysql2 refuses MySQL 8's default caching_sha2_password login unless this is set.
     allowPublicKeyRetrieval: true,
     ...(ssl ? { ssl: { rejectUnauthorized: ssl.rejectUnauthorized ?? false } } : {}),
