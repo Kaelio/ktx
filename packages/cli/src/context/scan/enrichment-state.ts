@@ -97,6 +97,8 @@ export interface KtxRelationshipsStageHashInput {
   snapshot: KtxSchemaSnapshot;
   relationshipSettings: KtxScanRelationshipConfig;
   llmIdentity: KtxScanLlmIdentity;
+  /** The join rules ship with ktx, so joins stored by another version are detected again. */
+  cliVersion: string;
 }
 
 /**
@@ -139,6 +141,7 @@ export function computeKtxRelationshipsStageHash(input: KtxRelationshipsStageHas
     snapshot: stableSnapshotHashContent(input.snapshot),
     relationshipSettings: input.relationshipSettings,
     llmIdentity: input.llmIdentity,
+    cliVersion: input.cliVersion,
   });
 }
 
