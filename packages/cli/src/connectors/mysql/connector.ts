@@ -1,4 +1,5 @@
 import mysql, { type FieldPacket, type Pool, type RowDataPacket } from 'mysql2/promise';
+import { KtxQueryError } from '../../errors.js';
 import { getSqlDialectForDriver } from '../../context/connections/dialects.js';
 import { resolveQueryDeadlineMs, queryDeadlineExceededError } from '../../context/connections/query-deadline.js';
 import { resolveStringReference } from '../shared/string-reference.js';
@@ -292,6 +293,13 @@ const TIMEOUT_ERRNOS: readonly unknown[] = [3024, 1969];
 
 function isMysqlTimeoutError(error: unknown): boolean {
   return error !== null && typeof error === 'object' && TIMEOUT_ERRNOS.includes((error as { errno?: unknown }).errno);
+}
+
+// The server attaches a SQLSTATE to every error it returns; a dropped connection has none, and class
+// 08 is a connection the server closed.
+function isMysqlRejectedQuery(error: unknown): error is Error & { sqlState: string } {
+  const sqlState = error instanceof Error ? (error as { sqlState?: unknown }).sqlState : undefined;
+  return typeof sqlState === 'string' && !sqlState.startsWith('08');
 }
 
 function pushConstraintWarnings(
@@ -798,6 +806,9 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
     } catch (error) {
       if (isMysqlTimeoutError(error)) {
         throw queryDeadlineExceededError(this.deadlineMs, { cause: error });
+      }
+      if (isMysqlRejectedQuery(error)) {
+        throw new KtxQueryError(error.message, { cause: error });
       }
       throw error;
     } finally {

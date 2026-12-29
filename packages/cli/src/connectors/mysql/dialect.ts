@@ -146,7 +146,7 @@ export class KtxMysqlDialect implements KtxSqlDialect {
   }
 
   getSampleValueAggregation(innerSql: string): string {
-    return `(SELECT GROUP_CONCAT(CAST(value AS CHAR) SEPARATOR CHAR(31)) FROM (${innerSql}) AS relationship_profile_values)`;
+    return `(SELECT GROUP_CONCAT(CAST(value AS CHAR) SEPARATOR 0x1F) FROM (${innerSql}) AS relationship_profile_values)`;
   }
 
   generateCardinalitySampleQuery(tableName: string, columnName: string, sampleSize: number): string {
