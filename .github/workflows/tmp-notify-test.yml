@@ -1,0 +1,16 @@
+name: Notify test
+on:
+  push:
+    branches: [claude/project-thread-thz778]
+permissions:
+  pull-requests: write
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/439/comments" -f body="Activity test 1" --jq .id)
+          sleep 20
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -f body="Activity test 2" --jq .id
