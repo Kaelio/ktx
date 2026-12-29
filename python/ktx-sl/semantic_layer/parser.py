@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
+from sqlglot.tokens import TokenType
 
 from semantic_layer.models import SemanticQuery, SourceDefinition
 from semantic_layer.reserved_words import reserved_words
@@ -149,11 +150,6 @@ _QUOTED_TSQL_RE = re.compile(rf"{_QUOTED_RE.pattern}|\[[^\]]*\]", re.DOTALL)
 # A name that SQL reads as one identifier without quotes, unless it is reserved
 _PLAIN_NAME = r"[^\W\d][\w$]*"
 
-_PATH_PART_RE = re.compile(rf'"[^"]*"|`[^`]*`|\[[^\]]*\]|{_PLAIN_NAME}')
-_TABLE_PATH_RE = re.compile(
-    rf"(?:{_PATH_PART_RE.pattern})(?:\.(?:{_PATH_PART_RE.pattern})?)*"
-)
-
 
 @dataclass
 class ParsedExpression:
@@ -230,19 +226,38 @@ def quote_path(path: str, dialect: str) -> str:
     A word that only other databases reserve, such as `Index` on Postgres, stays as
     written when quotes would make it another table.
     """
-    if not _TABLE_PATH_RE.fullmatch(path):
+    try:
+        tokens = Dialect.get_or_raise(dialect).tokenize(path)
+    except sqlglot.errors.TokenError:
+        return path
+    separators = (TokenType.DOT, TokenType.DASH)
+    is_name = [t.token_type not in separators for t in tokens]
+    unread = any(
+        name
+        and token.token_type != TokenType.IDENTIFIER
+        and not is_plain_name(token.text)
+        for name, token in zip(is_name, tokens)
+    )
+    if unread or any(a and b for a, b in zip(is_name, is_name[1:])):
         return path
 
-    def _quote(m: re.Match[str]) -> str:
-        name = m.group(0)
-        if not is_plain_name(name) or not needs_quotes(name, dialect):
+    def _quote(name: str) -> str:
+        if not needs_quotes(name, dialect):
             return name
         reserved = name.lower() in reserved_words(dialect)
         if not reserved and _quoting_changes_name(name, dialect):
             return name
         return _quoted(name, dialect)
 
-    return _PATH_PART_RE.sub(_quote, path)
+    parts, end = [], 0
+    for before, token, after in zip([None, *tokens], tokens, [*tokens[1:], None]):
+        # BigQuery reads the project in `my-order.shop.notes` as one name.
+        dashed = any(t and t.token_type == TokenType.DASH for t in (before, after))
+        if dashed or token.token_type in (*separators, TokenType.IDENTIFIER):
+            continue
+        parts += [path[end : token.start], _quote(token.text)]
+        end = token.end + 1
+    return "".join([*parts, path[end:]])
 
 
 def to_alias(name: str) -> str:
