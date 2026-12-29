@@ -1,0 +1,23 @@
+name: Notify test
+on:
+  push:
+    branches: [claude/project-thread-thz778]
+permissions: {}
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    env:
+      FIRE_URL: ${{ secrets.ACTIVITY_FIRE_URL }}
+      FIRE_TOKEN: ${{ secrets.ACTIVITY_FIRE_TOKEN }}
+      EVENT: test
+      ACTION: created
+      NUMBER: 439
+    steps:
+      - name: Send the event
+        run: |
+          jq -n '{text: "GitHub event: \(env.EVENT) \(env.ACTION) \(env.NUMBER)"}' |
+            curl --silent --show-error --fail --retry 3 --max-time 30 \
+              --header "Authorization: Bearer $FIRE_TOKEN" \
+              --header "anthropic-version: 2026-10-21" \
+              --header "Content-Type: application/json" \
+              --data @- "$FIRE_URL" >/dev/null
