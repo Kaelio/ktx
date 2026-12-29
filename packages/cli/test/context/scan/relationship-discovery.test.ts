@@ -339,6 +339,38 @@ describe('production relationship discovery', () => {
     });
   });
 
+  it('warns about a table that cannot be profiled and still finds the other joins', async () => {
+    executor = new InMemorySqliteExecutor();
+    // refunds is in the snapshot but not in the database, so its profile query fails.
+    executor.db.exec(`
+      CREATE TABLE accounts (id INTEGER NOT NULL, name TEXT NOT NULL);
+      CREATE TABLE orders (id INTEGER NOT NULL, account_id INTEGER NOT NULL);
+      INSERT INTO accounts (id, name) VALUES (1, 'Acme'), (2, 'Globex');
+      INSERT INTO orders (id, account_id) VALUES (10, 1), (11, 1), (12, 2);
+    `);
+    const { tables, ...rest } = snapshot();
+    const refunds = { ...tables[1]!, name: 'refunds' };
+
+    const result = await discoverKtxRelationships({
+      connectionId: 'warehouse',
+      dialect: getSqlDialectForDriver('sqlite'),
+      connector: connector(executor),
+      schema: snapshotToKtxEnrichedSchema({ ...rest, tables: [...tables, refunds] }),
+      context: { runId: 'relationship-run-unprofiled-table' },
+      settings: relationshipSettings(),
+    });
+
+    expect(result.warnings).toEqual([
+      {
+        code: 'statistics_failed',
+        message: 'Could not profile this table, so its joins may be missing: no such table: refunds',
+        table: 'refunds',
+        recoverable: true,
+      },
+    ]);
+    expect(result.relationships.accepted).toBe(1);
+  });
+
   it('emits per-table profiling and per-candidate validation progress', async () => {
     executor = new InMemorySqliteExecutor();
     executor.db.exec(`

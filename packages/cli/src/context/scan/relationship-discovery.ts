@@ -253,6 +253,16 @@ export async function discoverKtxRelationships(
     budget,
     ...(input.progress ? { progress: input.progress } : {}),
   });
+  for (const { table, error } of profile.tables) {
+    if (error !== undefined) {
+      warnings.push({
+        code: 'statistics_failed',
+        message: `Could not profile this table, so its joins may be missing: ${error}`,
+        table: table.name,
+        recoverable: true,
+      });
+    }
+  }
   const deterministicCandidates: KtxRelationshipDiscoveryCandidate[] = generateKtxRelationshipDiscoveryCandidates(
     input.schema,
     {

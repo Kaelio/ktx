@@ -674,4 +674,40 @@ describe('KtxMysqlScanConnector', () => {
     await expect(execution).rejects.toThrow('query exceeded 5s');
     expect(issued.filter(({ sql }) => sql.startsWith('SET SESSION'))).toEqual([deadline]);
   });
+
+  it.each([
+    { reason: 'a query the server rejects', fields: { errno: 1267, sqlState: 'HY000' }, rejected: true },
+    { reason: 'a server shutdown', fields: { errno: 1053, sqlState: '08S01' }, rejected: false },
+    { reason: 'a lost connection', fields: { code: 'PROTOCOL_CONNECTION_LOST' }, rejected: false },
+  ])('reports $reason as KtxQueryError: $rejected', async ({ fields, rejected }) => {
+    const driverError = Object.assign(new Error('driver message'), fields);
+    const connector = new KtxMysqlScanConnector({
+      connectionId: 'warehouse',
+      connection: { driver: 'mysql', host: 'db.example.test', database: 'analytics', username: 'reader' },
+      poolFactory: {
+        createPool: () => ({
+          getConnection: async () => ({
+            query: async (sql: string) => {
+              if (sql === 'SELECT VERSION() AS version') {
+                return mysqlResult([{ version: '8.4.7' }], [{ name: 'version' }]);
+              }
+              if (sql.startsWith('SET SESSION')) {
+                return mysqlResult([], []);
+              }
+              throw driverError;
+            },
+            release: () => undefined,
+          }),
+          end: async () => undefined,
+        }),
+      },
+    });
+
+    const error = await connector
+      .executeReadOnly({ connectionId: 'warehouse', sql: 'select 1' }, { runId: 'scan-run-1' })
+      .catch((caught: unknown) => caught);
+
+    expect(error instanceof KtxQueryError).toBe(rejected);
+    expect(error).toMatchObject({ message: 'driver message' });
+  });
 });

@@ -34,6 +34,7 @@ export interface KtxRelationshipColumnProfile {
 export interface KtxRelationshipTableProfile {
   table: KtxTableRef;
   rowCount: number;
+  error?: string;
 }
 
 export interface KtxRelationshipProfileArtifact {
@@ -387,11 +388,11 @@ export async function profileKtxRelationshipSchema(
         });
         return { tableProfile };
       } catch (error) {
-        const failureWarning = `profile_failed:${table.ref.name}:${error instanceof Error ? error.message : String(error)}`;
+        const message = error instanceof Error ? error.message : String(error);
         const cachedFailure = {
-          table: { table: table.ref, rowCount: 0 },
+          table: { table: table.ref, rowCount: 0, error: message },
           columns: {},
-          warnings: [failureWarning],
+          warnings: [`profile_failed:${table.ref.name}:${message}`],
         };
         input.cache?.tableProfiles.set(cacheKey, cachedFailure);
         return { cached: cachedFailure, queryCount: 0 };
