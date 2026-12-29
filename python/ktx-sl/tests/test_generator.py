@@ -830,6 +830,68 @@ class TestOrderBySupported:
         assert "DESC" in sql.upper()
         assert_valid_sql(sql)
 
+    @pytest.mark.parametrize(
+        ("dialect", "ascending", "descending"),
+        [
+            ("postgres", "total_amount NULLS LAST", "DESC NULLS LAST"),
+            ("snowflake", "total_amount", "DESC NULLS LAST"),
+            ("bigquery", "total_amount NULLS LAST", "DESC"),
+            ("mysql", "CASE WHEN {expr} IS NULL THEN 1 ELSE 0 END, {expr}", "DESC"),
+            ("sqlite", "total_amount NULLS LAST", "DESC"),
+            ("tsql", "CASE WHEN {expr} IS NULL THEN 1 ELSE 0 END, {expr}", "DESC"),
+            ("duckdb", "total_amount", "DESC"),
+            ("clickhouse", "total_amount", "DESC"),
+            ("athena", "total_amount", "DESC"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("measures", "expr"),
+        [
+            (["orders.total_amount"], "SUM(orders.amount)"),
+            (
+                ["orders.total_amount", "count(customers.id)"],
+                "merged_facts.total_amount",
+            ),
+        ],
+        ids=["one_fact", "two_facts"],
+    )
+    def test_order_by_measure_puts_groups_without_data_last(
+        self, measures, expr, dialect, ascending, descending
+    ):
+        engine = SemanticEngine(SOURCES_DIR, dialect=dialect)
+        for direction, expected in (
+            ("asc", ascending.format(expr=expr)),
+            ("desc", f"total_amount {descending}"),
+        ):
+            sql = engine.query(
+                {
+                    "measures": measures,
+                    "dimensions": ["customers.segment"],
+                    "order_by": [
+                        {"field": "orders.total_amount", "direction": direction},
+                        "customers.segment",
+                    ],
+                }
+            ).sql
+            order_by = " ".join(sql.split("ORDER BY")[-1].split())
+            assert order_by.startswith(f"{expected}, segment")
+
+    @pytest.mark.parametrize("dialect", ["mysql", "tsql"])
+    @pytest.mark.parametrize("measures", [[], ["orders.total_amount"]])
+    def test_ascending_dimension_is_ordered_by_its_alias(self, measures, dialect):
+        """MySQL rejects a CASE on a month, and SQL Server rejects it with DISTINCT."""
+        engine = SemanticEngine(SOURCES_DIR, dialect=dialect)
+        sql = engine.query(
+            {
+                "measures": measures,
+                "dimensions": [{"field": "orders.created_at", "granularity": "month"}],
+                "order_by": ["orders.created_at"],
+            }
+        ).sql
+        order_by = " ".join(sql.split("ORDER BY")[-1].split())
+        assert order_by.startswith("created_at_month")
+        assert "CASE" not in order_by
+
     def test_default_order_by_when_not_specified(self):
         engine = SemanticEngine(SOURCES_DIR, dialect="postgres")
         result = engine.query(
