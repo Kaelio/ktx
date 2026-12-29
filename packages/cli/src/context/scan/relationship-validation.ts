@@ -130,13 +130,14 @@ function buildCoverageSql(input: {
     'WITH child_values AS (',
     `SELECT DISTINCT${top ? ` ${top}` : ''} ${childColumn} AS value FROM ${childTable} WHERE ${childColumn} IS NOT NULL${limit}`,
     '), parent_values AS (',
-    `SELECT DISTINCT ${parentColumn} AS value FROM ${parentTable} WHERE ${parentColumn} IS NOT NULL`,
+    `SELECT DISTINCT ${parentColumn} AS value, 1 AS matched FROM ${parentTable} WHERE ${parentColumn} IS NOT NULL`,
     ')',
     'SELECT',
     '(SELECT COUNT(*) FROM child_values) AS child_distinct,',
     '(SELECT COUNT(*) FROM parent_values) AS parent_distinct,',
-    'SUM(CASE WHEN parent_values.value IS NOT NULL THEN 1 ELSE 0 END) AS overlap,',
-    'SUM(CASE WHEN parent_values.value IS NULL THEN 1 ELSE 0 END) AS violation_count',
+    // ClickHouse fills unmatched rows with defaults instead of NULL, so a marker tells them apart.
+    'SUM(CASE WHEN parent_values.matched = 1 THEN 1 ELSE 0 END) AS overlap,',
+    'SUM(CASE WHEN parent_values.matched = 1 THEN 0 ELSE 1 END) AS violation_count',
     'FROM child_values',
     'LEFT JOIN parent_values ON child_values.value = parent_values.value',
   ].join(' ');
