@@ -27,7 +27,7 @@ import {
   type KtxTableSampleInput,
   type KtxTableSampleResult,
 } from '../../context/scan/types.js';
-import { Pool } from 'pg';
+import { Pool, types as pgTypes, type CustomTypesConfig } from 'pg';
 
 const PG_OID_TYPE_MAP: Record<number, string> = {
   16: 'boolean',
@@ -48,6 +48,22 @@ const PG_OID_TYPE_MAP: Record<number, string> = {
   1009: 'text[]',
   1007: 'integer[]',
   1016: 'bigint[]',
+};
+
+// pg turns these types into a JS Date in the machine's local zone, so east of UTC 2026-01-15
+// serializes as 2026-01-14T18:30:00.000Z. Keep the text Postgres sends. timestamptz is not here:
+// it carries its offset, so pg reads the right instant.
+const PG_TEXT_OID = 25;
+const PG_TEXT_ARRAY_OID = 1009;
+const ZONELESS_TYPE_PARSER_OIDS = new Map<number, number>([
+  [1082, PG_TEXT_OID], // date
+  [1114, PG_TEXT_OID], // timestamp
+  [1182, PG_TEXT_ARRAY_OID], // date[]
+  [1115, PG_TEXT_ARRAY_OID], // timestamp[]
+]);
+
+const POSTGRES_RESULT_TYPES: CustomTypesConfig = {
+  getTypeParser: (oid, format) => pgTypes.getTypeParser(ZONELESS_TYPE_PARSER_OIDS.get(oid) ?? oid, format),
 };
 
 export interface KtxPostgresConnectionConfig {
@@ -206,7 +222,7 @@ interface PostgresStatsRow {
 
 class DefaultPostgresPoolFactory implements KtxPostgresPoolFactory {
   createPool(config: KtxPostgresPoolConfig): KtxPostgresPool {
-    return new Pool(config);
+    return new Pool({ ...config, types: POSTGRES_RESULT_TYPES });
   }
 }
 
