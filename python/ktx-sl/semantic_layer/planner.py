@@ -229,7 +229,7 @@ class QueryPlanner:
             candidate_sources.update(self.parser.extract_source_refs(d.field))
 
         for m in raw:
-            candidate_sources.update(self._extract_sources_from_raw_measure(m, named))
+            candidate_sources.update(self._extract_sources_from_raw_measure(m))
 
         for f in filters or ():
             if f and f.strip():
@@ -245,9 +245,11 @@ class QueryPlanner:
                     )
                 )
             elif isinstance(m, dict):
+                expr = m.get("expr", "")
                 measures.append(
-                    self._resolve_measure_dict(
-                        m,
+                    self._resolve_measure_expr(
+                        expr,
+                        m.get("name", expr),
                         named,
                         predefined_names,
                         candidate_sources=candidate_sources,
@@ -277,7 +279,7 @@ class QueryPlanner:
         composed = [m for m in measures if m.provenance is Provenance.COMPOSED]
         if not composed:
             return
-        rejected = ", ".join(f"'{m.expr}'" for m in composed)
+        rejected = ", ".join(f"'{m.original_expr or m.expr}'" for m in composed)
         raise ValueError(
             f"Only predefined semantic-layer measures can be queried on this "
             f"connection (query_policy: semantic-layer-only); composed measure "
@@ -319,18 +321,16 @@ class QueryPlanner:
         refs: list[tuple[str, str]] = []
         query_names: set[str] = set()
         for item in raw:
-            if isinstance(item, str):
-                ref = self._match_predefined_ref(item)
-                if ref is None and item.strip().isidentifier():
-                    try:
-                        ref = self._resolve_unqualified_measure(item.strip())
-                    except ValueError:
-                        pass  # ambiguous — caught later during resolution
-                if ref:
-                    refs.append(ref)
-            elif isinstance(item, dict):
+            expr = item
+            if isinstance(item, dict):
+                expr = item.get("expr", "")
                 query_names.add(item.get("name", ""))
-                refs.extend(sorted(self._extract_predefined_refs(item.get("expr", ""))))
+            elif ref := self._match_predefined_ref(item):
+                refs.append(ref)
+                continue
+            else:
+                query_names.add(self._auto_measure_name(item))
+            refs.extend(sorted(self._extract_predefined_refs(expr)))
 
         # Grows while it is read, to reach the dependencies of dependencies.
         needed = list(dict.fromkeys(refs))
@@ -340,12 +340,11 @@ class QueryPlanner:
                 (source_name, d) for d in deps if (source_name, d) not in needed
             )
 
-        ref_counts = Counter(name for _, name in refs)
         source_counts = Counter(name for _, name in needed)
         names: dict[tuple[str, str], str] = {}
         for source_name, measure_name in needed:
             name = measure_name
-            if ref_counts[name] > 1 or source_counts[name] > 1 or name in query_names:
+            if source_counts[name] > 1 or name in query_names:
                 name = self._qualified_measure_name(source_name, measure_name)
             while name in query_names:
                 name = f"{name}_1"
@@ -359,43 +358,76 @@ class QueryPlanner:
         source = self.sources[self.graph.alias_map.get(source_name, source_name)]
         mdef = next(md for md in source.measures if md.name == measure_name)
         others = {md.name for md in source.measures} - {measure_name}
-        parsed = self.parser.parse(mdef.expr, known_measure_names=others)
+        expr = self._qualify_aggregated_columns(
+            mdef.expr, source_name, {c.name for c in source.columns}
+        )
+        mdef = mdef.model_copy(update={"expr": expr})
+        parsed = self.parser.parse(expr, known_measure_names=others)
         return mdef, sorted(parsed.depends_on_measures)
 
-    def _extract_predefined_refs(self, expr: str) -> list[tuple[str, str]]:
-        refs: list[tuple[str, str]] = []
-        parsed = self.parser.parse(expr)
-        for ref in parsed.column_refs:
-            parts = ref.split(".", 1)
-            if len(parts) != 2:
+    def _qualify_aggregated_columns(
+        self, expr: str, source_name: str, column_names: set[str]
+    ) -> str:
+        """Tell the column in `avg(amount)` from a measure that is also named `amount`."""
+        tree = parse_predicate(expr, self.dialect)
+        columns = [
+            column
+            for aggregate in outermost_aggregates(tree)
+            for column in aggregate.find_all(exp.Column)
+            if not column.table and column.name in column_names
+        ]
+        for column in columns:
+            column.set("table", exp.to_identifier(source_name))
+        return tree.sql(dialect=self.dialect) if columns else expr
+
+    def _predefined_ref(self, column: exp.Expression) -> tuple[str, str] | None:
+        """The (source, measure) that a column node names, if it names one."""
+        if not isinstance(column, exp.Column):
+            return None
+        source = self.sources.get(self.graph.alias_map.get(column.table, column.table))
+        if source and any(md.name == column.name for md in source.measures):
+            return column.table, column.name
+        return None
+
+    def _extract_predefined_refs(self, expr: str) -> set[tuple[str, str]]:
+        if not expr.strip():
+            return set()
+        tree = parse_predicate(expr, self.dialect)
+        return {ref for _, ref in self._predefined_ref_nodes(tree)}
+
+    def _predefined_ref_nodes(
+        self, tree: exp.Expression
+    ) -> list[tuple[exp.Column, tuple[str, str]]]:
+        """The predefined measures `tree` reads, with their nodes.
+
+        `sum(orders.revenue)` reads the column if there is one with that name.
+        """
+        in_aggregates = {
+            id(column)
+            for aggregate in outermost_aggregates(tree)
+            for column in aggregate.find_all(exp.Column)
+        }
+        nodes = []
+        for column in tree.find_all(exp.Column):
+            ref = self._predefined_ref(column)
+            if ref is None:
                 continue
-            src_name, measure_name = parts
-            actual_src_name = self.graph.alias_map.get(src_name, src_name)
-            src = self.sources.get(actual_src_name)
-            if not src:
-                continue
-            if any(md.name == measure_name for md in src.measures) and not any(
-                c.name == measure_name for c in src.columns
+            source = self.sources[self.graph.alias_map.get(ref[0], ref[0])]
+            if id(column) in in_aggregates and any(
+                c.name == column.name for c in source.columns
             ):
-                refs.append((src_name, measure_name))
-        return refs
+                continue
+            nodes.append((column, ref))
+        return nodes
 
     def _match_predefined_ref(self, expr: str) -> tuple[str, str] | None:
-        parsed = self.parser.parse(expr)
-        if parsed.is_aggregate or len(parsed.column_refs) != 1:
+        """The measure that `expr` names, if it is only a name and no calculation."""
+        if not expr.strip():
             return None
-        ref = next(iter(parsed.column_refs))
-        parts = ref.split(".", 1)
-        if len(parts) != 2:
-            return None
-        source_name, measure_name = parts
-        actual_source_name = self.graph.alias_map.get(source_name, source_name)
-        source = self.sources.get(actual_source_name)
-        if not source:
-            return None
-        if any(md.name == measure_name for md in source.measures):
-            return source_name, measure_name
-        return None
+        column = parse_predicate(expr, self.dialect).unnest()
+        if isinstance(column, exp.Column) and not column.table:
+            return self._resolve_unqualified_measure(column.name)
+        return self._predefined_ref(column)
 
     def _resolve_unqualified_measure(self, bare_name: str) -> tuple[str, str] | None:
         """Find a unique predefined measure matching a bare (unqualified) name.
@@ -440,7 +472,8 @@ class QueryPlanner:
         The source name tells most of them apart. `a * b` and `a + b` on one source
         get the same generated name, so the second one also gets a number.
         """
-        name_counts = Counter(m.name for m in measures)
+        distinct = {(m.name, m.expr, m.filter) for m in measures}
+        name_counts = Counter(name for name, _, _ in distinct)
         colliding = {name for name, count in name_counts.items() if count > 1}
         if not colliding:
             return measures
@@ -472,34 +505,29 @@ class QueryPlanner:
         taken = {column.name for column in self._build_columns(measures, dimensions)}
         result: list[ResolvedMeasure] = []
         for m in measures:
-            if m.is_derived:
-                result.append(m)
-                continue
             tree = parse_predicate(m.expr, self.dialect)
             aggregates = outermost_aggregates(tree)
             sources = [
                 {c.table for c in agg.find_all(exp.Column) if c.table}
                 for agg in aggregates
             ]
-            groups = {name: [] for refs in sources for name in sorted(refs)}
-            if (
-                any(len(refs) > 1 for refs in sources)
-                or len(groups) < 2
-                or len(self._merge_safe_measure_groups(groups)) < 2
-            ):
+            if not self._needs_split(m, sources):
                 result.append(m)
                 continue
 
-            parts: set[str] = set()
+            known = set().union(*sources) | self._base_sources(m, by_name)
+            parts = set(m.depends_on)
             for agg, refs in zip(aggregates, sources):
                 expr = agg.sql(dialect=self.dialect)
-                if not refs:
-                    self._raise_sourceless_measure_error(expr, set(groups))
+                if not refs and len(known) != 1:
+                    self._raise_sourceless_measure_error(expr, known)
+                source_name = min(refs or known)
                 name = base = self._auto_measure_name(expr)
                 number = 1
                 while name in taken and not (
                     name in by_name
                     and by_name[name].filter == m.filter
+                    and by_name[name].source_name == source_name
                     and parse_predicate(by_name[name].expr, self.dialect) == agg
                 ):
                     number += 1
@@ -510,18 +538,21 @@ class QueryPlanner:
                         name=name,
                         original_name=name,
                         expr=expr,
-                        source_name=refs.pop(),
+                        source_name=source_name,
                         filter=m.filter,
                         provenance=m.provenance,
                     )
                     result.append(by_name[name])
                 parts.add(name)
-                agg.replace(exp.column(name))
+                if agg is tree:
+                    tree = exp.column(name)
+                else:
+                    agg.replace(exp.column(name))
             result.append(
                 m.model_copy(
                     update={
                         "expr": tree.sql(dialect=self.dialect),
-                        "original_expr": m.expr,
+                        "original_expr": m.original_expr or m.expr,
                         "source_name": "__derived__",
                         "is_derived": True,
                         "depends_on": sorted(parts),
@@ -530,6 +561,27 @@ class QueryPlanner:
                 )
             )
         return result
+
+    def _needs_split(self, m: ResolvedMeasure, sources: list[set[str]]) -> bool:
+        if m.is_derived:
+            return bool(sources)
+        groups = {name: [] for refs in sources for name in sorted(refs)}
+        return (
+            all(len(refs) < 2 for refs in sources)
+            and len(groups) > 1
+            and len(self._merge_safe_measure_groups(groups)) > 1
+        )
+
+    def _base_sources(
+        self, m: ResolvedMeasure, by_name: dict[str, ResolvedMeasure]
+    ) -> set[str]:
+        """The sources of the measures that a measure is built from."""
+        needed = [m.name]
+        for name in needed:  # grows while it is read
+            dependencies = by_name[name].depends_on if name in by_name else []
+            needed.extend(d for d in dependencies if d not in needed)
+        measures = [by_name[name] for name in needed if name in by_name]
+        return {d.source_name for d in measures if not d.is_derived}
 
     def _expand_predefined_chain(
         self, m: ResolvedMeasure, names: dict[tuple[str, str], str]
@@ -575,100 +627,35 @@ class QueryPlanner:
     ) -> ResolvedMeasure:
         """
         "orders.revenue" → pre-defined lookup
-        "sum(orders.amount)" → runtime expression
+        "orders.revenue * 2", "sum(orders.amount)" → runtime expression
         """
-        parsed = self.parser.parse(s)
-
-        # Reject window functions in measures
-        if parsed.has_window_function:
-            raise ValueError(
-                f"Window functions (OVER clause) are not supported in measures: '{s}'. "
-                f"Window functions require row-level context and cannot be combined with "
-                f"GROUP BY aggregation."
-            )
-
         predefined_ref = self._match_predefined_ref(s)
-
-        # Try unqualified resolution for bare identifiers (e.g. "revenue" → "orders.revenue")
-        if predefined_ref is None and not parsed.is_aggregate:
-            bare = s.strip()
-            if bare.isidentifier():
-                unqualified = self._resolve_unqualified_measure(bare)
-                if unqualified:
-                    source_name, measure_name = unqualified
-                    qualified = f"{source_name}.{measure_name}"
-                    logger.info(
-                        "Resolved unqualified measure '%s' to '%s'",
-                        bare,
-                        qualified,
-                    )
-                    return self._resolve_measure_str(
-                        qualified, predefined_names, candidate_sources
-                    )
-
-        if predefined_ref:
-            source_name, measure_name = predefined_ref
-            actual_source_name = self.graph.alias_map.get(source_name, source_name)
-            source = self.sources[actual_source_name]
-            for mdef in source.measures:
-                if mdef.name == measure_name:
-                    return ResolvedMeasure(
-                        name=predefined_names[source_name, measure_name],
-                        original_name=measure_name,
-                        qualified_ref=f"{source_name}.{measure_name}",
-                        expr=self._qualify_predefined_expr(mdef.expr, source_name),
-                        source_name=source_name,
-                        filter=self._compose_measure_filter(mdef, source_name),
-                        provenance=Provenance.VERIFIED,
-                        description=mdef.description,
-                    )
-
-        # Bare column reference without aggregation — invalid as a measure
-        if not parsed.is_aggregate:
-            if parsed.column_refs:
-                ref = next(iter(parsed.column_refs))
-                src, col = ref.split(".", 1)
-                raise ValueError(
-                    f"Measure '{s}' is not a pre-defined measure on source '{src}' "
-                    f"and has no aggregate function. Use an aggregate like "
-                    f"sum({s}), count({s}), avg({s}), etc."
-                )
-            raise ValueError(f"Measure '{s}' does not reference any source")
-
-        # Runtime expression
-        inferred_source = None
-        if not parsed.source_refs:
-            if candidate_sources and len(candidate_sources) == 1:
-                inferred_source = next(iter(candidate_sources))
-                s = self._qualify_bare_columns(s, inferred_source)
-                parsed = self.parser.parse(s)
-            else:
-                self._raise_sourceless_measure_error(s, candidate_sources)
-
-        # Reject nested aggregation (e.g., avg(sum(orders.amount)))
-        self._check_nested_aggregation(s)
-
-        source_name = (
-            inferred_source if inferred_source else sorted(parsed.source_refs)[0]
-        )
-        name = self._auto_measure_name(s)
+        if predefined_ref is None:
+            return self._resolve_measure_expr(
+                s, None, set(), predefined_names, candidate_sources
+            )
+        source_name, measure_name = predefined_ref
+        mdef, _ = self._measure_and_deps(source_name, measure_name)
         return ResolvedMeasure(
-            name=name,
-            original_name=name,
-            expr=s,
+            name=predefined_names[source_name, measure_name],
+            original_name=measure_name,
+            qualified_ref=f"{source_name}.{measure_name}",
+            expr=self._qualify_predefined_expr(mdef.expr, source_name),
             source_name=source_name,
-            provenance=Provenance.COMPOSED,
+            filter=self._compose_measure_filter(mdef, source_name),
+            provenance=Provenance.VERIFIED,
+            description=mdef.description,
         )
 
-    def _resolve_measure_dict(
+    def _resolve_measure_expr(
         self,
-        d: dict,
+        expr: str,
+        name: str | None,
         named: set[str],
         predefined_names: dict[tuple[str, str], str],
         candidate_sources: set[str] | None = None,
     ) -> ResolvedMeasure:
-        expr = d.get("expr", "")
-        name = d.get("name", expr)
+        """Resolve a calculation. Without a `name`, it gets one from the expression."""
         parsed = self.parser.parse(expr, known_measure_names=named)
 
         # Reject window functions
@@ -679,62 +666,50 @@ class QueryPlanner:
                 f"GROUP BY aggregation."
             )
 
-        # Check if any column_refs match predefined measures (e.g., "orders.revenue")
-        predefined_deps: list[tuple[str, str, str]] = []
-        for src_name, measure_name in self._extract_predefined_refs(expr):
-            predefined_deps.append(
-                (f"{src_name}.{measure_name}", src_name, measure_name)
-            )
+        # Bare measure names plus predefined measures (e.g., "orders.revenue")
+        depends_on: set[str] = set(parsed.depends_on_measures)
+        tree = parse_predicate(expr, self.dialect)
+        ref_nodes = self._predefined_ref_nodes(tree)
+        for column, ref in ref_nodes:
+            depends_on.add(predefined_names[ref])
+            renamed = exp.column(predefined_names[ref])
+            if column is tree:
+                tree = renamed
+            else:
+                column.replace(renamed)
 
-        # Merge bare measure deps + qualified predefined deps
-        all_dep_names: set[str] = set(parsed.depends_on_measures)
-        rewritten_expr = expr
-
-        if predefined_deps:
-            replacement_map: dict[str, str] = {}
-            for ref, src_name, measure_name in predefined_deps:
-                dep_name = predefined_names[src_name, measure_name]
-                replacement_map[ref] = dep_name
-                all_dep_names.add(dep_name)
-                named.add(dep_name)
-            tree = sqlglot.parse_one(
-                f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
-                dialect=self.dialect,
-            )
-
-            def _replace(node):
-                if isinstance(node, exp.Column) and node.table:
-                    ref = f"{node.table}.{node.name}"
-                    if ref in replacement_map:
-                        return exp.Column(this=exp.to_identifier(replacement_map[ref]))
-                return node
-
-            rewritten_expr = (
-                tree.transform(_replace).expressions[0].sql(dialect=self.dialect)
-            )
-
-        if all_dep_names:
+        if depends_on:
+            name = name or self._auto_measure_name(expr)
             return ResolvedMeasure(
                 name=name,
                 original_name=name,
-                expr=rewritten_expr,
+                expr=tree.sql(dialect=self.dialect) if ref_nodes else expr,
+                original_expr=expr,
                 source_name="__derived__",
                 provenance=Provenance.COMPOSED,
                 is_derived=True,
-                depends_on=sorted(all_dep_names),
+                depends_on=sorted(depends_on),
             )
+
+        # A function that sqlglot doesn't know can be an aggregate of the warehouse.
+        if not parsed.is_aggregate and not tree.find(exp.Anonymous):
+            if parsed.column_refs:
+                src = sorted(parsed.column_refs)[0].split(".", 1)[0]
+                raise ValueError(
+                    f"Measure '{expr}' is not a pre-defined measure on source '{src}' "
+                    f"and has no aggregate function. Use an aggregate like "
+                    f"sum({expr}), count({expr}), avg({expr}), etc."
+                )
+            raise ValueError(f"Measure '{expr}' does not reference any source")
 
         inferred_source = None
         if not parsed.source_refs:
-            if parsed.is_aggregate:
-                if candidate_sources and len(candidate_sources) == 1:
-                    inferred_source = next(iter(candidate_sources))
-                    expr = self._qualify_bare_columns(expr, inferred_source)
-                    parsed = self.parser.parse(expr, known_measure_names=named)
-                else:
-                    self._raise_sourceless_measure_error(expr, candidate_sources)
+            if candidate_sources and len(candidate_sources) == 1:
+                inferred_source = next(iter(candidate_sources))
+                expr = self._qualify_bare_columns(expr, inferred_source)
+                parsed = self.parser.parse(expr, known_measure_names=named)
             else:
-                raise ValueError(f"Measure expr '{expr}' does not reference any source")
+                self._raise_sourceless_measure_error(expr, candidate_sources)
 
         # Reject nested aggregation (e.g., avg(sum(orders.amount)))
         self._check_nested_aggregation(expr)
@@ -742,6 +717,7 @@ class QueryPlanner:
         source_name = (
             inferred_source if inferred_source else sorted(parsed.source_refs)[0]
         )
+        name = name or self._auto_measure_name(expr)
         return ResolvedMeasure(
             name=name,
             original_name=name,
@@ -750,38 +726,12 @@ class QueryPlanner:
             provenance=Provenance.COMPOSED,
         )
 
-    def _extract_sources_from_raw_measure(
-        self,
-        m: str | dict,
-        known_measure_names: set[str],
-    ) -> set[str]:
-        sources = set()
+    def _extract_sources_from_raw_measure(self, m: str | dict) -> set[str]:
         if isinstance(m, str):
-            predefined_ref = self._match_predefined_ref(m)
-            if predefined_ref:
-                sources.add(predefined_ref[0])
-                return sources
-
-            # Try unqualified resolution for bare identifiers (e.g. "revenue" → "orders.revenue")
-            parsed = self.parser.parse(m)
-            if not parsed.is_aggregate:
-                bare = m.strip()
-                if bare.isidentifier():
-                    unqualified = self._resolve_unqualified_measure(bare)
-                    if unqualified:
-                        sources.add(unqualified[0])
-                        return sources
-
-            if parsed.source_refs:
-                sources.update(parsed.source_refs)
-        elif isinstance(m, dict):
-            expr = m.get("expr", "")
-            parsed = self.parser.parse(expr, known_measure_names=known_measure_names)
-            for src_name, _ in self._extract_predefined_refs(expr):
-                sources.add(src_name)
-            if parsed.source_refs:
-                sources.update(parsed.source_refs)
-        return sources
+            if predefined_ref := self._match_predefined_ref(m):
+                return {predefined_ref[0]}
+            return self.parser.extract_source_refs(m)
+        return self.parser.extract_source_refs(m.get("expr", ""))
 
     def _qualify_bare_columns(self, expr: str, source_name: str) -> str:
         """Qualify bare column references in an aggregate expression with the inferred source name."""
