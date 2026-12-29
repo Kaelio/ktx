@@ -167,6 +167,10 @@ joins:
 | `joins` | No | Relationships to other semantic sources. |
 | `inherits_columns_from` | No | Inherit column metadata from a manifest entry. |
 
+On Postgres and Snowflake, quote names in the sources you write if the database
+stores them in mixed case: `table: '"Shop"."Orders"'`. **ktx** already does this
+for scanned tables.
+
 ### Component fields
 
 | Component | Field | Required | Description |
