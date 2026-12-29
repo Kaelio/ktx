@@ -898,14 +898,15 @@ class SqlGenerator:
         """SQLite time truncation using strftime / date arithmetic."""
         fmt = self._SQLITE_STRFTIME.get(granularity)
         if fmt is not None:
-            return f"DATE(STRFTIME('{fmt}', {field}))"
+            return f"STRFTIME('{fmt}', {field})"
         if granularity == "quarter":
             return (
                 f"DATE(STRFTIME('%Y', {field}) || '-' || "
                 f"PRINTF('%02d', ((CAST(STRFTIME('%m', {field}) AS INTEGER) - 1) / 3) * 3 + 1) || '-01')"
             )
         if granularity == "week":
-            return f"DATE({field}, 'weekday 1', '-7 days')"
+            # 'weekday 1' leaves a Monday unchanged, so step back before it, not after.
+            return f"DATE({field}, '-6 days', 'weekday 1')"
         logger.warning(
             "Unsupported SQLite granularity '%s', returning raw field", granularity
         )
@@ -931,7 +932,9 @@ class SqlGenerator:
             return f"DATE(DATE_SUB({field}, INTERVAL WEEKDAY({field}) DAY))"
         fmt = self._MYSQL_DATE_FORMAT.get(granularity)
         if fmt is not None:
-            return f"DATE(DATE_FORMAT({field}, '{fmt}'))"
+            formatted = f"DATE_FORMAT({field}, '{fmt}')"
+            # DATE() would drop the hour.
+            return formatted if granularity == "hour" else f"DATE({formatted})"
         logger.warning(
             "Unsupported MySQL granularity '%s', returning raw field", granularity
         )

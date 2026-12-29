@@ -1,3 +1,4 @@
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -2072,6 +2073,17 @@ class TestSqlSourceWithClause:
         )
 
 
+EVENTS = {
+    "name": "events",
+    "table": "events",
+    "grain": ["id"],
+    "columns": [
+        {"name": "id", "type": "number"},
+        {"name": "ts", "type": "time", "role": "time"},
+    ],
+}
+
+
 class TestSqliteTimeGranularity:
     """SQLite uses strftime/date arithmetic instead of DATE_TRUNC."""
 
@@ -2110,6 +2122,41 @@ class TestSqliteTimeGranularity:
         assert expected_fragment in sql, f"Expected '{expected_fragment}' in:\n{sql}"
         assert "DATE_TRUNC" not in sql
 
+    @pytest.mark.parametrize(
+        "granularity,expected",
+        [
+            ("week", [("2025-12-29", 1), ("2026-01-05", 3)]),
+            (
+                "hour",
+                [
+                    ("2026-01-04 23:00:00", 1),
+                    ("2026-01-05 09:00:00", 1),
+                    ("2026-01-05 13:00:00", 1),
+                    ("2026-01-06 08:00:00", 1),
+                ],
+            ),
+        ],
+    )
+    def test_granularity_results(self, make_engine_factory, granularity, expected):
+        result = make_engine_factory({"events": EVENTS}, dialect="sqlite").query(
+            {
+                "measures": ["count(events.id)"],
+                "dimensions": [{"field": "events.ts", "granularity": granularity}],
+            }
+        )
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE events (id, ts)")
+        db.executemany(
+            "INSERT INTO events VALUES (?, ?)",
+            [
+                (1, "2026-01-04 23:59:59"),  # Sunday
+                (2, "2026-01-05 09:10:00"),  # Monday
+                (3, "2026-01-05 13:45:00"),
+                (4, "2026-01-06 08:00:00"),
+            ],
+        )
+        assert sorted(db.execute(result.sql).fetchall()) == expected
+
     def test_postgres_unchanged(self, ecommerce_sources):
         """Postgres still generates DATE_TRUNC as before."""
         gen = SqlGenerator(dialect="postgres")
@@ -2124,6 +2171,23 @@ class TestSqliteTimeGranularity:
         )
         sql = gen.generate(plan, ecommerce_sources)
         assert "DATE_TRUNC" in sql
+
+
+@pytest.mark.parametrize(
+    "granularity,expected",
+    [
+        ("hour", "DATE_FORMAT(events.ts, '%Y-%m-%d %H:00:00')"),
+        ("day", "DATE(DATE_FORMAT(events.ts, '%Y-%m-%d'))"),
+    ],
+)
+def test_mysql_granularity_keeps_the_hour(make_engine_factory, granularity, expected):
+    result = make_engine_factory({"events": EVENTS}, dialect="mysql").query(
+        {
+            "measures": ["count(events.id)"],
+            "dimensions": [{"field": "events.ts", "granularity": granularity}],
+        }
+    )
+    assert f"SELECT {expected} AS ts_{granularity}" in " ".join(result.sql.split())
 
 
 class TestTranspileWithNativeCtes:
