@@ -1,0 +1,48 @@
+name: Notify repository activity
+
+# Runs with secrets on events anyone can cause: never check out code here, and
+# send only the event name and number, never titles, bodies or branch names.
+on:
+  issues:
+    types: [opened, edited, closed, reopened]
+  issue_comment:
+    types: [created, edited]
+  pull_request_target:
+    types: [opened, edited, closed, reopened, synchronize, ready_for_review]
+  workflow_run:
+    workflows: [Review activity]
+    types: [requested]
+
+permissions: {}
+
+jobs:
+  notify:
+    name: Notify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: |
+      github.event.sender.type != 'Bot' &&
+      github.event.sender.login != 'codecov-commenter' &&
+      github.event.sender.login != 'andreybavt'
+    # One run at a time and one waiting: a burst of events becomes one follow-up.
+    # On the job, not the workflow, so skipped events can't replace a waiting one.
+    concurrency:
+      group: notify-activity
+      cancel-in-progress: false
+    env:
+      FIRE_URL: ${{ secrets.ACTIVITY_FIRE_URL }}
+      FIRE_TOKEN: ${{ secrets.ACTIVITY_FIRE_TOKEN }}
+      EVENT: ${{ github.event_name }}
+      ACTION: ${{ github.event.action }}
+      NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+    steps:
+      - name: Send the event
+        run: |
+          jq -n '{text: "GitHub event: \(env.EVENT) \(env.ACTION) \(env.NUMBER)"}' |
+            curl --silent --show-error --fail --retry 3 --max-time 30 \
+              --header "Authorization: Bearer $FIRE_TOKEN" \
+              --header "anthropic-version: 2026-10-21" \
+              --header "Content-Type: application/json" \
+              --data @- "$FIRE_URL" >/dev/null
+      - name: Hold the slot to stay under 30 notifications an hour
+        run: sleep 120
