@@ -1029,6 +1029,64 @@ describe('loadAllSources — standalone enrichment via inherits_columns_from', (
   });
 });
 
+describe('a manifest table without columns', () => {
+  const schemaPath = 'semantic-layer/conn-1/_schema/public.yaml';
+  const orders = { name: 'orders', table: 'public.orders', grain: ['id'], columns: [{ name: 'id', type: 'number' }] };
+  let catalog: ReturnType<typeof connectionCatalog>;
+  let service: SemanticLayerService;
+
+  beforeEach(() => {
+    pythonPort.validateSources.mockReset().mockResolvedValue({ data: { errors: [], warnings: [] } });
+    pythonPort.query.mockReset().mockResolvedValue({ data: { sql: 'select 1' } });
+    catalog = connectionCatalog('POSTGRESQL');
+    catalog.executeQuery.mockResolvedValue({ headers: [], rows: [] });
+    const configService = {
+      listFiles: vi.fn().mockResolvedValue({ files: [schemaPath] }),
+      readFile: vi.fn().mockResolvedValue({
+        content: [
+          'tables:',
+          '  orders:',
+          '    table: public.orders',
+          '    columns:',
+          '      - { name: id, type: number }',
+          '  empty_table:',
+          '    table: public.empty_table',
+          '    columns: []',
+        ].join('\n'),
+      }),
+    };
+    service = new SemanticLayerService(configService as never, catalog, pythonPort);
+  });
+
+  it('is loaded next to the other tables without a load error', async () => {
+    const { sources, loadErrors } = await service.loadAllSources('conn-1');
+
+    expect(loadErrors).toEqual([]);
+    expect(sources.map((source) => source.name)).toEqual(['orders', 'empty_table']);
+  });
+
+  it('is not sent to the planner', async () => {
+    await expect(service.validateSourcesForConnection('conn-1')).resolves.toEqual({ errors: [], warnings: [] });
+    await service.executeQuery('conn-1', { measures: ['count(orders.id)'], dimensions: [] });
+
+    const sentSources = [expect.objectContaining(orders)];
+    expect(pythonPort.validateSources).toHaveBeenCalledWith(expect.objectContaining({ sources: sentSources }));
+    expect(pythonPort.query).toHaveBeenCalledWith(expect.objectContaining({ sources: sentSources }));
+  });
+
+  it('does not block another proposed source, but an overlay on it is rejected', async () => {
+    const proposed = { grain: ['id'], columns: [{ name: 'id', type: 'number' }], joins: [], measures: [] };
+    const other = await service.validateWithProposedSource('conn-1', { ...proposed, name: 'paid', table: 'public.orders' });
+    const overlay = await service.validateWithProposedSource('conn-1', {
+      name: 'empty_table',
+      measures: [{ name: 'row_count', expr: 'count(*)' }],
+    } as never);
+
+    expect(other.errors).toEqual([]);
+    expect(overlay.errors.join('\n')).toContain("resolved source 'empty_table' violates the TS/Python contract");
+  });
+});
+
 describe('validateWithProposedSource', () => {
   let configService: {
     listFiles: Mock<(dir: string, recursive?: boolean) => Promise<{ files: string[] }>>;

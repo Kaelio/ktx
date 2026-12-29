@@ -203,7 +203,7 @@ async function slCandidates(
 ): Promise<CandidateRecord[]> {
   const records: CandidateRecord[] = [];
   for (const connectionId of configuredConnectionIds(project, input.connectionId)) {
-    const sources = await loadLocalSlSourceRecords(project, { connectionId }).catch(() => []);
+    const sources = await loadLocalSlSourceRecords(project, { connectionId });
     for (const sourceRecord of sources) {
       const source = sourceRecord.source;
       if (hasKind(kinds, 'sl_source')) {

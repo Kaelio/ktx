@@ -248,6 +248,21 @@ describe('createKtxDiscoverDataService', () => {
     expect(results.some((result) => result.kind === 'wiki')).toBe(false);
   });
 
+  it('reports a semantic-layer load error instead of returning no sources', async () => {
+    await seedSl();
+    await project.fileStore.writeFile(
+      'semantic-layer/warehouse/_schema/public.yaml',
+      'tables: [',
+      'ktx',
+      'ktx@example.com',
+      'seed broken manifest',
+    );
+
+    await expect(
+      createKtxDiscoverDataService(project).search({ query: 'orders', connectionId: 'warehouse' }),
+    ).rejects.toThrow('semantic-layer/warehouse/_schema/public.yaml');
+  });
+
   it('re-reads the latest scan artifacts on each call', async () => {
     await seedScan({ syncId: 'sync-1', tableName: 'orders', comment: 'Old orders table' });
     const service = createKtxDiscoverDataService(project);
