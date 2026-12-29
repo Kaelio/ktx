@@ -68,6 +68,30 @@ grain: []
     await rm(tempDir, { recursive: true, force: true });
   });
 
+  it('leaves a table without columns out of the planner input', async () => {
+    await project.fileStore.writeFile(
+      'semantic-layer/warehouse/_schema/public.yaml',
+      `tables:
+  empty_table:
+    table: public.empty_table
+    columns: []
+`,
+      'ktx',
+      'ktx@example.com',
+      'Add manifest',
+    );
+
+    await compileLocalSlQuery(project, {
+      connectionId: 'warehouse',
+      query: { measures: ['orders.order_count'], dimensions: [] },
+      compute,
+    });
+
+    expect(compute.query).toHaveBeenCalledWith(
+      expect.objectContaining({ sources: [expect.objectContaining({ name: 'orders' })] }),
+    );
+  });
+
   it('injects predefined_measures_only when the connection query_policy is semantic-layer-only', async () => {
     project.config.connections.warehouse = { driver: 'postgres', query_policy: 'semantic-layer-only' };
 
