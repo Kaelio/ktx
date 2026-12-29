@@ -10,20 +10,18 @@ export function keyIdentity(value: string): string {
   return value.toLowerCase().replace(/[^\p{L}\p{M}\p{N}]/gu, '');
 }
 
-/** Formats that could make the unmatched values of two key columns match, least lossy first. */
-export function candidateKeyFormats(values: readonly string[]): JoinKeyFormat[] {
+function changesValues(format: JoinKeyFormat): boolean {
+  return format.ignoreCase || format.removeCharacters.length > 0;
+}
+
+/** The rewrite that evens out every difference in formatting among the given keys, or null when none would help. */
+export function broadestKeyFormat(values: readonly string[]): JoinKeyFormat | null {
   const removeCharacters = Array.from(new Set(values.flatMap((value) => value.match(REMOVABLE_CHARACTER) ?? []))).sort();
   if (removeCharacters.length > MAX_REMOVED_CHARACTERS) {
-    return [];
+    return null;
   }
-  const formats: JoinKeyFormat[] = [];
-  if (removeCharacters.length > 0) {
-    formats.push({ removeCharacters, ignoreCase: false });
-  }
-  if (values.some((value) => value !== value.toLowerCase())) {
-    formats.push({ removeCharacters, ignoreCase: true });
-  }
-  return formats;
+  const format = { removeCharacters, ignoreCase: values.some((value) => value !== value.toLowerCase()) };
+  return changesValues(format) ? format : null;
 }
 
 /** The given format with one step left out, once per step. */
@@ -35,5 +33,9 @@ export function simplerKeyFormats(format: JoinKeyFormat): JoinKeyFormat[] {
   if (format.ignoreCase) {
     simpler.push({ ...format, ignoreCase: false });
   }
-  return simpler.filter((item) => item.ignoreCase || item.removeCharacters.length > 0);
+  return simpler.filter(changesValues);
+}
+
+export function keyFormatSteps(format: JoinKeyFormat): number {
+  return format.removeCharacters.length + Number(format.ignoreCase);
 }

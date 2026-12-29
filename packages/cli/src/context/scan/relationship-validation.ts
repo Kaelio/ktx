@@ -6,7 +6,7 @@ import { applyKtxRelationshipValidationBudget, type KtxRelationshipValidationBud
 import type { KtxRelationshipDiscoveryCandidate } from './relationship-candidates.js';
 import { MIN_KEY_EVIDENCE_NATS } from './relationship-composite-candidates.js';
 import { type KtxRelationshipDetectionBudget, mapWithBudget } from './relationship-detection-budget.js';
-import { candidateKeyFormats, keyIdentity, simplerKeyFormats } from './relationship-key-format.js';
+import { broadestKeyFormat, keyFormatSteps, simplerKeyFormats } from './relationship-key-format.js';
 import {
   type KtxRelationshipColumnProfile,
   type KtxRelationshipProfileArtifact,
@@ -123,6 +123,7 @@ interface KeyValuesSqlInput {
   dialect: KtxSqlDialect;
   childTable: KtxTableRef;
   childColumn: string;
+  childNativeType: string;
   parentTable: KtxTableRef;
   parentColumn: string;
   maxDistinctSourceValues: number;
@@ -148,11 +149,13 @@ function keyValuesSql(input: KeyValuesSqlInput): string {
 }
 
 function buildCoverageSql(input: KeyValuesSqlInput): string {
+  const keyLength = input.dialect.textLengthExpression('child_values.value', input.childNativeType);
   return [
     keyValuesSql(input),
     'SELECT',
     '(SELECT COUNT(*) FROM child_values) AS child_distinct,',
     '(SELECT COUNT(*) FROM parent_values) AS parent_distinct,',
+    ...(input.keyFormat ? [`MAX(CASE WHEN parent_values.matched = 1 THEN ${keyLength} END) AS matched_key_length,`] : []),
     // ClickHouse fills unmatched rows with defaults instead of NULL, so a marker tells them apart.
     'SUM(CASE WHEN parent_values.matched = 1 THEN 1 ELSE 0 END) AS overlap,',
     'SUM(CASE WHEN parent_values.matched = 1 THEN 0 ELSE 1 END) AS violation_count',
@@ -187,6 +190,7 @@ interface KeyCoverage {
   violationCount: number;
   sourceCoverage: number;
   violationRatio: number;
+  matchedKeyLength: number;
 }
 
 function keyCoverage(result: KtxQueryResult): KeyCoverage {
@@ -200,6 +204,7 @@ function keyCoverage(result: KtxQueryResult): KeyCoverage {
     violationCount,
     sourceCoverage: childDistinct === 0 ? 0 : overlap / childDistinct,
     violationRatio: childDistinct === 0 ? 1 : violationCount / childDistinct,
+    matchedKeyLength: numberAt(result, 'matched_key_length'),
   };
 }
 
@@ -222,7 +227,7 @@ interface FormattedKeyMatch {
 }
 
 /**
- * Looks for a rewrite of both columns under which the child's keys are found in the parent.
+ * Looks for the smallest rewrite of both columns under which the child's keys are found in the parent.
  * It may not merge two parent keys, because the join would then repeat child rows.
  */
 async function findKeyFormat(input: {
@@ -232,39 +237,42 @@ async function findKeyFormat(input: {
   settings: KtxRelationshipValidationSettings;
 }): Promise<FormattedKeyMatch | null> {
   const unmatched = await input.query(buildUnmatchedKeysSql(input.keys), 2 * UNMATCHED_KEYS_PER_COLUMN);
-  const values = unmatched.rows.map((row) => String(row[0]));
-
-  const coverageWith = async (keyFormat: JoinKeyFormat): Promise<KeyCoverage | null> => {
+  const broadest = broadestKeyFormat(unmatched.rows.map((row) => String(row[0])));
+  const matches: Array<Omit<FormattedKeyMatch, 'weakEvidence'>> = [];
+  const seen = new Set<string>();
+  const pending = broadest ? [broadest] : [];
+  for (let keyFormat = pending.shift(); keyFormat; keyFormat = pending.shift()) {
     const coverage = keyCoverage(await input.query(buildCoverageSql({ ...input.keys, keyFormat }), 1));
-    return coverage.parentDistinct === input.exactParentDistinct && isCovered(coverage, input.settings)
-      ? coverage
-      : null;
-  };
-
-  for (const candidate of candidateKeyFormats(values)) {
-    let coverage = await coverageWith(candidate);
-    if (!coverage) {
+    if (!isCovered(coverage, input.settings)) {
+      // Leaving out more steps can only match fewer keys.
       continue;
     }
-    let keyFormat = candidate;
-    for (let simplified = true; simplified; ) {
-      simplified = false;
-      for (const simpler of simplerKeyFormats(keyFormat)) {
-        const simplerCoverage = await coverageWith(simpler);
-        if (simplerCoverage && simplerCoverage.violationRatio <= coverage.violationRatio) {
-          keyFormat = simpler;
-          coverage = simplerCoverage;
-          simplified = true;
-          break;
-        }
+    if (coverage.parentDistinct === input.exactParentDistinct) {
+      matches.push({ keyFormat, coverage });
+    }
+    for (const simpler of simplerKeyFormats(keyFormat)) {
+      const key = JSON.stringify(simpler);
+      if (!seen.has(key)) {
+        seen.add(key);
+        pending.push(simpler);
       }
     }
-    // Counts only digits, so a key with letters is stronger evidence than this says.
-    const keyLength = Math.max(0, ...values.map((value) => keyIdentity(value).length));
-    const evidenceNats = coverage.childDistinct * (keyLength * Math.LN10 - Math.log(coverage.parentDistinct));
-    return { keyFormat, coverage, weakEvidence: evidenceNats < MIN_KEY_EVIDENCE_NATS };
   }
-  return null;
+
+  // Without merged parents, the overlap counts the parents reached. A rewrite that reaches fewer merged child keys.
+  const [best] = matches.sort(
+    (left, right) =>
+      right.coverage.overlap - left.coverage.overlap ||
+      left.coverage.violationRatio - right.coverage.violationRatio ||
+      keyFormatSteps(left.keyFormat) - keyFormatSteps(right.keyFormat),
+  );
+  if (!best) {
+    return null;
+  }
+  // Counts only digits, so a key with letters is stronger evidence than this says.
+  const { childDistinct, parentDistinct, matchedKeyLength } = best.coverage;
+  const evidenceNats = childDistinct * (matchedKeyLength * Math.LN10 - Math.log(parentDistinct));
+  return { ...best, weakEvidence: evidenceNats < MIN_KEY_EVIDENCE_NATS };
 }
 
 function score(input: {
@@ -366,6 +374,7 @@ export async function validateKtxRelationshipDiscoveryCandidates(
       dialect,
       childTable: candidate.from.table,
       childColumn: sourceColumn,
+      childNativeType: sourceProfile.nativeType,
       parentTable: candidate.to.table,
       parentColumn: targetColumn,
       maxDistinctSourceValues: settings.maxDistinctSourceValues,

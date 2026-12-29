@@ -153,6 +153,16 @@ describe('disable_joins', () => {
     expect(orders?.joinCount).toBe(2);
   });
 
+  it('does not read a quoted column name as a function call', async () => {
+    await seedSlSourceFile(project, {
+      connectionId: 'warehouse',
+      sourceName: 'orders',
+      yaml: `name: orders\ndisable_joins:\n  - 'orders."LOWER(customer_id)" = customers.id'\n`,
+    });
+
+    expect((await joinTargets()).orders).toEqual(['customers', 'regions']);
+  });
+
   it('matches quoted and schema-qualified identifiers', async () => {
     await seedSlSourceFile(project, {
       connectionId: 'warehouse',

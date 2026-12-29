@@ -15,10 +15,12 @@ export function joinKeySql(columnSql: string, format: JoinKeyFormat | undefined)
   );
 }
 
-const FORMATTED_COLUMN = /LOWER\(([^(),]+)\)|REPLACE\(([^(),]+), *'[^']', *''\)/giu;
+// The first alternatives consume quoted text, so that a call inside a quoted name or literal is left alone.
+const FORMATTED_COLUMN =
+  /"[^"]*"|`[^`]*`|\[[^\]]*\]|'[^']*'|\bLOWER\(((?:"[^"]*"|[^(),"'])+)\)|\bREPLACE\(((?:"[^"]*"|[^(),"'])+), *'[^']', *''\)/giu;
 
 /** A join condition with the calls that `joinKeySql` adds removed, leaving the columns it compares. */
 export function joinConditionColumns(on: string): string {
-  const bare = on.replace(FORMATTED_COLUMN, (_, lowered?: string, replaced?: string) => lowered ?? replaced ?? '');
+  const bare = on.replace(FORMATTED_COLUMN, (match, lowered?: string, replaced?: string) => lowered ?? replaced ?? match);
   return bare === on ? on : joinConditionColumns(bare);
 }

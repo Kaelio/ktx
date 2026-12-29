@@ -625,6 +625,8 @@ describe('relationship validation', () => {
       ['case', ['A17X', 'B28Y'], ['a17x', 'B28Y'], [], true],
       ['case only, between separators', ['A-17X', 'B-28Y'], ['a-17x', 'B-28Y'], [], true],
       ['case that tells two keys apart', ['#a17X', 'A17X'], ['a17X', 'A17X'], ['#'], false],
+      ['punctuation that tells two keys apart', ['A-17X', 'A17X'], ['#A-17X', '#A17X'], ['#'], false],
+      ['a prefix, where removing the separator would merge child keys', ['#A-17X', 'A17X'], ['A-17X', 'A17X'], ['#'], false],
     ])('accepts %s with the smallest rewrite', async (_label, parents, children, removeCharacters, ignoreCase) => {
       expect(await validate(parents, children)).toMatchObject({
         status: 'accepted',
@@ -649,8 +651,11 @@ describe('relationship validation', () => {
       expect(validated?.keyFormat).toBeUndefined();
     });
 
-    it('sends a match of a few short keys to review', async () => {
-      expect(await validate(['1', '2', '3', '4'], ['#1', '#2'])).toMatchObject({
+    it.each([
+      ['alone', []],
+      ['next to a long key that nothing refers to', ['UNRELATEDLONGID123456789']],
+    ])('sends a match of a few short keys to review, %s', async (_label, otherParents) => {
+      expect(await validate(['1', '2', '3', '4', ...otherParents], ['#1', '#2'])).toMatchObject({
         status: 'review',
         validation: { reasons: ['matched_ignoring_key_format', 'weak_key_evidence'] },
       });
