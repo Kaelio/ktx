@@ -1,0 +1,21 @@
+name: Pull request activity
+
+# Fork PR events run with a read-only token, and GitHub blocks
+# pull_request_target in public repos, so this only gives notify-activity.yml a
+# workflow_run event to react to.
+on:
+  pull_request:
+    types: [opened, edited, closed, reopened, synchronize, ready_for_review]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  pull_request_review_comment:
+    types: [created, edited]
+
+permissions: {}
+
+jobs:
+  record:
+    name: Record pull request activity
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"
