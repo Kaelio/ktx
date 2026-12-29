@@ -8,6 +8,8 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
 
+from semantic_layer.models import SemanticQuery, SourceDefinition
+
 # DIALECT CONVENTION:
 #   `ExpressionParser` wraps read-only AST walks over user-authored
 #   expressions. Callers must construct it with the connection's native
@@ -143,6 +145,9 @@ _QUOTED_RE = re.compile(
 )
 _QUOTED_TSQL_RE = re.compile(rf"{_QUOTED_RE.pattern}|\[[^\]]*\]", re.DOTALL)
 
+# A name that SQL reads as one identifier without quotes, unless it is reserved
+_PLAIN_NAME = r"[^\W\d][\w$]*"
+
 
 @dataclass
 class ParsedExpression:
@@ -174,6 +179,118 @@ def _identifier_quote(dialect: str) -> str:
     return start or '"'
 
 
+def _quoted_text_re(dialect: str) -> re.Pattern[str]:
+    return _QUOTED_TSQL_RE if _identifier_quote(dialect) == "[" else _QUOTED_RE
+
+
+def is_plain_name(name: str) -> bool:
+    return re.fullmatch(_PLAIN_NAME, name) is not None
+
+
+def quote_name(name: str, dialect: str = "postgres") -> str:
+    """Quote a name that is not a plain identifier, such as `order notes`."""
+    if is_plain_name(name):
+        return name
+    return exp.to_identifier(name, quoted=True).sql(dialect=dialect)
+
+
+def to_alias(name: str) -> str:
+    """Turn a name such as `order notes.id` into an alias that needs no quotes."""
+    alias = re.sub(r"[^\w$]+", "_", name.strip('"`[]'))
+    return f"_{alias}" if alias[:1].isdigit() else alias
+
+
+class NameQuoter:
+    """Quotes declared table and column names that SQL can't read without quotes.
+
+    Join conditions from ingest and the references in a query are written without
+    quotes, as in `order notes.order_id`. Only the declared names tell that
+    `order notes` is one table, so they are quoted before any expression is parsed.
+    """
+
+    def __init__(self, sources: dict[str, SourceDefinition], dialect: str) -> None:
+        self._dialect = dialect
+        aliases = {j.alias for s in sources.values() for j in s.joins if j.alias}
+        tables = self._alternatives({*sources, *aliases})
+        columns = self._alternatives(
+            {c.name for s in sources.values() for c in s.columns}
+        )
+        self._pattern: re.Pattern[str] | None = None
+        if tables or columns:
+            table = "|".join([*tables, _PLAIN_NAME])
+            column = rf"(?P<column>{'|'.join(columns)})(?![\w$])|" if columns else ""
+            self._pattern = re.compile(
+                rf"{_quoted_text_re(dialect).pattern}"
+                rf"|(?<![\w$.])(?P<table>{table})\.(?:{column}(?=\D))",
+                re.DOTALL,
+            )
+
+    @staticmethod
+    def _alternatives(names: set[str]) -> list[str]:
+        """The names to quote as regex alternatives, longest first."""
+        to_quote = sorted(n for n in names if not is_plain_name(n))
+        return [re.escape(n) for n in sorted(to_quote, key=len, reverse=True)]
+
+    def _quote_match(self, m: re.Match[str]) -> str:
+        groups = m.groupdict()
+        if groups["table"] is None:
+            return m.group(0)
+        column = groups.get("column") or ""
+        return (
+            f"{quote_name(groups['table'], self._dialect)}."
+            f"{column and quote_name(column, self._dialect)}"
+        )
+
+    def quote(self, expr: str) -> str:
+        if self._pattern is None:
+            return expr
+        return self._pattern.sub(self._quote_match, expr)
+
+    def _quote_fields(self, item, *fields: str):
+        """Copy a model with the expressions in `fields` quoted."""
+        return item.model_copy(
+            update={f: self.quote(v) for f in fields if (v := getattr(item, f))}
+        )
+
+    def quote_sources(
+        self, sources: dict[str, SourceDefinition]
+    ) -> dict[str, SourceDefinition]:
+        if self._pattern is None:
+            return sources
+        return {
+            name: source.model_copy(
+                update={
+                    "columns": [self._quote_fields(c, "expr") for c in source.columns],
+                    "joins": [self._quote_fields(j, "on") for j in source.joins],
+                    "measures": [
+                        self._quote_fields(m, "expr", "filter") for m in source.measures
+                    ],
+                    "segments": [
+                        self._quote_fields(s, "expr") for s in source.segments
+                    ],
+                }
+            )
+            for name, source in sources.items()
+        }
+
+    def quote_query(self, query: SemanticQuery) -> SemanticQuery:
+        if self._pattern is None:
+            return query
+
+        def _quote_item(item: str | dict, key: str) -> str | dict:
+            if isinstance(item, str):
+                return self.quote(item)
+            return {**item, key: self.quote(item[key])} if item.get(key) else item
+
+        return query.model_copy(
+            update={
+                "measures": [_quote_item(m, "expr") for m in query.measures],
+                "dimensions": [_quote_item(d, "field") for d in query.dimensions],
+                "filters": [self.quote(f) for f in query.filters],
+            }
+        )
+
+
 def quote_reserved_identifiers(expr: str, dialect: str = "postgres") -> str:
     """Quote source.column references where either part is a SQL reserved word.
 
@@ -192,8 +309,7 @@ def quote_reserved_identifiers(expr: str, dialect: str = "postgres") -> str:
         literals.append(m.group(0))
         return f"__SL_LIT_{len(literals) - 1}__"
 
-    quoted = _QUOTED_TSQL_RE if quote == "[" else _QUOTED_RE
-    masked = quoted.sub(_mask_literal, expr)
+    masked = _quoted_text_re(dialect).sub(_mask_literal, expr)
 
     def _quote_match(m: re.Match) -> str:
         source, col = m.group(1), m.group(2)

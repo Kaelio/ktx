@@ -10,6 +10,7 @@ from semantic_layer.models import (
     SourceDefinition,
     ValidationReport,
 )
+from semantic_layer.parser import NameQuoter
 from semantic_layer.planner import QueryPlanner
 from semantic_layer.sql_table_extractor import (
     extract_projected_columns,
@@ -39,14 +40,20 @@ class SemanticEngine:
         # Validate the dialect up-front with the user-facing "Unknown SQL
         # dialect" error, before JoinGraph.build() hits sqlglot's parser.
         SqlGenerator(dialect)
+        self._names = NameQuoter(self.sources, dialect)
+        self.sources = self._names.quote_sources(self.sources)
         self.graph = JoinGraph(self.sources, dialect=dialect)
         self.graph.build()
         self.planner = QueryPlanner(self.sources, self.graph, dialect=dialect)
         self.generator = SqlGenerator(dialect, alias_map=self.graph.alias_map)
 
-    def query(self, query: dict | SemanticQuery) -> QueryResult:
+    def _read_query(self, query: dict | SemanticQuery) -> SemanticQuery:
         if isinstance(query, dict):
             query = SemanticQuery(**query)
+        return self._names.quote_query(query)
+
+    def query(self, query: dict | SemanticQuery) -> QueryResult:
+        query = self._read_query(query)
         orphan_errors = self._collect_orphan_join_target_errors()
         if orphan_errors:
             raise ValueError("Cannot query semantic layer: " + "; ".join(orphan_errors))
@@ -330,14 +337,11 @@ class SemanticEngine:
                 )
 
     def plan_only(self, query: dict | SemanticQuery) -> ResolvedPlan:
-        if isinstance(query, dict):
-            query = SemanticQuery(**query)
-        return self.planner.plan(query)
+        return self.planner.plan(self._read_query(query))
 
     def suggest(self, query: dict | SemanticQuery) -> dict:
         """Try to plan. If it fails, suggest config extensions with structured info."""
-        if isinstance(query, dict):
-            query = SemanticQuery(**query)
+        query = self._read_query(query)
         try:
             plan = self.planner.plan(query)
             # Also validate that SQL generation succeeds
