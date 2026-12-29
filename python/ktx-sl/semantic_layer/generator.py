@@ -1101,7 +1101,7 @@ class SqlGenerator:
         for measure in plan.measures:
             if field_lower == _unquoted(measure.name):
                 return measure.name
-            if field_lower == _unquoted(measure.expr):
+            if field_lower == _unquoted(measure.original_expr or measure.expr):
                 return measure.name
             if measure.qualified_ref and field_lower == _unquoted(
                 measure.qualified_ref
@@ -1232,7 +1232,10 @@ class SqlGenerator:
                 # For derived measures, inline the full expression so the outer
                 # WHERE clause doesn't reference a SELECT alias (which is illegal).
                 if derived_expr_map and m.name in derived_expr_map:
-                    replacement_map[m.name.lower()] = f"({derived_expr_map[m.name]})"
+                    derived_expr = f"({derived_expr_map[m.name]})"
+                    replacement_map[m.name.lower()] = derived_expr
+                    if m.qualified_ref:
+                        replacement_map[m.qualified_ref.lower()] = derived_expr
                 continue
             # With several facts, NULL from a fact without the group should
             # be treated as 0 so that filters like "count(x) = 0" work.

@@ -6,6 +6,9 @@ import pytest
 from conftest import make_engine
 
 
+PER_NOTE = "sum(orders.amount) + count(notes.id)"
+
+
 def _source(name: str, columns: list[str], **extra) -> dict:
     return {
         "name": name,
@@ -26,6 +29,7 @@ SOURCES = {
         "orders",
         ["id", "customer_id", "amount"],
         joins=_join("customers", "customer_id = customers.id"),
+        measures=[{"name": "combined", "expr": PER_NOTE}],
     ),
     "notes": _source(
         "notes",
@@ -38,8 +42,6 @@ SOURCES = {
         joins=_join("orders", "id = orders.id", "one_to_one"),
     ),
 }
-
-PER_NOTE = "sum(orders.amount) + count(notes.id)"
 
 
 @pytest.fixture
@@ -77,6 +79,25 @@ def test_measure_per_dimension(run):
         filters=["r > 31"],
     )
     assert [(row["region"], row["r"]) for row in rows] == [(7, 33)]
+
+
+def test_order_by_the_requested_expression(run):
+    rows = run(
+        measures=[PER_NOTE],
+        dimensions=["customers.region"],
+        order_by=[{"field": PER_NOTE, "direction": "asc"}],
+    )
+    assert [row["region"] for row in rows] == [8, 7]
+
+
+@pytest.mark.parametrize("field", ["orders.combined", PER_NOTE])
+def test_filter_on_a_predefined_measure(run, field):
+    rows = run(
+        measures=["orders.combined"],
+        dimensions=["customers.region"],
+        filters=[f"{field} > 31"],
+    )
+    assert [(row["region"], row["combined"]) for row in rows] == [(7, 33)]
 
 
 def test_requested_measure_is_reused(run):

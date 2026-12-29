@@ -551,6 +551,7 @@ class QueryPlanner:
                 m.model_copy(
                     update={
                         "expr": tree.sql(dialect=self.dialect),
+                        "original_expr": m.expr,
                         "source_name": "__derived__",
                         "is_derived": True,
                         "depends_on": sorted(parts),
