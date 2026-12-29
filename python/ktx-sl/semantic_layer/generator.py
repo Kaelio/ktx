@@ -55,8 +55,7 @@ def _unquoted(ref: str) -> str:
 def _table_ref(src: SourceDefinition, dialect: str) -> str | None:
     """The table to read, with the names in `schema.order notes` quoted.
 
-    A value with quotes, brackets or a `@` is SQL already, such as a table
-    function or a Snowflake stage, unless it ends with the source's own name.
+    A `table` that parses as SQL is kept as written, such as a table function.
     """
     if not src.table:
         return src.table
@@ -65,7 +64,9 @@ def _table_ref(src: SourceDefinition, dialect: str) -> str | None:
         prefix = path.removesuffix(src.name)
         if not prefix or prefix.endswith("."):
             path, name = prefix, quote_name(src.name, dialect)
-    if not re.search(r"""["'`\[\](){}@]""", path):
+    try:
+        sqlglot.parse_one(f"SELECT * FROM {path}{name} AS t", read=dialect)
+    except sqlglot.errors.SqlglotError:
         path = ".".join(quote_name(p, dialect) if p else p for p in path.split("."))
     return f"{path}{name}"
 
