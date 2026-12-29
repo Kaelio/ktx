@@ -194,7 +194,20 @@ class SqlGenerator:
         if plan.limit is not None:
             parts.append(f"LIMIT {plan.limit}")
 
+        if self._needs_join_nulls(plan):
+            parts.append("SETTINGS join_use_nulls = 1")
+
         return "\n".join(parts)
+
+    def _needs_join_nulls(self, plan: ResolvedPlan) -> bool:
+        """ClickHouse fills the row a LEFT JOIN adds with 0 and '' unless told not to."""
+        locality = plan.has_fan_out and plan.measure_groups
+        return (
+            self.dialect == "clickhouse"
+            and plan.include_empty
+            and bool(plan.joins)
+            and not locality
+        )
 
     # ── Path B: Aggregate locality ─────────────────────────────────────
 
@@ -556,6 +569,14 @@ class SqlGenerator:
         self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]
     ) -> list[str]:
         """Build CTEs for SQL-based sources, flattening inner WITH clauses."""
+
+        def _cte(cte_name: str, body: str) -> str:
+            # The setting of the outer query reaches into its CTEs. Keep the joins
+            # that the user wrote on ClickHouse's default.
+            if self._needs_join_nulls(plan) and self._has_join(body):
+                body = f"SELECT * FROM (\n{body}\n) SETTINGS join_use_nulls = 0"
+            return f"{cte_name} AS (\n{body}\n)"
+
         ctes = []
         for name in plan.sources_used:
             src = sources.get(name)
@@ -586,11 +607,18 @@ class SqlGenerator:
                         renamed_final = self._rename_table_ref(renamed_final, old, new)
 
                     for prefixed, body in promoted:
-                        ctes.append(f"{prefixed} AS (\n{body}\n)")
-                    ctes.append(f"{cte_name} AS (\n{renamed_final}\n)")
+                        ctes.append(_cte(prefixed, body))
+                    ctes.append(_cte(cte_name, renamed_final))
                 else:
-                    ctes.append(f"{cte_name} AS (\n{sql_text}\n)")
+                    ctes.append(_cte(cte_name, sql_text))
         return ctes
+
+    def _has_join(self, sql_text: str) -> bool:
+        try:
+            tree = sqlglot.parse_one(sql_text, read=self.dialect)
+        except sqlglot.errors.SqlglotError:
+            return True
+        return tree.find(exp.Join) is not None
 
     def _extract_inner_ctes(self, sql_text: str) -> tuple[list[tuple[str, str]], str]:
         """Parse SQL and extract CTEs if present.

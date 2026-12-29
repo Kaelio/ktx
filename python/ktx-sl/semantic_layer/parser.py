@@ -366,6 +366,20 @@ def parse_predicate(expr: str, dialect: str) -> exp.Expression:
     )
 
 
+def _is_aggregate_call(node: exp.Expression) -> bool:
+    if isinstance(node, (exp.WithinGroup, exp.Filter)):
+        return _is_aggregate_call(node.this)
+    return isinstance(node, exp.AggFunc) or (
+        isinstance(node, exp.Anonymous) and node.name.lower() in _CUSTOM_AGG_NAMES
+    )
+
+
+def outermost_aggregates(tree: exp.Expression) -> list[exp.Expression]:
+    """The aggregate calls in `tree`, each with its WITHIN GROUP or FILTER clause."""
+    nodes = tree.walk(prune=_is_aggregate_call)
+    return [node for node in nodes if _is_aggregate_call(node)]
+
+
 class ExpressionParser:
     """Parses user-authored SQL expressions for AST walks.
 

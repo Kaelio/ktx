@@ -1592,7 +1592,7 @@ class TestMultiSourceMeasureInLocality:
             measures=[
                 "sum(fact_a.val)",
                 "sum(fact_b.val)",
-                {"expr": "sum(fact_a.val) / count(fact_b.val)", "name": "ratio"},
+                {"expr": "sum(fact_a.val * fact_b.val)", "name": "product"},
             ],
             dimensions=["hub.segment"],
         )
