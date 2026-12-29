@@ -43,19 +43,6 @@ def _qi(name: str) -> str:
     return name
 
 
-def _build_on_clause(
-    from_source: str, from_column: str, to_source: str, to_column: str
-) -> str:
-    """Build ON clause supporting composite keys (comma-separated columns)."""
-    from_cols = [c.strip() for c in from_column.split(",")]
-    to_cols = [c.strip() for c in to_column.split(",")]
-    conditions = [
-        f"{_qi(from_source)}.{_qi(fc)} = {_qi(to_source)}.{_qi(tc)}"
-        for fc, tc in zip(from_cols, to_cols)
-    ]
-    return " AND ".join(conditions)
-
-
 class SqlGenerator:
     def __init__(
         self, dialect: str = "postgres", alias_map: dict[str, str] | None = None
@@ -347,10 +334,7 @@ class SqlGenerator:
             if next_source in joined_sources:
                 continue
             join_ref = self._source_ref(next_source, sources)
-            on_clause = _build_on_clause(
-                join.from_source, join.from_column, join.to_source, join.to_column
-            )
-            parts.append(f"  JOIN {join_ref} ON {on_clause}")
+            parts.append(f"  JOIN {join_ref} ON {join.on}")
             joined_sources.add(next_source)
 
         # WHERE filters — only push down filters whose sources are within this CTE
@@ -835,10 +819,7 @@ class SqlGenerator:
                 join_ref = f"{actual_source} AS {join.to_source}"
         else:
             join_ref = self._source_ref(join.to_source, sources)
-        on_clause = _build_on_clause(
-            join.from_source, join.from_column, join.to_source, join.to_column
-        )
-        return f"{join_type} {join_ref} ON {on_clause}"
+        return f"{join_type} {join_ref} ON {join.on}"
 
     def _build_group_by_exprs(
         self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]
@@ -1164,7 +1145,7 @@ class SqlGenerator:
                 )
 
         steps: list[tuple[ResolvedJoin, str]] = []
-        seen_edges: set[tuple[str, str, str, str]] = set()
+        seen_edges: set[tuple[str, str, str]] = set()
 
         for target in sorted(target_sources - {source_name}):
             path_steps = self._find_join_path_steps(source_name, target, adjacency)
@@ -1174,12 +1155,7 @@ class SqlGenerator:
                     f"'{source_name}' without traversing one_to_many edges"
                 )
             for join, next_source in path_steps:
-                edge_key = (
-                    join.from_source,
-                    join.to_source,
-                    join.from_column,
-                    join.to_column,
-                )
+                edge_key = (join.from_source, join.to_source, join.on)
                 if edge_key in seen_edges:
                     continue
                 seen_edges.add(edge_key)

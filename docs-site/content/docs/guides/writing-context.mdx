@@ -183,7 +183,7 @@ joins:
 | Segment | `name` | Yes | Reusable filter name. |
 | Segment | `expr` | Yes | SQL predicate for the segment. |
 | Join | `to` | Yes | Target semantic source name. |
-| Join | `on` | Yes | SQL join condition using source names or aliases. |
+| Join | `on` | Yes | SQL condition comparing columns of both sources, in the connection's dialect. It can combine key equality with other conditions, such as a date range. Qualify target columns with the target's name or alias; unqualified columns belong to this source. |
 | Join | `relationship` | Yes | `many_to_one`, `one_to_many`, or `one_to_one`. |
 | Join | `alias` | No | Query alias for repeated or clearer joins. |
 

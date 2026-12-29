@@ -34,8 +34,8 @@ class TestJoinGraphBuild:
 
     def test_on_parsing(self, graph):
         fwd = next(e for e in graph.adjacency["orders"] if e.to_source == "customers")
-        assert fwd.from_column == "customer_id"
-        assert fwd.to_column == "id"
+        assert fwd.on == "orders.customer_id = customers.id"
+        assert fwd.from_key_columns == ("customer_id",)
 
 
 class TestFindPath:
@@ -322,46 +322,6 @@ class TestGraphEdgeCases:
         graph.build()
         assert graph.find_path("a", "b") is None
 
-    def test_on_clause_with_spaces(self):
-        g = JoinGraph({})
-        result = g._parse_on("  customer_id   =   customers.id  ", "customers")
-        assert result == ("customer_id", "id")
-
-    def test_on_clause_without_prefix(self):
-        g = JoinGraph({})
-        result = g._parse_on("customer_id = id", "customers")
-        assert result == ("customer_id", "id")
-
-    def test_on_clause_invalid(self):
-        g = JoinGraph({})
-        with pytest.raises(ValueError, match="Invalid join condition"):
-            g._parse_on("customer_id", "customers")
-
-    def test_on_clause_three_parts(self):
-        g = JoinGraph({})
-        with pytest.raises(ValueError, match="Invalid join condition"):
-            g._parse_on("a = b = c", "target")
-
-    def test_composite_join_key(self):
-        """Composite join: 'a = t.x AND b = t.y' → comma-separated columns."""
-        g = JoinGraph({})
-        from_col, to_col = g._parse_on(
-            "product_id = inventory.product_id AND warehouse_id = inventory.warehouse_id",
-            "inventory",
-        )
-        assert from_col == "product_id,warehouse_id"
-        assert to_col == "product_id,warehouse_id"
-
-    def test_composite_join_key_with_source_prefix(self):
-        """Composite join with source prefix on left side."""
-        g = JoinGraph({})
-        from_col, to_col = g._parse_on(
-            "items.product_id = inventory.product_id AND items.warehouse_id = inventory.warehouse_id",
-            "inventory",
-        )
-        assert from_col == "product_id,warehouse_id"
-        assert to_col == "product_id,warehouse_id"
-
     def test_composite_join_generates_correct_sql(self):
         """End-to-end: composite join keys produce multi-condition ON clause."""
         items = SourceDefinition(
@@ -397,8 +357,7 @@ class TestGraphEdgeCases:
         path = graph.find_path("items", "inventory")
         assert path is not None
         assert len(path.edges) == 1
-        assert path.edges[0].from_column == "product_id,warehouse_id"
-        assert path.edges[0].to_column == "product_id,warehouse_id"
+        assert path.edges[0].from_key_columns == ("product_id", "warehouse_id")
 
     def test_resolve_join_tree_empty_set(self):
         graph = JoinGraph({})
@@ -729,3 +688,108 @@ def test_joingraph_dialect_defaults_to_postgres():
     """Default keeps existing test ergonomics unchanged."""
     g = JoinGraph({})
     assert g.dialect == "postgres"
+
+
+def _parse(on, *, source="orders", to="customers", alias=None, dialect="postgres"):
+    join = JoinDeclaration(to=to, on=on, relationship="many_to_one", alias=alias)
+    return JoinGraph({}, dialect=dialect).parse_join(source, join)
+
+
+class TestParseJoin:
+    @pytest.mark.parametrize(
+        ("on", "sql", "keys"),
+        [
+            (
+                "  customer_id   =   customers.id  ",
+                "orders.customer_id = customers.id",
+                (("customer_id", "id"),),
+            ),
+            (
+                "customer_id = id",
+                "orders.customer_id = customers.id",
+                (("customer_id", "id"),),
+            ),
+            (
+                "customers.id = customer_id",
+                "customers.id = orders.customer_id",
+                (("customer_id", "id"),),
+            ),
+            (
+                "public.orders.a = customers.a AND orders.b = customers.b",
+                "orders.a = customers.a AND orders.b = customers.b",
+                (("a", "a"), ("b", "b")),
+            ),
+            (
+                "customer_id = customers.id AND created_at >= customers.valid_from",
+                "orders.customer_id = customers.id"
+                " AND orders.created_at >= customers.valid_from",
+                (("customer_id", "id"),),
+            ),
+            (
+                "customer_id = customers.id AND customers.region = 'EU'",
+                "orders.customer_id = customers.id AND customers.region = 'EU'",
+                (("customer_id", "id"),),
+            ),
+            (
+                "customer_id = customers.id OR billing_id = customers.id",
+                "orders.customer_id = customers.id OR orders.billing_id = customers.id",
+                (),
+            ),
+            (
+                "UPPER(code) = customers.code",
+                "UPPER(orders.code) = customers.code",
+                (),
+            ),
+            (
+                "orders.day >= customers.first_day AND orders.day < customers.last_day",
+                "orders.day >= customers.first_day AND orders.day < customers.last_day",
+                (),
+            ),
+        ],
+    )
+    def test_keeps_the_whole_condition(self, on, sql, keys):
+        condition = _parse(on)
+        assert condition.sql == sql
+        assert condition.key_pairs == keys
+
+    def test_target_is_qualified_by_its_alias(self):
+        condition = _parse(
+            "customer_id = customers.id AND created_at >= buyer.valid_from",
+            alias="buyer",
+        )
+        assert condition.sql == (
+            "orders.customer_id = buyer.id AND orders.created_at >= buyer.valid_from"
+        )
+
+    @pytest.mark.parametrize(
+        "on",
+        [
+            "manager_id = manager.id",
+            "manager_id = employees.id",
+            "employees.manager_id = manager.id",
+            "employees.manager_id = employees.id",
+        ],
+    )
+    def test_self_join(self, on):
+        condition = _parse(on, source="employees", to="employees", alias="manager")
+        assert condition.sql == "employees.manager_id = manager.id"
+
+    def test_reserved_names_use_the_dialect_quotes(self):
+        condition = _parse("customer_id = group.id", to="group", dialect="mysql")
+        assert condition.sql == "orders.customer_id = `group`.id"
+
+    @pytest.mark.parametrize(
+        ("on", "reason"),
+        [
+            ("customer_id", "both sources"),
+            ("customer_id = customers.id AND", "Invalid join condition"),
+            ("a = b = c", "Chained"),
+            ("a = customers.a AND b > other.b", "'other' is neither"),
+            ("a IN (SELECT id FROM customers)", "Subqueries"),
+        ],
+    )
+    def test_rejects_conditions_it_cannot_resolve(self, on, reason):
+        with pytest.raises(ValueError, match="Invalid join condition") as error:
+            _parse(on)
+        assert reason in str(error.value)
+        assert "'orders' to 'customers'" in str(error.value)

@@ -134,28 +134,15 @@ class SemanticEngine:
                 if target is None:
                     continue
                 target_columns = {c.name for c in target.columns}
-                try:
-                    local_raw, target_raw = self.graph._parse_on(join.on, join.to)
-                except ValueError as exc:
-                    report.errors.append(
-                        f"Source '{source.name}' has invalid join to '{join.to}': {exc}"
-                    )
-                    continue
-
-                local_cols = [
-                    col.strip() for col in local_raw.split(",") if col.strip()
-                ]
-                target_cols = [
-                    col.strip() for col in target_raw.split(",") if col.strip()
-                ]
-                for local_col in local_cols:
+                condition = self.graph.parse_join(source.name, join)
+                for local_col in condition.local_columns:
                     if local_col not in source_columns:
                         report.errors.append(
                             f"Source '{source.name}' joins to '{join.to}' on "
                             f"local column '{local_col}', but '{local_col}' is not "
                             f"in '{source.name}' columns list"
                         )
-                for target_col in target_cols:
+                for target_col in condition.target_columns:
                     if target_col not in target_columns:
                         report.errors.append(
                             f"Source '{source.name}' joins to '{join.to}' on "
@@ -165,7 +152,7 @@ class SemanticEngine:
 
                 if join.relationship not in {"many_to_one", "one_to_one"}:
                     continue
-                for local_col, target_col in zip(local_cols, target_cols, strict=False):
+                for local_col, target_col in condition.key_pairs:
                     if (
                         local_col in source_columns
                         and target_col in target_columns
