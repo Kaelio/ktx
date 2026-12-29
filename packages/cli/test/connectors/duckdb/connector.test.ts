@@ -277,4 +277,17 @@ describe('KtxDuckDbScanConnector', () => {
     expect(distinct).toEqual({ values: [], cardinality: 0 });
     await c.cleanup();
   });
+
+  it('runs queries with the DuckDB settings locked', async () => {
+    const c = connector();
+    const result = await c.executeReadOnly(
+      {
+        connectionId: 'warehouse',
+        sql: "SELECT current_setting('enable_external_access'), current_setting('lock_configuration')",
+      },
+      { runId: 't' },
+    );
+    expect(result.rows).toEqual([[false, true]]);
+    await c.cleanup();
+  });
 });

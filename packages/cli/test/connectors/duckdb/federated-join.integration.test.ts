@@ -118,6 +118,15 @@ describe('federated cross-catalog join (live DuckDB)', () => {
     }
   });
 
+  it('runs queries with the DuckDB settings locked', async () => {
+    const result = await executeFederatedQuery([], {
+      connectionId: '_ktx_federated',
+      connection: undefined,
+      sql: "SELECT current_setting('enable_external_access'), current_setting('lock_configuration')",
+    });
+    expect(result.rows).toEqual([[false, true]]);
+  });
+
   it('joins catalogs whose connection ids contain hyphens', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ktx-fed-hyphen-'));
     const booksPath = join(dir, 'books.db');
