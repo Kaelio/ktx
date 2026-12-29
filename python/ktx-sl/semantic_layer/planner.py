@@ -26,7 +26,9 @@ from semantic_layer.models import (
 from semantic_layer.parser import (
     ExpressionParser,
     parse_predicate,
+    quote_name,
     quote_reserved_identifiers,
+    to_alias,
 )
 
 # DIALECT CONVENTION:
@@ -195,7 +197,7 @@ class QueryPlanner:
             if any(c.name == bare for c in source.columns):
                 matches.append(source_name)
         if len(matches) == 1:
-            return f"{matches[0]}.{bare}"
+            return f"{quote_name(matches[0], self.dialect)}.{bare}"
         if len(matches) > 1:
             raise ValueError(
                 f"Column '{bare}' is ambiguous: it exists in multiple sources "
@@ -377,7 +379,7 @@ class QueryPlanner:
 
     @staticmethod
     def _qualified_measure_name(source_name: str, measure_name: str) -> str:
-        return f"{source_name}_{measure_name}"
+        return to_alias(f"{source_name}_{measure_name}")
 
     @staticmethod
     def _auto_measure_name(expr: str) -> str:
@@ -434,7 +436,7 @@ class QueryPlanner:
                 if exact:
                     src_name, measure_name = exact
                     resolved = self._resolve_measure_str(
-                        f"{src_name}.{measure_name}",
+                        f"{quote_name(src_name, self.dialect)}.{measure_name}",
                         set(),
                     )
                     if resolved.name != dep:
@@ -446,8 +448,9 @@ class QueryPlanner:
                 for src in self.sources.values():
                     mdef = next((md for md in src.measures if md.name == dep), None)
                     if mdef:
+                        source_ref = quote_name(src.name, self.dialect)
                         extra.append(
-                            self._resolve_measure_str(f"{src.name}.{dep}", set())
+                            self._resolve_measure_str(f"{source_ref}.{dep}", set())
                         )
                         existing_names.add(dep)
                         break
@@ -1579,7 +1582,7 @@ class QueryPlanner:
 
         for d in dimensions:
             leaf = d.field.split(".")[-1] if "." in d.field else d.field
-            col_name = d.field.replace(".", "_") if leaf in colliding else leaf
+            col_name = to_alias(d.field) if leaf in colliding else leaf
             columns.append(
                 ResolvedColumn(
                     name=col_name,

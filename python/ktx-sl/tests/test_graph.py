@@ -778,6 +778,18 @@ class TestParseJoin:
         condition = _parse("customer_id = group.id", to="group", dialect="mysql")
         assert condition.sql == "orders.customer_id = `group`.id"
 
+    def test_names_with_spaces_stay_quoted(self):
+        condition = _parse(
+            '"order notes".order_id = orders."order id" AND len > orders.qty',
+            source="order notes",
+            to="orders",
+        )
+        assert condition.sql == (
+            '"order notes".order_id = orders."order id"'
+            ' AND "order notes".len > orders.qty'
+        )
+        assert condition.key_pairs == (("order_id", "order id"),)
+
     @pytest.mark.parametrize(
         ("on", "reason"),
         [
