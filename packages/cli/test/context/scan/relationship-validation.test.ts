@@ -239,6 +239,42 @@ describe('relationship validation', () => {
     });
   });
 
+  it('counts unmatched rows without relying on NULL, which ClickHouse left joins do not return', async () => {
+    const executor = new InMemorySqliteExecutor();
+    const queries: string[] = [];
+    try {
+      executor.db.exec(`
+        CREATE TABLE accounts (id INTEGER NOT NULL, name TEXT);
+        CREATE TABLE users (id INTEGER NOT NULL, account_id INTEGER NOT NULL);
+        INSERT INTO accounts VALUES (1, 'a'), (2, 'b');
+        INSERT INTO users VALUES (10, 1), (11, 2);
+      `);
+      const testSchema = schema();
+      const dialect = getSqlDialectForDriver('sqlite');
+      const shared = { connectionId: 'warehouse', dialect, executor, ctx: { runId: 'marker' } };
+      const profiles = await profileKtxRelationshipSchema({ ...shared, driver: 'sqlite', schema: testSchema });
+      await validateKtxRelationshipDiscoveryCandidates({
+        ...shared,
+        candidates: generateKtxRelationshipDiscoveryCandidates(testSchema),
+        profiles,
+        tableCount: testSchema.tables.length,
+        executor: {
+          executeReadOnly: (input, ctx) => {
+            queries.push(input.sql);
+            return executor.executeReadOnly(input, ctx);
+          },
+        },
+      });
+    } finally {
+      executor.close();
+    }
+    expect(queries.length).toBeGreaterThan(0);
+    for (const sql of queries) {
+      expect(sql).toContain('parent_values.matched = 1');
+      expect(sql).not.toContain('parent_values.value IS');
+    }
+  });
+
   it('keeps over-budget candidates review-only without executing coverage SQL for them', async () => {
     executor = new InMemorySqliteExecutor();
     executor.db.exec(`

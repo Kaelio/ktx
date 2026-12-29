@@ -991,15 +991,20 @@ describe('local scan enrichment', () => {
       executor.db.exec(`
         CREATE TABLE accounts (id INTEGER NOT NULL);
         CREATE TABLE orders (id INTEGER NOT NULL, account_id INTEGER NOT NULL);
+        CREATE TABLE order_notes (id INTEGER NOT NULL, account_id INTEGER NOT NULL);
         INSERT INTO accounts (id) VALUES (1), (2);
         INSERT INTO orders (id, account_id) VALUES (10, 1), (10, 2), (11, 1), (12, 2);
+        INSERT INTO order_notes (id, account_id) SELECT id, account_id FROM orders;
       `);
+      const snapshot = noDeclaredRelationshipSnapshot();
+      const orders = snapshot.tables.find((table) => table.name === 'orders')!;
+      snapshot.tables.push({ ...orders, name: 'order_notes' });
       let failedQueries = 0;
       const scanConnector = {
         ...connector(),
         driver: 'sqlite' as const,
         capabilities: createKtxConnectorCapabilities({ readOnlySql: true, columnStats: true }),
-        introspect: vi.fn(async () => noDeclaredRelationshipSnapshot()),
+        introspect: vi.fn(async () => snapshot),
         executeReadOnly: async (query: KtxReadOnlyQueryInput, ctx: KtxScanContext) => {
           if (ctx.runId === 'gap-run-1' && failedQuery?.test(query.sql)) {
             failedQueries += 1;
