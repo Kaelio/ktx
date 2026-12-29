@@ -462,19 +462,29 @@ class QueryPlanner:
     def _qualify_duplicate_names(
         self, measures: list[ResolvedMeasure]
     ) -> list[ResolvedMeasure]:
-        """Qualify measure names that collide across different sources."""
+        """Give every measure a name of its own.
+
+        The source name tells most of them apart. `a * b` and `a + b` on one source
+        get the same generated name, so the second one also gets a number.
+        """
         name_counts = Counter(m.name for m in measures)
         colliding = {name for name, count in name_counts.items() if count > 1}
         if not colliding:
             return measures
+        used = {m.name: (m.expr, m.filter) for m in measures if m.name not in colliding}
         result = []
         for m in measures:
-            if m.name in colliding and m.source_name != "__derived__":
-                result.append(
-                    m.model_copy(update={"name": f"{m.source_name}_{m.name}"})
-                )
-            else:
-                result.append(m)
+            if m.name in colliding:
+                base = m.name
+                if not m.is_derived:
+                    base = self._qualified_measure_name(m.source_name, m.name)
+                name, number = base, 1
+                # The same measure requested twice stays one column.
+                while used.setdefault(name, (m.expr, m.filter)) != (m.expr, m.filter):
+                    number += 1
+                    name = f"{base}_{number}"
+                m = m.model_copy(update={"name": name})
+            result.append(m)
         return result
 
     def _expand_predefined_chains(
