@@ -104,6 +104,36 @@ def test_customers_without_orders_are_not_counted_as_orders(
     assert run(f"orders.{measure}", include_empty=False) == {"Pro": pro, "Team": team}
 
 
+@pytest.mark.parametrize(
+    "on",
+    [
+        "coalesce(customer_id, -1) = customers.id",
+        "customer_id = customers.id or (customer_id is null and customers.id = -1)",
+    ],
+)
+def test_orders_that_join_without_a_key_are_counted(on):
+    join = {**ORDERS["joins"][0], "on": on}
+    engine = make_engine(
+        {"customers": CUSTOMERS, "orders": {**ORDERS, "joins": [join]}},
+        dialect="sqlite",
+    )
+    sql = engine.query(
+        {"measures": ["orders.order_count"], "dimensions": ["customers.segment"]}
+    ).sql
+    db = sqlite3.connect(":memory:")
+    db.executescript("""
+        CREATE TABLE customers (id, segment);
+        INSERT INTO customers VALUES (-1, 'Guest'), (1, 'Pro'), (2, 'Free');
+        CREATE TABLE orders (coupon, customer_id, amount, status, cancelled_at);
+        INSERT INTO orders VALUES
+            (NULL, NULL, 20, 'paid', NULL),
+            (NULL, NULL, 30, 'paid', NULL),
+            (NULL, 1, 10, 'paid', NULL);
+    """)
+    assert dict(db.execute(sql)) == {"Guest": 2, "Pro": 1, "Free": 0}
+    db.close()
+
+
 def test_filter_on_count_finds_empty_groups(run):
     assert run("orders.order_count", filters=["orders.order_count = 0"]) == {"Free": 0}
 

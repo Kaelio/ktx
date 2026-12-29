@@ -55,6 +55,9 @@ _NULL_PROPAGATING = (
     exp.Sub,
 )
 
+# A join built only from these matches no row with a NULL key.
+_EQUI_JOIN = (exp.And, exp.Column, exp.EQ, exp.Identifier, exp.Literal, exp.Paren)
+
 
 def _qi(name: str, dialect: str) -> str:
     """Quote an identifier if it is a SQL reserved word or not a plain name."""
@@ -710,15 +713,25 @@ class SqlGenerator:
         if not plan.include_empty or join is None:
             return self._build_measure_expr(m, sources)
 
-        # A matched row has a non-NULL join key. The grain can be NULL: without a
-        # primary key it is every column.
+        # A row matched by `a = b` has a non-NULL join key. Any other join, such as
+        # `coalesce(a, -1) = b`, can match a NULL key, so check the grain too. Not
+        # always: without a primary key the grain is every column.
         on = parse_predicate(join.on, self.dialect)
-        keys = dict.fromkeys(
-            f"{column.sql(dialect=self.dialect)} IS NOT NULL"
+        columns = [
+            column.sql(dialect=self.dialect)
             for column in on.find_all(exp.Column)
             if column.table == m.source_name
-        )
-        expr = self._build_measure_expr(m, sources, row_exists=" OR ".join(keys))
+        ]
+        if not all(isinstance(node, _EQUI_JOIN) for node in on.walk()):
+            source = quote_name(m.source_name, self.dialect)
+            columns += [
+                self._qualify_expr(
+                    f"{source}.{quote_name(name, self.dialect)}", sources
+                )
+                for name in sources[m.source_name].grain
+            ]
+        row_exists = " OR ".join(f"{c} IS NOT NULL" for c in dict.fromkeys(columns))
+        expr = self._build_measure_expr(m, sources, row_exists=row_exists)
         return self._guard_count_divisors(expr)
 
     def _skips_missing_rows(self, expr: str, source_name: str) -> bool:
