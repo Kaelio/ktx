@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections import Counter
 
 import sqlglot
@@ -18,8 +19,11 @@ from semantic_layer.models import (
 from semantic_layer.parser import (
     _SQL_RESERVED,
     ExpressionParser,
+    is_plain_name,
     parse_predicate,
+    quote_name,
     quote_reserved_identifiers,
+    to_alias,
 )
 
 # DIALECT CONVENTION:
@@ -36,21 +40,41 @@ from semantic_layer.parser import (
 logger = logging.getLogger(__name__)
 
 
-def _qi(name: str) -> str:
-    """Quote an identifier if it is a SQL reserved word."""
+def _qi(name: str, dialect: str) -> str:
+    """Quote an identifier if it is a SQL reserved word or not a plain name."""
     if name.lower() in _SQL_RESERVED:
         return f'"{name}"'
-    return name
+    return quote_name(name, dialect)
+
+
+def _unquoted(ref: str) -> str:
+    """A reference in the form used to compare ORDER BY fields."""
+    return re.sub(r'["`\[\]]', "", ref).lower()
+
+
+def _table_ref(src: SourceDefinition, dialect: str) -> str | None:
+    """The table to read, as ingest writes it: `schema.name`, without quotes."""
+    if is_plain_name(src.name) or not src.table:
+        return src.table
+    path = src.table.removesuffix(src.name)
+    if path == src.table or (path and not path.endswith(".")):
+        return src.table
+    return f"{path}{quote_name(src.name, dialect)}"
 
 
 def _build_on_clause(
-    from_source: str, from_column: str, to_source: str, to_column: str
+    from_source: str,
+    from_column: str,
+    to_source: str,
+    to_column: str,
+    dialect: str,
 ) -> str:
     """Build ON clause supporting composite keys (comma-separated columns)."""
     from_cols = [c.strip() for c in from_column.split(",")]
     to_cols = [c.strip() for c in to_column.split(",")]
     conditions = [
-        f"{_qi(from_source)}.{_qi(fc)} = {_qi(to_source)}.{_qi(tc)}"
+        f"{_qi(from_source, dialect)}.{_qi(fc, dialect)}"
+        f" = {_qi(to_source, dialect)}.{_qi(tc, dialect)}"
         for fc, tc in zip(from_cols, to_cols)
     ]
     return " AND ".join(conditions)
@@ -250,7 +274,9 @@ class SqlGenerator:
         assigned_aliases: set[str] = set(sources) | set(plan.sources_used)
         cte_aliases: list[str] = []
         for group in plan.measure_groups:
-            alias = self._unique_cte_alias(f"{group.source_name}_agg", assigned_aliases)
+            alias = self._unique_cte_alias(
+                to_alias(f"{group.source_name}_agg"), assigned_aliases
+            )
             cte_aliases.append(alias)
             cte_dim_keys = per_cte_dims[group.source_name]
             cte_sql = self._build_agg_cte(group, plan, sources, cte_dim_keys)
@@ -348,7 +374,11 @@ class SqlGenerator:
                 continue
             join_ref = self._source_ref(next_source, sources)
             on_clause = _build_on_clause(
-                join.from_source, join.from_column, join.to_source, join.to_column
+                join.from_source,
+                join.from_column,
+                join.to_source,
+                join.to_column,
+                self.dialect,
             )
             parts.append(f"  JOIN {join_ref} ON {on_clause}")
             joined_sources.add(next_source)
@@ -528,12 +558,13 @@ class SqlGenerator:
             src = sources.get(name)
             if src and src.is_sql_source and src.sql:
                 sql_text = src.sql.strip()
+                cte_name = quote_name(name, self.dialect)
                 inner_ctes, final_select = self._extract_inner_ctes(sql_text)
                 if inner_ctes:
                     # Promote inner CTEs with prefixed names
                     renames: list[tuple[str, str]] = []
                     for inner_name, inner_body in inner_ctes:
-                        prefixed = f"{name}__{inner_name}"
+                        prefixed = to_alias(f"{name}__{inner_name}")
                         renames.append((inner_name, prefixed))
 
                     # Apply all renames to inner CTE bodies and final SELECT
@@ -544,7 +575,7 @@ class SqlGenerator:
                             renamed_body = self._rename_table_ref(
                                 renamed_body, old, new
                             )
-                        prefixed = f"{name}__{inner_name}"
+                        prefixed = to_alias(f"{name}__{inner_name}")
                         promoted.append((prefixed, renamed_body))
 
                     renamed_final = final_select
@@ -553,9 +584,9 @@ class SqlGenerator:
 
                     for prefixed, body in promoted:
                         ctes.append(f"{prefixed} AS (\n{body}\n)")
-                    ctes.append(f"{name} AS (\n{renamed_final}\n)")
+                    ctes.append(f"{cte_name} AS (\n{renamed_final}\n)")
                 else:
-                    ctes.append(f"{name} AS (\n{sql_text}\n)")
+                    ctes.append(f"{cte_name} AS (\n{sql_text}\n)")
         return ctes
 
     def _extract_inner_ctes(self, sql_text: str) -> tuple[list[tuple[str, str]], str]:
@@ -617,8 +648,6 @@ class SqlGenerator:
                 old_name,
                 new_name,
             )
-            import re
-
             return re.sub(rf"\b{re.escape(old_name)}\b", new_name, sql_text)
 
     def _build_select_columns(
@@ -829,14 +858,19 @@ class SqlGenerator:
         if actual_source != join.to_source:
             # This is an aliased join: JOIN actual_table AS alias
             src = sources.get(actual_source)
+            alias = quote_name(join.to_source, self.dialect)
             if src and src.is_table_source and src.table:
-                join_ref = f"{src.table} AS {join.to_source}"
+                join_ref = f"{_table_ref(src, self.dialect)} AS {alias}"
             else:
-                join_ref = f"{actual_source} AS {join.to_source}"
+                join_ref = f"{quote_name(actual_source, self.dialect)} AS {alias}"
         else:
             join_ref = self._source_ref(join.to_source, sources)
         on_clause = _build_on_clause(
-            join.from_source, join.from_column, join.to_source, join.to_column
+            join.from_source,
+            join.from_column,
+            join.to_source,
+            join.to_column,
+            self.dialect,
         )
         return f"{join_type} {join_ref} ON {on_clause}"
 
@@ -944,7 +978,7 @@ class SqlGenerator:
     ) -> str:
         leaf = dim.field.split(".")[-1] if "." in dim.field else dim.field
         if colliding_leaves and leaf in colliding_leaves:
-            alias = dim.field.replace(".", "_")
+            alias = to_alias(dim.field)
         else:
             alias = leaf
         if dim.granularity:
@@ -953,23 +987,26 @@ class SqlGenerator:
 
     def _resolve_order_field(self, field: str, plan: ResolvedPlan) -> str:
         colliding = self._colliding_dim_leaves(plan.dimensions)
-        field_lower = field.lower()
+        field_lower = _unquoted(field)
         for measure in plan.measures:
-            if field_lower == measure.name.lower():
+            if field_lower == _unquoted(measure.name):
                 return measure.name
-            if field_lower == measure.expr.lower():
+            if field_lower == _unquoted(measure.expr):
                 return measure.name
-            if measure.qualified_ref and field_lower == measure.qualified_ref.lower():
+            if measure.qualified_ref and field_lower == _unquoted(
+                measure.qualified_ref
+            ):
                 return measure.name
+            source_ref = _unquoted(f"{measure.source_name}.{measure.name}")
             if (
                 measure.source_name not in {"__derived__", ""}
-                and field_lower == f"{measure.source_name}.{measure.name}".lower()
+                and field_lower == source_ref
             ):
                 return measure.name
 
         for dim in plan.dimensions:
             alias = self._dimension_alias(dim, colliding)
-            if field_lower == dim.field.lower() or field_lower == alias.lower():
+            if field_lower == _unquoted(dim.field) or field_lower == _unquoted(alias):
                 return alias
 
         raise ValueError(
@@ -1229,7 +1266,7 @@ class SqlGenerator:
 
     def _source_ref(self, name: str, sources: dict[str, SourceDefinition]) -> str:
         """Get the FROM reference for a source (table or CTE name)."""
-        qname = _qi(name)
+        qname = _qi(name, self.dialect)
         src = sources.get(name)
         if not src and name in self._alias_map:
             actual_name = self._alias_map[name]
@@ -1240,15 +1277,13 @@ class SqlGenerator:
                     f"'{actual_name}', which is not defined"
                 )
             if actual_src.is_table_source and actual_src.table:
-                return f"{actual_src.table} AS {qname}"
-            if actual_src.is_sql_source:
-                return f"{_qi(actual_name)} AS {qname}"
-            return f"{_qi(actual_name)} AS {qname}"
+                return f"{_table_ref(actual_src, self.dialect)} AS {qname}"
+            return f"{_qi(actual_name, self.dialect)} AS {qname}"
         if not src:
             raise ValueError(f"Cannot generate SQL: source '{name}' is not defined")
         if src.is_sql_source:
             return qname  # references the CTE
-        return f"{src.table} AS {qname}" if src.table else qname
+        return f"{_table_ref(src, self.dialect)} AS {qname}" if src.table else qname
 
     # ── Computed column expansion ─────────────────────────────────────
 
