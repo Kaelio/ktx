@@ -6,6 +6,7 @@ from collections import Counter
 
 import sqlglot
 from sqlglot import exp
+from sqlglot.dialects.dialect import Dialect
 
 from semantic_layer.graph import RELATIONSHIP_INVERSE
 from semantic_layer.models import (
@@ -734,6 +735,13 @@ class SqlGenerator:
         # Translate custom functions (median, percentile, count_distinct)
         expr = self._translate_custom_funcs(expr)
 
+        if "/" in expr:
+            tree = sqlglot.parse_one(
+                f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
+                read=self.dialect,
+            )
+            expr = self._keep_fractions(tree).expressions[0].sql(dialect=self.dialect)
+
         conditions = []
         if row_exists and not self._skips_missing_rows(expr, m.source_name):
             conditions.append(row_exists)
@@ -937,6 +945,20 @@ class SqlGenerator:
                 return func_name, inner
         return None, None
 
+    def _keep_fractions(self, node: exp.Expression) -> exp.Expression:
+        """Divide totals without rounding down, as `/` does between integers.
+
+        A division inside an aggregate, such as `sum(cents / 100)`, stays as written.
+        """
+        if Dialect.get_or_raise(self.dialect).TYPED_DIVISION:
+            for div in list(node.find_all(exp.Div)):
+                if not div.find_ancestor(exp.AggFunc):
+                    # `1e0` rather than `1.0`: Athena rounds a decimal quotient to
+                    # the scale of its operands.
+                    one = exp.Literal.number("1e0")
+                    div.set("this", exp.Mul(this=div.this, expression=one))
+        return node
+
     def _parse_operand(self, expr: str) -> exp.Expression:
         """Parse an expression to inline into another, e.g. `a - b` into `x / c`."""
         node = sqlglot.parse_one(f"SELECT {expr}", read=self.dialect).expressions[0]
@@ -952,6 +974,7 @@ class SqlGenerator:
             f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
             read=self.dialect,
         )
+        self._keep_fractions(tree)
 
         def _replace(node):
             if (
@@ -1257,7 +1280,7 @@ class SqlGenerator:
 
         # AST-based rewriting for robustness
         try:
-            condition = parse_predicate(filter_expr, self.dialect)
+            condition = self._keep_fractions(parse_predicate(filter_expr, self.dialect))
 
             def _rewrite(node):
                 if isinstance(node, (exp.AggFunc, exp.Anonymous)):
@@ -1542,14 +1565,11 @@ class SqlGenerator:
                 qualified = f"{m.source_name}.{m.name}"
                 measure_expr_map[qualified] = measure_expr_map[m.name]
 
-        if not measure_expr_map:
-            return f
-
         # Use AST to find and replace column references matching measure names
         try:
             condition = parse_predicate(f, self.dialect)
-
-            changed = False
+            changed = condition.find(exp.Div) is not None
+            self._keep_fractions(condition)
 
             def _replace(node):
                 nonlocal changed
