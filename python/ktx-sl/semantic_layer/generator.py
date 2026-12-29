@@ -379,7 +379,7 @@ class SqlGenerator:
             select_cols.append(f"{dk['expr']} AS {dk['alias']}")
 
         for m in group.measures:
-            measure_expr = self._build_measure_expr(m, sources)
+            measure_expr = self._build_measure_expr(m, plan, sources)
             select_cols.append(f"{measure_expr} AS {m.name}")
 
         parts.append("  SELECT\n    " + ",\n    ".join(select_cols))
@@ -726,6 +726,7 @@ class SqlGenerator:
     def _build_measure_expr(
         self,
         m: ResolvedMeasure,
+        plan: ResolvedPlan,
         sources: dict[str, SourceDefinition],
         row_exists: str | None = None,
     ) -> str:
@@ -735,7 +736,16 @@ class SqlGenerator:
         # Translate custom functions (median, percentile, count_distinct)
         expr = self._translate_custom_funcs(expr)
 
-        if "/" in expr:
+        used = {
+            other.name: self._build_measure_expr(other, plan, sources)
+            for other in plan.measures
+            if other.name in m.depends_on
+        }
+        if used:
+            expr = self._substitute_measure_refs(expr, used)
+            if m.filter:
+                expr = self._guard_count_divisors(expr)
+        elif "/" in expr:
             tree = sqlglot.parse_one(
                 f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
                 read=self.dialect,
@@ -761,7 +771,7 @@ class SqlGenerator:
         """Build a measure that ignores the row a LEFT JOIN adds when nothing matches."""
         join = next((j for j in plan.joins if j.to_source == m.source_name), None)
         if not plan.include_empty or join is None:
-            return self._build_measure_expr(m, sources)
+            return self._build_measure_expr(m, plan, sources)
 
         # A row matched by `a = b` has a non-NULL join key. Any other join, such as
         # `coalesce(a, -1) = b`, can match a NULL key, so check the grain too. Not
@@ -781,7 +791,7 @@ class SqlGenerator:
                 for name in sources[m.source_name].grain
             ]
         row_exists = " OR ".join(f"{c} IS NOT NULL" for c in dict.fromkeys(columns))
-        expr = self._build_measure_expr(m, sources, row_exists=row_exists)
+        expr = self._build_measure_expr(m, plan, sources, row_exists=row_exists)
         return self._guard_count_divisors(expr)
 
     def _skips_missing_rows(self, expr: str, source_name: str) -> bool:
