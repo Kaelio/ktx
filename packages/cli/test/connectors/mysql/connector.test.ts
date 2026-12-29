@@ -244,6 +244,15 @@ describe('KtxMysqlScanConnector', () => {
     ).toMatchObject({ supportBigNumbers: true, bigNumberStrings: false });
   });
 
+  it('returns date and time values as text instead of shifting them to the local time zone', () => {
+    expect(
+      mysqlConnectionPoolConfigFromConfig({
+        connectionId: 'warehouse',
+        connection: { driver: 'mysql', host: 'db.example.test', database: 'analytics', username: 'reader' },
+      }),
+    ).toMatchObject({ dateStrings: true });
+  });
+
   it('defaults and validates MySQL maxConnections', () => {
     const baseConnection: KtxMysqlConnectionConfig = {
       driver: 'mysql',
