@@ -1,6 +1,6 @@
 [project]
 name = "ktx-daemon"
-version = "0.18.4"
+version = "0.18.5"
 description = "Portable compute package for ktx semantic-layer operations"
 readme = "README.md"
 requires-python = ">=3.13"
