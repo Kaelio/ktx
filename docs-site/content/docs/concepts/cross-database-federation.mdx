@@ -156,6 +156,10 @@ DuckDB attaches every member database with read-only access. Federated queries
 are `SELECT`/`WITH` only. No writes, no DDL, and no mutations reach any member
 database through the federation engine.
 
+A federated query can only read the attached databases. Reading other files or
+URLs, for example with `read_csv`, `read_parquet`, or a view over a Parquet
+file, is refused.
+
 ## Current limitations
 
 - **Raw SQL joins only.** Cross-database joins are written as raw SQL; declaring
