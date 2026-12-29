@@ -19,7 +19,7 @@ jobs:
   notify:
     name: Notify
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     if: |
       github.event.sender.type != 'Bot' &&
       github.event.sender.login != 'codecov-commenter' &&
@@ -44,5 +44,5 @@ jobs:
               --header "anthropic-version: 2026-10-21" \
               --header "Content-Type: application/json" \
               --data @- "$FIRE_URL" >/dev/null
-      - name: Hold the slot to stay under 30 notifications an hour
-        run: sleep 120
+      - name: Hold the slot so a burst of events costs at most 6 calls an hour
+        run: sleep 600
