@@ -82,6 +82,7 @@ const MIN_SOURCE_COVERAGE = 0.9;
 const MAX_VIOLATION_RATIO = 0.01;
 // Below this, the match has more than a 1 in 150 (e^-5) chance of being a coincidence.
 const MIN_KEY_EVIDENCE_NATS = 5;
+const MAX_KEYS_PER_TABLE_PAIR = 3;
 
 function enabledTables(schema: KtxEnrichedSchema): KtxEnrichedTable[] {
   return schema.tables.filter((table) => table.enabled);
@@ -188,6 +189,7 @@ function tupleEquality(columns: number): string {
   );
 }
 
+// Counts NULL as a value, so that adding a column can never lower the count.
 function buildTupleDistinctSql(input: {
   dialect: KtxSqlDialect;
   table: KtxTableRef;
@@ -197,7 +199,6 @@ function buildTupleDistinctSql(input: {
   return [
     'WITH tuple_values AS (',
     `SELECT DISTINCT ${aliasedTupleSelect(input.dialect, input.columns)} FROM ${tableSql}`,
-    `WHERE ${nonNullPredicate(input.dialect, input.columns)}`,
     ')',
     'SELECT COUNT(*) AS distinct_count FROM tuple_values',
   ].join(' ');
@@ -593,14 +594,15 @@ export async function discoverKtxCompositeRelationships(
     const inSource = (columns: readonly KtxEnrichedColumn[]) =>
       columns.flatMap((column) => sourceColumns.get(column.name) ?? []);
     const source = probeFor(pair.sourceTable);
-    const sourceTuples = await source.distinctCount(inSource(pair.key));
-    if ((await source.distinctCount(inSource([...pair.key, ...leftOut]))) <= sourceTuples) {
+    const splitsSourceTuples = async (columns: readonly KtxEnrichedColumn[]): Promise<boolean> =>
+      (await source.distinctCount(inSource([...pair.key, ...columns]))) >
+      (await source.distinctCount(inSource(pair.key)));
+    if (!(await splitsSourceTuples(leftOut))) {
       return false;
     }
     for (const column of leftOut) {
       const finer = [...pair.key, column].map((item) => item.name);
-      const coverage = await coverageOf(pair.target, pair.sourceTable, finer);
-      if (coverage.parentDistinct > sourceTuples && isCovered(coverage)) {
+      if ((await splitsSourceTuples([column])) && isCovered(await coverageOf(pair.target, pair.sourceTable, finer))) {
         return true;
       }
     }
@@ -628,31 +630,48 @@ export async function discoverKtxCompositeRelationships(
         if (budget?.check()) {
           break;
         }
-        const key = await probe.findKey(columns);
-        if (!key || key.length < 2) {
-          continue;
-        }
-        const targetKey = primaryKeyCandidate({
-          table,
-          columns: key,
-          profiles,
-          rowCount: probe.rowCount,
-          distinctCount: await probe.distinctCount(key),
-        });
-        primaryKeys.set(targetKey.id, targetKey);
-        const coverage = await coverageOf(sourceTable, table, targetKey.columns);
-        const doubts: string[] = [];
-        if (isCovered(coverage)) {
-          if (!key.every(hasKeyName) && keyEvidenceNats(coverage) < MIN_KEY_EVIDENCE_NATS) {
-            doubts.push('weak_key_evidence');
+        const triedKeys = new Set<string>();
+        const columnSets = [columns];
+        for (const columnSet of columnSets) {
+          if (triedKeys.size >= MAX_KEYS_PER_TABLE_PAIR || budget?.check()) {
+            break;
           }
-          if (await isCoarserThanSource({ sourceTable, target: table, key, shared: columns })) {
-            doubts.push('source_has_finer_shared_key');
+          const key = await probe.findKey(columnSet);
+          if (!key || key.length < 2) {
+            continue;
           }
-        }
-        const relationship = compositeRelationship({ sourceTable, targetKey, coverage, doubts });
-        if (relationship.status !== 'rejected') {
-          relationships.push(relationship);
+          const targetKey = primaryKeyCandidate({
+            table,
+            columns: key,
+            profiles,
+            rowCount: probe.rowCount,
+            distinctCount: await probe.distinctCount(key),
+          });
+          primaryKeys.set(targetKey.id, targetKey);
+          if (triedKeys.has(targetKey.id)) {
+            continue;
+          }
+          triedKeys.add(targetKey.id);
+          const coverage = await coverageOf(sourceTable, table, targetKey.columns);
+          const covered = isCovered(coverage);
+          const doubts: string[] = [];
+          if (covered) {
+            if (!key.every(hasKeyName) && keyEvidenceNats(coverage) < MIN_KEY_EVIDENCE_NATS) {
+              doubts.push('weak_key_evidence');
+            }
+            if (await isCoarserThanSource({ sourceTable, target: table, key, shared: columns })) {
+              doubts.push('source_has_finer_shared_key');
+            }
+          }
+          const relationship = compositeRelationship({ sourceTable, targetKey, coverage, doubts });
+          if (relationship.status !== 'rejected') {
+            relationships.push(relationship);
+          }
+          if (covered) {
+            break;
+          }
+          // Any other key of the target lacks at least one column of the key that did not match.
+          columnSets.push(...key.map((column) => columnSet.filter((item) => item !== column)));
         }
       }
     } catch (error) {

@@ -31,7 +31,7 @@ class TestSqliteExecutor implements KtxRelationshipReadOnlyExecutor {
   }
 }
 
-type Row = Record<string, string | number>;
+type Row = Record<string, string | number | null>;
 
 function grid(sizes: Record<string, number>): Row[] {
   return Object.entries(sizes).reduce<Row[]>(
@@ -43,7 +43,7 @@ function grid(sizes: Record<string, number>): Row[] {
 async function detect(tables: Record<string, Row[]>, failOn?: RegExp) {
   const db = new Database(':memory:');
   const dialect = getSqlDialectForDriver('sqlite');
-  const sqlType = (value: string | number) =>
+  const sqlType = (value: string | number | null) =>
     typeof value === 'string' ? 'TEXT' : Number.isInteger(value) ? 'INTEGER' : 'REAL';
   const snapshot: KtxSchemaSnapshot = {
     connectionId: 'warehouse', driver: 'sqlite', extractedAt: '2026-01-01T00:00:00.000Z', scope: {}, metadata: {},
@@ -109,6 +109,24 @@ describe('composite relationship discovery detector', () => {
       returns: [...keys, ...keys].map((row, index) => ({ units: index % 3, status: 'late', ...row, created_at: `b${index}` })),
     });
     expect(joins).toEqual(['accepted returns.(region,period)->shipments.(region,period)']);
+  });
+
+  it('finds a key next to shared columns with nulls', async () => {
+    const lines = grid({ order_id: 20, line_number: 5 }).map((row, index) => ({
+      ...row, note: index === 10 || index === 11 ? null : 'n', source: index === 20 || index === 21 ? null : 's',
+    }));
+    const { joins } = await detect({ lines, shipments: [...lines, ...lines].map((row) => ({ ...row, note: 'x', source: 'y' })) });
+    expect(joins).toEqual(['accepted shipments.(order_id,line_number)->lines.(order_id,line_number)']);
+  });
+
+  it('tries the other keys of a table when the first one does not match', async () => {
+    const parents = Array.from({ length: 100 }, (_, index) => ({
+      a_id: index % 10, b_id: Math.floor(index / 10), c_id: 50 + (index % 20), d_id: 70 + Math.floor(index / 20),
+    }));
+    const { joins } = await detect({ parents, children: [...parents, ...parents].map((row) => ({ ...row, a_id: row.a_id + 500, b_id: row.b_id + 500 })) });
+    expect(joins).toEqual(['accepted children.(c_id,d_id)->parents.(c_id,d_id)']);
+    const other = await detect({ parents, children: [...parents, ...parents].map((row) => ({ ...row, c_id: row.c_id + 500, d_id: row.d_id + 500 })) });
+    expect(other.joins).toEqual(['accepted children.(a_id,b_id)->parents.(a_id,b_id)']);
   });
 
   it('keeps a key column that only a few rows need', async () => {
