@@ -358,8 +358,29 @@ class QueryPlanner:
         source = self.sources[self.graph.alias_map.get(source_name, source_name)]
         mdef = next(md for md in source.measures if md.name == measure_name)
         others = {md.name for md in source.measures} - {measure_name}
-        parsed = self.parser.parse(mdef.expr, known_measure_names=others)
+        expr = self._qualify_aggregated_columns(
+            mdef.expr, source_name, others & {c.name for c in source.columns}
+        )
+        mdef = mdef.model_copy(update={"expr": expr})
+        parsed = self.parser.parse(expr, known_measure_names=others)
         return mdef, sorted(parsed.depends_on_measures)
+
+    def _qualify_aggregated_columns(
+        self, expr: str, source_name: str, ambiguous: set[str]
+    ) -> str:
+        """Tell the column in `avg(amount)` from a measure that is also named `amount`."""
+        if not ambiguous:
+            return expr
+        tree = parse_predicate(expr, self.dialect)
+        columns = [
+            column
+            for aggregate in outermost_aggregates(tree)
+            for column in aggregate.find_all(exp.Column)
+            if not column.table and column.name in ambiguous
+        ]
+        for column in columns:
+            column.set("table", exp.to_identifier(source_name))
+        return tree.sql(dialect=self.dialect) if columns else expr
 
     def _predefined_ref(self, column: exp.Expression) -> tuple[str, str] | None:
         """The (source, measure) that a column node names, if it names one."""
