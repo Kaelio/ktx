@@ -111,8 +111,7 @@ class QueryPlanner:
             ResolvedJoin(
                 from_source=e.from_source,
                 to_source=e.to_source,
-                from_column=e.from_column,
-                to_column=e.to_column,
+                on=e.on,
                 relationship=e.relationship,
             )
             for e in tree.edges
@@ -139,15 +138,7 @@ class QueryPlanner:
         columns = self._build_columns(measures, dimensions)
 
         # 12. Build join path descriptions
-        join_paths = []
-        for j in joins:
-            from_cols = [c.strip() for c in j.from_column.split(",")]
-            to_cols = [c.strip() for c in j.to_column.split(",")]
-            conditions = " AND ".join(
-                f"{j.from_source}.{fc} = {j.to_source}.{tc}"
-                for fc, tc in zip(from_cols, to_cols)
-            )
-            join_paths.append(f"{conditions} ({j.relationship})")
+        join_paths = [f"{j.on} ({j.relationship})" for j in joins]
 
         # 13. Resolve order_by
         order_by_clauses = []
@@ -1334,7 +1325,7 @@ class QueryPlanner:
             source = self.sources.get(actual_source)
             if not source:
                 return False
-            from_cols = {c.strip() for c in edge.from_column.split(",")}
+            from_cols = set(edge.from_key_columns)
             grain_cols = {c.strip() for c in source.grain}
             return from_cols == grain_cols
 

@@ -1,5 +1,7 @@
 """End-to-end tests through the full SemanticEngine stack."""
 
+import sqlite3
+
 import pytest
 import sqlglot
 import yaml
@@ -1643,3 +1645,85 @@ class TestUnqualifiedMeasureResolution:
     def test_bare_aggregate_not_resolved(self, engine):
         with pytest.raises(ValueError, match="does not reference any source"):
             engine.query({"measures": ["sum(amount)"], "dimensions": []})
+
+
+class TestJoinConditions:
+    """Every part of a join's `on` must reach the generated SQL."""
+
+    @staticmethod
+    def _engine(on):
+        from conftest import make_engine
+
+        return make_engine(
+            {
+                "orders": {
+                    "name": "orders",
+                    "table": "orders",
+                    "grain": ["id"],
+                    "columns": [
+                        {"name": "id", "type": "number"},
+                        {"name": "customer_id", "type": "number"},
+                        {"name": "payer_id", "type": "number"},
+                        {"name": "day", "type": "time"},
+                        {"name": "amount", "type": "number"},
+                    ],
+                    "joins": [{"to": "plans", "on": on, "relationship": "many_to_one"}],
+                    "measures": [{"name": "revenue", "expr": "sum(amount)"}],
+                },
+                "plans": {
+                    "name": "plans",
+                    "table": "plans",
+                    "grain": ["id"],
+                    "columns": [
+                        {"name": "id", "type": "number"},
+                        {"name": "customer_id", "type": "number"},
+                        {"name": "starts", "type": "time"},
+                        {"name": "ends", "type": "time"},
+                        {"name": "plan", "type": "string"},
+                    ],
+                },
+            },
+            dialect="sqlite",
+        )
+
+    @pytest.mark.parametrize(
+        ("on", "expected"),
+        [
+            (
+                "customer_id = plans.customer_id"
+                " AND day >= plans.starts AND day < plans.ends",
+                [("free", 10), ("pro", 20)],
+            ),
+            (
+                "customer_id = plans.id OR payer_id = plans.id",
+                [("free", 30), ("pro", 40)],
+            ),
+            ("plans.id = payer_id", [("free", None), ("pro", 40)]),
+        ],
+    )
+    def test_executed_rows(self, on, expected):
+        db = sqlite3.connect(":memory:")
+        db.executescript(
+            """
+            CREATE TABLE orders (id, customer_id, payer_id, day, amount);
+            CREATE TABLE plans (id, customer_id, starts, ends, plan);
+            INSERT INTO plans VALUES
+              (1, 1, '2026-01-01', '2026-02-01', 'free'),
+              (2, 1, '2026-02-01', '2026-03-01', 'pro');
+            INSERT INTO orders VALUES
+              (1, 1, 9, '2026-01-10', 10),
+              (2, 1, 9, '2026-02-10', 20),
+              (3, 8, 2, '2026-02-11', 40);
+            """
+        )
+        result = self._engine(on).query(
+            {"measures": ["orders.revenue"], "dimensions": ["plans.plan"]}
+        )
+        assert db.execute(result.sql).fetchall() == expected
+
+    def test_validate_checks_columns_outside_the_key(self):
+        report = self._engine(
+            "customer_id = plans.customer_id AND shipped_at >= plans.valid_from"
+        ).validate()
+        assert any("local column 'shipped_at'" in e for e in report.errors)
+        assert any("target column 'valid_from'" in e for e in report.errors)

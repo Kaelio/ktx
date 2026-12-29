@@ -221,8 +221,7 @@ class MeasureGroup(BaseModel):
 class ResolvedJoin(BaseModel):
     from_source: str
     to_source: str
-    from_column: str
-    to_column: str
+    on: str
     relationship: str
 
 

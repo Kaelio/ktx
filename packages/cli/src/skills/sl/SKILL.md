@@ -137,7 +137,7 @@ joins:
     alias: primary_customer                          # optional - lets you join the same target twice
 ```
 
-- `on` format: `local_col = TARGET.target_col`. Always qualify the right side with the target source name.
+- `on` format: `local_col = TARGET.target_col`. Always qualify target columns with the target source name. Add further conditions with `AND` when the key alone matches too many rows, e.g. `customer_id = plans.customer_id AND order_date >= plans.valid_from AND order_date < plans.valid_to`.
 - `relationship` is the cardinality **from this source to the target**. Most joins are `many_to_one` (FK → PK on the parent).
 
 ### Measures
