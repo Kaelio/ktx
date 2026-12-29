@@ -6,6 +6,7 @@ import { resolveStringReference } from '../shared/string-reference.js';
 import { getSqlDialectForDriver } from '../../context/connections/dialects.js';
 import { assertReadOnlySql, limitSqlForExecution } from '../../context/connections/read-only-sql.js';
 import { jsonSafeRows } from '../shared/duckdb-json-safe.js';
+import { lockDuckDbQuerySettings } from './query-settings.js';
 import {
   connectorTestFailure,
   createKtxConnectorCapabilities,
@@ -282,7 +283,9 @@ export class KtxDuckDbScanConnector implements KtxScanConnector {
         throw new Error(`File not found: ${this.dbPath}`);
       }
       this.instance = await DuckDBInstance.create(this.dbPath, { access_mode: 'read_only' });
-      this.connection = await this.instance.connect();
+      const connection = await this.instance.connect();
+      await lockDuckDbQuerySettings(connection);
+      this.connection = connection;
     }
     return this.connection;
   }
