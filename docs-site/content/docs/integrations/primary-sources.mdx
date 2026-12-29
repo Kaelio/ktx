@@ -121,6 +121,7 @@ This helps **ktx** understand how your team actually queries the data.
 - Named parameters converted to positional (`$1`, `$2`, ...)
 - Supports `COUNT(*) FILTER (WHERE ...)` for null analysis
 - Full support for PostgreSQL types: `uuid`, `jsonb`, `timestamptz`, `numeric`, `text[]`, etc.
+- `date` and `timestamp` values are returned as PostgreSQL shows them, whatever the time zone of the machine that runs **ktx**; `timestamptz` is returned in UTC
 
 ---
 
@@ -461,6 +462,7 @@ connections:
 - Uses `LIMIT X OFFSET Y` for pagination
 - Multi-database scanning uses `schemas` as the selected database list
 - Supports 20+ MySQL types including `enum`, `json`, `datetime`, `decimal`
+- `DATE`, `DATETIME`, and `TIMESTAMP` values are returned as MySQL shows them, whatever the time zone of the machine that runs **ktx**
 - Table comments extracted with InnoDB metadata prefix stripping
 
 ---
