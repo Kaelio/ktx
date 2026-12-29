@@ -85,7 +85,7 @@ const fixtures: DialectFixture[] = [
     textLengthExpression: 'CHAR_LENGTH(CAST(`status` AS CHAR))',
     castToText: 'CAST(`status` AS CHAR)',
     sampleValueAggregation:
-      '(SELECT GROUP_CONCAT(CAST(value AS CHAR) SEPARATOR 0x1F) FROM (SELECT status AS value FROM orders) AS relationship_profile_values)',
+      '(SELECT GROUP_CONCAT(CAST(value AS CHAR) SEPARATOR CHAR(31)) FROM (SELECT status AS value FROM orders) AS relationship_profile_values)',
     cardinalityContains: 'SELECT COUNT(DISTINCT val) AS cardinality',
     randomizedCardinalityContains: 'ORDER BY RAND()',
     distinctValuesContains: 'SELECT DISTINCT CAST(`status` AS CHAR) AS val',
