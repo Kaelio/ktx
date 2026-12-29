@@ -178,14 +178,7 @@ class SqlGenerator:
 
         # ORDER BY
         if plan.order_by:
-            order_parts = []
-            for ob in plan.order_by:
-                field = self._resolve_order_field(ob.field, plan)
-                direction = (
-                    ob.direction.upper() if ob.direction.lower() != "asc" else ""
-                )
-                order_parts.append(f"{field} {direction}".strip())
-            parts.append("ORDER BY " + ", ".join(order_parts))
+            parts.append(self._build_order_by(plan))
         elif dim_exprs:
             parts.append(
                 "ORDER BY " + ", ".join(str(i) for i in range(1, len(dim_exprs) + 1))
@@ -344,14 +337,7 @@ class SqlGenerator:
 
         # ORDER BY
         if plan.order_by:
-            order_parts = []
-            for ob in plan.order_by:
-                field = self._resolve_order_field(ob.field, plan)
-                direction = (
-                    ob.direction.upper() if ob.direction.lower() != "asc" else ""
-                )
-                order_parts.append(f"{field} {direction}".strip())
-            parts.append("ORDER BY " + ", ".join(order_parts))
+            parts.append(self._build_order_by(plan))
         elif all_dim_keys:
             parts.append(
                 "ORDER BY " + ", ".join(str(i) for i in range(1, len(all_dim_keys) + 1))
@@ -1122,6 +1108,26 @@ class SqlGenerator:
         if dim.granularity:
             alias = f"{alias}_{dim.granularity}"
         return alias
+
+    def _build_order_by(self, plan: ResolvedPlan) -> str:
+        """Build ORDER BY for the requested fields, with groups without data last.
+
+        An ascending dimension keeps the database's own NULL order. sqlglot would
+        write it as a CASE on the dimension's expression, which MySQL rejects for a
+        computed one such as a month, and SQL Server rejects with SELECT DISTINCT.
+        """
+        measures = {m.name for m in plan.measures}
+        order_parts = []
+        for ob in plan.order_by:
+            part = self._resolve_order_field(ob.field, plan)
+            is_measure = part in measures
+            descending = ob.direction.lower() != "asc"
+            if descending:
+                part += f" {ob.direction.upper()}"
+            if descending or is_measure:
+                part += " NULLS LAST"
+            order_parts.append(part)
+        return "ORDER BY " + ", ".join(order_parts)
 
     def _resolve_order_field(self, field: str, plan: ResolvedPlan) -> str:
         colliding = self._colliding_dim_leaves(plan.dimensions)
