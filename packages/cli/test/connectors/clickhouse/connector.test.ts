@@ -423,6 +423,34 @@ describe('KtxClickHouseScanConnector', () => {
     expect(capturedConfig?.request_timeout).toBe(10_000);
   });
 
+  it('explains how to fix a user whose readonly = 1 refuses query settings', async () => {
+    const connectorFailingWith = (message: string) =>
+      new KtxClickHouseScanConnector({
+        connectionId: 'warehouse',
+        connection: { driver: 'clickhouse', host: 'ch.example.test', username: 'reader' },
+        clientFactory: {
+          createClient: () => ({
+            query: async () => {
+              throw new Error(message);
+            },
+            close: async () => undefined,
+          }),
+        },
+      });
+
+    const refused = connectorFailingWith("Cannot modify 'max_execution_time' setting in readonly mode. ");
+    await expect(refused.testConnection()).resolves.toMatchObject({
+      success: false,
+      error: expect.stringContaining('Set readonly = 2 for this user'),
+    });
+    await expect(refused.listSchemas()).rejects.toBeInstanceOf(KtxQueryError);
+
+    const readonlyItself = "Cannot modify 'readonly' setting in readonly mode. ";
+    await expect(connectorFailingWith(readonlyItself).testConnection()).resolves.toMatchObject({
+      error: readonlyItself,
+    });
+  });
+
   it('adapts native ClickHouse snapshots to live-database introspection for local ingest', async () => {
     const introspection = createClickHouseLiveDatabaseIntrospection({
       connections: {

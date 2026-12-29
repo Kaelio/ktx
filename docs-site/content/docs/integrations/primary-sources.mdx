@@ -499,6 +499,15 @@ selected scan scope is stored in `connections.<id>.databases`. The single
 | URL | `url: env:CLICKHOUSE_DATABASE_URL` |
 | Password | `password: env:CLICKHOUSE_PASSWORD` or `password: file:/path/to/secret` |
 
+If the user is read-only, set `readonly = 2`. It still blocks writes, but lets
+**ktx** set the query timeout and result format. `readonly = 1` refuses those
+settings, so queries fail:
+
+```sql
+CREATE USER ktx_reader IDENTIFIED BY 'your-password' SETTINGS readonly = 2;
+GRANT SELECT ON analytics.* TO ktx_reader;
+```
+
 ### Features
 
 | Feature | Supported | Notes |
