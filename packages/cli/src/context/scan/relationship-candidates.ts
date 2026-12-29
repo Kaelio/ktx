@@ -7,6 +7,7 @@ import type {
   KtxRelationshipEndpoint,
   KtxRelationshipType,
 } from './enrichment-types.js';
+import { keyIdentity } from './relationship-key-format.js';
 import { localCandidateTables } from './relationship-locality.js';
 import {
   type KtxRelationshipNormalizedName,
@@ -289,8 +290,8 @@ function profileSampleOverlap(input: {
   if (!source || !target || source.sampleValues.length === 0 || target.sampleValues.length === 0) {
     return 0;
   }
-  const targetValues = new Set(target.sampleValues.map((value) => value.toLowerCase()));
-  const overlap = source.sampleValues.filter((value) => targetValues.has(value.toLowerCase())).length;
+  const targetValues = new Set(target.sampleValues.map(keyIdentity));
+  const overlap = source.sampleValues.filter((value) => targetValues.has(keyIdentity(value))).length;
   return overlap / source.sampleValues.length;
 }
 

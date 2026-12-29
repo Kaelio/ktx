@@ -29,6 +29,13 @@ logger = logging.getLogger(__name__)
 _SCHEMA_DIR = "_schema"
 
 
+def _key_column(side: exp.Expression) -> exp.Expression:
+    """The column of a join side, without LOWER or REPLACE around it."""
+    while isinstance(side, (exp.Lower, exp.Replace)):
+        side = side.this
+    return side
+
+
 def _join_relationship_key(on: str, declaring_source: str) -> str | None:
     """Direction-independent identity of an equi-join; None for other shapes."""
     try:
@@ -44,7 +51,7 @@ def _join_relationship_key(on: str, declaring_source: str) -> str | None:
     for term in condition.flatten() if isinstance(condition, exp.And) else [condition]:
         if not isinstance(term, exp.EQ):
             return None
-        left, right = term.left, term.right
+        left, right = _key_column(term.left), _key_column(term.right)
         if not isinstance(left, exp.Column) or not isinstance(right, exp.Column):
             return None
         if not left.table and not right.table:

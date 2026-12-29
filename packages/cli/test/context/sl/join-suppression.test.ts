@@ -92,6 +92,7 @@ describe('disable_joins', () => {
     ['operands swapped', 'customers.id = orders.customer_id'],
     ['local column unqualified', 'customer_id = customers.id'],
     ['irregular whitespace', 'orders.customer_id=customers.id'],
+    ['rewritten values', "REPLACE(LOWER(orders.customer_id), '=', '') = REPLACE(LOWER(customers.id), '=', '')"],
   ])('matches the join with %s', async (_label, entry) => {
     await seedSlSourceFile(project, {
       connectionId: 'warehouse',
