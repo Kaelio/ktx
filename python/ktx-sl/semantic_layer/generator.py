@@ -704,26 +704,11 @@ class SqlGenerator:
             def _inject_filter(node):
                 """Walk the AST and inject CASE WHEN filter into each aggregate's argument."""
                 if isinstance(node, exp.AggFunc):
-                    if isinstance(node, exp.Count):
-                        count_arg = node.this
-                        if isinstance(count_arg, exp.Star):
-                            node.set(
-                                "this",
-                                _make_case(exp.Literal.number(1)),
-                            )
-                            return node
-                        if (
-                            isinstance(count_arg, exp.Distinct)
-                            and count_arg.expressions
-                        ):
-                            inner = count_arg.expressions[0]
-                            node.set(
-                                "this", exp.Distinct(expressions=[_make_case(inner)])
-                            )
-                            return node
-                    if node.this is not None:
-                        node.set("this", _make_case(node.this))
-                    return node
+                    if isinstance(node.this, exp.Star):
+                        # COUNT(*) reads no column, so count a constant instead.
+                        node.set("this", exp.Literal.number(1))
+                    for value in self._aggregated_values(node):
+                        value.replace(_make_case(value))
                 return node
 
             transformed = select_expr.transform(_inject_filter)
@@ -736,6 +721,30 @@ class SqlGenerator:
             )
 
         return f"CASE WHEN {filter_sql} THEN {expr} END"
+
+    @staticmethod
+    def _aggregated_values(agg: exp.AggFunc) -> list[exp.Expression]:
+        """The expressions to make NULL so that `agg` skips a row.
+
+        `PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x)` reads `x`, not its argument.
+        DISTINCT and ORDER BY wrap the argument, so look inside them.
+        """
+        order_keys: list[exp.Expression] = []
+        if isinstance(agg.parent, exp.WithinGroup):
+            order_keys = [key.this for key in agg.parent.expression.expressions]
+            if isinstance(agg, (exp.PercentileCont, exp.PercentileDisc, exp.Mode)):
+                return order_keys
+
+        value = agg.this
+        if isinstance(value, exp.Order):
+            order_keys = [key.this for key in value.expressions]
+            value = value.this
+        if isinstance(value, exp.Distinct):
+            value = value.expressions[0]
+        if value is None:
+            return []
+        # With DISTINCT, an ORDER BY key must be the same expression as the argument.
+        return [value, *(key for key in order_keys if key == value)]
 
     def _translate_custom_funcs(self, expr: str) -> str:
         """Translate custom functions: median(), percentile(), count_distinct()."""
