@@ -202,7 +202,7 @@ class ResolvedMeasure(BaseModel):
     expr: str  # the aggregate expression, e.g. "sum(amount)"
     source_name: str
     original_name: str | None = None
-    original_expr: str | None = None  # as requested, if the planner split `expr`
+    original_expr: str | None = None  # as requested, if the planner changed `expr`
     qualified_ref: str | None = None
     filter: str | None = None
     provenance: Provenance = Provenance.COMPOSED
