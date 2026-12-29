@@ -41,7 +41,10 @@ def run():
             {"name": "id", "type": "number"},
             {"name": "name", "type": "string"},
         ],
-        "measures": [{"name": "customer_count", "expr": "count(id)"}],
+        "measures": [
+            {"name": "customer_count", "expr": "count(id)"},
+            {"name": "large", "expr": "count(id)"},
+        ],
     }
     engine = make_engine({"orders": orders, "customers": customers}, dialect="sqlite")
     db = sqlite3.connect(":memory:")
@@ -108,6 +111,21 @@ def test_filter_reads_a_measure_that_is_not_requested(
 
 def test_filter_on_a_requested_measure_adds_no_column(run):
     assert run(["orders.revenue"], ["orders.revenue > 50"]) == {"A": {"revenue": 150}}
+
+
+def test_filter_by_bare_name_reads_the_requested_measure(run):
+    """`customers` has a measure named `large` too."""
+    assert run(["orders.large"], ["large > 50"]) == {"A": {"large": 100}}
+
+
+def test_filter_by_bare_name_reads_a_dependency_of_the_requested_measure(run):
+    rows = run(["orders.aov"], ["revenue > 50"])
+    assert rows == {"A": {"revenue": 150, "order_count": 2, "aov": 75}}
+
+
+def test_filter_by_ambiguous_bare_name_is_rejected(run):
+    with pytest.raises(ValueError, match="'large' is ambiguous"):
+        run(["orders.order_count"], ["large > 50"])
 
 
 def test_filter_reads_the_column_that_shares_its_name_with_a_measure(run):

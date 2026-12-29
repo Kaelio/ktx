@@ -65,11 +65,11 @@ class QueryPlanner:
         dimensions = self._resolve_dimensions(query.dimensions)
 
         # 2. Resolve measures (parse, look up pre-defined, classify)
-        raw_measures = self._resolve_measures(
-            query.measures + self._filter_only_measures(query),
-            dimensions,
-            query.filters,
-        )
+        raw_measures = self._resolve_measures(query.measures, dimensions, query.filters)
+        if filter_only := self._filter_only_measures(query.filters, raw_measures):
+            raw_measures = self._resolve_measures(
+                query.measures + filter_only, dimensions, query.filters
+            )
 
         if query.predefined_measures_only:
             self._reject_composed_measures(raw_measures)
@@ -280,31 +280,31 @@ class QueryPlanner:
         measures = self._qualify_duplicate_names(measures)
         return measures
 
-    def _filter_only_measures(self, query: SemanticQuery) -> list[str]:
-        """The predefined measures that filters read and the query doesn't request.
+    def _filter_only_measures(
+        self, filters: list[str], requested: list[ResolvedMeasure]
+    ) -> list[str]:
+        """The predefined measures that only filters read.
 
         A filter reads the column if a source has one with the same name.
         """
-        requested = {
-            self._match_predefined_ref(m) for m in query.measures if isinstance(m, str)
+        requested_refs = {m.qualified_ref for m in requested}
+        known_names = {m.name for m in requested} | {
+            c.name for source in self.sources.values() for c in source.columns
         }
-        names = {m.get("name") for m in query.measures if isinstance(m, dict)}
-        column_names = {c.name for s in self.sources.values() for c in s.columns}
         refs: list[tuple[str, str]] = []
-        for f in query.filters:
+        for f in filters:
             if not f or not f.strip():
                 continue
-            tree = parse_predicate(f, self.dialect)
-            for column in tree.find_all(exp.Column):
+            for column in parse_predicate(f, self.dialect).find_all(exp.Column):
                 if column.table:
                     ref = self._predefined_ref(column)
                     if ref and self._has_column(*ref):
                         ref = None
-                elif column.name in column_names | names:
+                elif column.name in known_names:
                     ref = None
                 else:
                     ref = self._resolve_unqualified_measure(column.name)
-                if ref and ref not in requested and ref not in refs:
+                if ref and ref not in refs and ".".join(ref) not in requested_refs:
                     refs.append(ref)
         return [f"{quote_name(source, self.dialect)}.{name}" for source, name in refs]
 
