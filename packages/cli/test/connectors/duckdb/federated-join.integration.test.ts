@@ -118,13 +118,26 @@ describe('federated cross-catalog join (live DuckDB)', () => {
     }
   });
 
-  it('runs queries with the DuckDB settings locked', async () => {
-    const result = await executeFederatedQuery([], {
-      connectionId: '_ktx_federated',
-      connection: undefined,
-      sql: "SELECT current_setting('enable_external_access'), current_setting('lock_configuration')",
-    });
-    expect(result.rows).toEqual([[false, true]]);
+  it('refuses to read files that are not attached', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ktx-fed-outside-'));
+    const membersDb = join(dir, 'member.db');
+    const outsideDb = join(dir, 'outside.db');
+    for (const path of [membersDb, outsideDb]) {
+      const db = new Database(path);
+      db.exec('CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);');
+      db.close();
+    }
+    const members: FederatedMember[] = [
+      { connectionId: 'lite', driver: 'sqlite', projectDir: dir, connection: { driver: 'sqlite', path: membersDb } },
+    ];
+    const run = (sql: string) => executeFederatedQuery(members, { connectionId: '_ktx_federated', connection: undefined, sql });
+    try {
+      expect((await run('SELECT x FROM lite.t')).rows).toEqual([[1]]);
+      await expect(run(`SELECT * FROM read_blob('${outsideDb}')`)).rejects.toThrow(/Cannot access file/);
+      await expect(run(`SELECT * FROM sqlite_scan('${outsideDb}', 't')`)).rejects.toThrow(/Cannot access file/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('joins catalogs whose connection ids contain hyphens', async () => {

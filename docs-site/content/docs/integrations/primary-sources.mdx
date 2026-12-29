@@ -692,6 +692,7 @@ No authentication required — DuckDB is file-based. The `.duckdb` file must be 
 
 - Introspection scans the `main` schema only
 - Execution is read-only; **ktx** opens the file without write access
+- Queries can only read the database file itself. Functions such as `read_csv` and `read_parquet`, URLs, and views over files outside the database are refused; load that data into tables first
 - Parameter binding uses positional `?` placeholders
 - Uses `LIMIT X OFFSET Y` for pagination
 - Database file must exist before `ktx connection test` or ingest runs
