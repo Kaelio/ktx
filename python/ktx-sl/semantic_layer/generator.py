@@ -693,13 +693,19 @@ class SqlGenerator:
             expr = self._dim_expr(dim, sources)
             cols.append(f"{expr} AS {self._dimension_alias(dim, colliding)}")
 
-        # Build map of measure names to their expressions (for derived measures)
+        for name, expr in self._measure_exprs(plan, sources).items():
+            cols.append(f"{expr} AS {name}")
+
+        return cols
+
+    def _measure_exprs(
+        self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]
+    ) -> dict[str, str]:
+        """Map each measure's name to its aggregate expression, without other measures."""
         measure_expr_map: dict[str, str] = {}
         for m in plan.measures:
             if not m.is_derived:
-                measure_expr = self._build_joined_measure_expr(m, plan, sources)
-                cols.append(f"{measure_expr} AS {m.name}")
-                measure_expr_map[m.name] = measure_expr
+                expr = self._build_joined_measure_expr(m, plan, sources)
             else:
                 # Derived: substitute dependencies with their expressions
                 expr = self._substitute_measure_refs(
@@ -712,10 +718,9 @@ class SqlGenerator:
                 )
                 if plan.include_empty and plan.joins:
                     expr = self._guard_count_divisors(expr)
-                cols.append(f"{expr} AS {m.name}")
-                measure_expr_map[m.name] = expr
+            measure_expr_map[m.name] = expr
 
-        return cols
+        return measure_expr_map
 
     def _build_measure_expr(
         self,
@@ -1528,18 +1533,14 @@ class SqlGenerator:
         e.g., 'orders.revenue > 1000' → 'SUM(orders.amount) > 1000'
         when revenue is a predefined measure with expr='sum(amount)'.
         """
-        # Build a map of qualified measure ref → SQL aggregate expression
-        measure_expr_map: dict[str, str] = {}
+        # Measures can be referenced by qualified or bare name
+        measure_expr_map = self._measure_exprs(plan, sources)
         for m in plan.measures:
-            if m.is_derived:
-                continue
-            measure_expr = self._build_joined_measure_expr(m, plan, sources)
-            if m.source_name and m.source_name != "__derived__":
-                if m.qualified_ref:
-                    measure_expr_map[m.qualified_ref] = measure_expr
-                measure_expr_map[f"{m.source_name}.{m.name}"] = measure_expr
-            # Also map bare measure name for unqualified references
-            measure_expr_map[m.name] = measure_expr
+            if m.qualified_ref:
+                measure_expr_map[m.qualified_ref] = measure_expr_map[m.name]
+            if not m.is_derived:
+                qualified = f"{m.source_name}.{m.name}"
+                measure_expr_map[qualified] = measure_expr_map[m.name]
 
         if not measure_expr_map:
             return f
