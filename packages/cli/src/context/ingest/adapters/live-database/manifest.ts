@@ -1,3 +1,4 @@
+import { joinConditionColumns, type JoinKeyFormat, joinKeySql } from '../../../sl/join-key-format.js';
 import type { TableUsageOutput } from '../historic-sql/skill-schemas.js';
 
 const RELATIONSHIP_MAP: Record<string, string> = {
@@ -71,6 +72,7 @@ export interface LiveDatabaseManifestJoinData {
   toColumns: string[];
   relationship: string;
   source: 'formal' | 'inferred' | 'manual';
+  keyFormat?: JoinKeyFormat;
 }
 
 export interface LiveDatabaseManifestExistingDescriptions {
@@ -181,9 +183,14 @@ function addJoinOnce(
   join: LiveDatabaseManifestJoinEntry,
 ): void {
   const joins = joinsByTable.get(tableName) ?? [];
-  const exists = joins.some((candidate) => candidate.to === join.to && candidate.on === join.on);
-  if (!exists) {
+  const columns = joinConditionColumns(join.on);
+  const existing = joins.findIndex(
+    (candidate) => candidate.to === join.to && joinConditionColumns(candidate.on) === columns,
+  );
+  if (existing === -1) {
     joins.push(join);
+  } else if (join.source === 'manual' && joins[existing]?.source === 'inferred') {
+    joins[existing] = join;
   }
   joinsByTable.set(tableName, joins);
 }
@@ -193,6 +200,7 @@ function joinCondition(
   leftColumns: readonly string[],
   rightTable: string,
   rightColumns: readonly string[],
+  keyFormat: JoinKeyFormat | undefined,
 ): string {
   if (leftColumns.length === 0 || leftColumns.length !== rightColumns.length) {
     throw new Error(`Invalid relationship join from ${leftTable} to ${rightTable}: column tuple widths differ`);
@@ -203,7 +211,9 @@ function joinCondition(
       if (!rightColumn) {
         throw new Error(`Invalid relationship join from ${leftTable} to ${rightTable}: missing target column`);
       }
-      return `${leftTable}.${leftColumn} = ${rightTable}.${rightColumn}`;
+      const left = joinKeySql(`${leftTable}.${leftColumn}`, keyFormat);
+      const right = joinKeySql(`${rightTable}.${rightColumn}`, keyFormat);
+      return `${left} = ${right}`;
     })
     .join(' AND ');
 }
@@ -227,7 +237,7 @@ export function buildJoinsByTable(
     const relationship = RELATIONSHIP_MAP[join.relationship] ?? join.relationship;
     addJoinOnce(joinsByTable, join.fromTable, {
       to: join.toTable,
-      on: joinCondition(join.fromTable, join.fromColumns, join.toTable, join.toColumns),
+      on: joinCondition(join.fromTable, join.fromColumns, join.toTable, join.toColumns, join.keyFormat),
       relationship,
       source: join.source,
     });
@@ -238,7 +248,7 @@ export function buildJoinsByTable(
       const reverseRelationship = RELATIONSHIP_INVERSE[relationship] ?? 'one_to_many';
       addJoinOnce(joinsByTable, join.toTable, {
         to: join.fromTable,
-        on: joinCondition(join.toTable, join.toColumns, join.fromTable, join.fromColumns),
+        on: joinCondition(join.toTable, join.toColumns, join.fromTable, join.fromColumns, join.keyFormat),
         relationship: reverseRelationship,
         source: join.source,
       });

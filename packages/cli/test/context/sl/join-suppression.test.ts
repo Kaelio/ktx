@@ -92,6 +92,7 @@ describe('disable_joins', () => {
     ['operands swapped', 'customers.id = orders.customer_id'],
     ['local column unqualified', 'customer_id = customers.id'],
     ['irregular whitespace', 'orders.customer_id=customers.id'],
+    ['rewritten values', "REPLACE(LOWER(orders.customer_id), '=', '') = REPLACE(LOWER(customers.id), '=', '')"],
   ])('matches the join with %s', async (_label, entry) => {
     await seedSlSourceFile(project, {
       connectionId: 'warehouse',
@@ -150,6 +151,16 @@ describe('disable_joins', () => {
     const orders = await readLocalSlSource(project, { connectionId: 'warehouse', sourceName: 'orders' });
     expect(orders?.yaml).toContain('one_to_one');
     expect(orders?.joinCount).toBe(2);
+  });
+
+  it('does not read a quoted column name as a function call', async () => {
+    await seedSlSourceFile(project, {
+      connectionId: 'warehouse',
+      sourceName: 'orders',
+      yaml: `name: orders\ndisable_joins:\n  - 'orders."LOWER(customer_id)" = customers.id'\n`,
+    });
+
+    expect((await joinTargets()).orders).toEqual(['customers', 'regions']);
   });
 
   it('matches quoted and schema-qualified identifiers', async () => {

@@ -1,3 +1,4 @@
+import type { JoinKeyFormat } from '../sl/join-key-format.js';
 import type { KtxSchemaDimensionType, KtxTableRef } from './types.js';
 
 type KtxDescriptionSource = 'ai' | 'db' | 'dbt' | 'user' | (string & {});
@@ -46,6 +47,8 @@ export interface KtxEnrichedRelationship {
   relationshipType: KtxRelationshipType;
   confidence: number;
   isPrimaryKeyReference: boolean;
+  /** Set when the two columns only match after this rewrite of their values. */
+  keyFormat?: JoinKeyFormat;
 }
 
 export interface KtxEnrichedSchema {

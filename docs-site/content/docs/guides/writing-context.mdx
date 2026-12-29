@@ -228,6 +228,20 @@ joins:
 Use `many_to_one` for dimensions such as customer, account, product, or plan.
 Use `one_to_many` only when the target can fan out rows.
 
+When the same IDs are written differently in the two tables, such as `#A17` and
+`A17`, rewrite both sides so that they compare equal:
+
+```yaml
+joins:
+  - to: customers
+    on: REPLACE(orders.customer_id, '#', '') = REPLACE(customers.customer_id, '#', '')
+    relationship: many_to_one
+```
+
+Ingest writes joins like this one by itself when the IDs match only after
+removing punctuation or spaces, or ignoring case. It skips a rewrite that would
+turn two IDs of the target table into one.
+
 ### Remove a wrong auto-detected join
 
 Joins that **ktx** detects during ingest live in the schema manifest under

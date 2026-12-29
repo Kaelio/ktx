@@ -14,6 +14,7 @@ import {
   formatUnmatchedDisabledJoin,
   type DisabledJoin,
 } from './join-suppression.js';
+import { joinConditionColumns } from './join-key-format.js';
 import { isOverlaySource, resolvedSourceSchema, sourceDefinitionSchema, sourceOverlaySchema } from './schemas.js';
 import { isSlYamlPath, resolveSlSourceFile, slDeclaredSourceName, slSourceFilePath } from './source-files.js';
 import type {
@@ -1238,7 +1239,7 @@ function manifestColumnRenames(physicalNames: readonly string[]): Map<string, st
 // In a join condition the engine reads `orders.account.id` as column `id`. A join on
 // a dotted column is left out, because it would match the wrong rows without an error.
 function joinsOnDottedColumn(join: { to: string; on: string }, sourceName: string): boolean {
-  const sides = join.on.trim().split(/\s+and\s+|\s*=\s*/i);
+  const sides = joinConditionColumns(join.on).trim().split(/\s+and\s+|\s*=\s*/i);
   return sides.some((side) => {
     const columns = [sourceName, join.to]
       .filter((table) => side.startsWith(`${table}.`))
@@ -1503,7 +1504,7 @@ function parseJoinColumns(
   sourceName: string,
   targetName: string,
 ): { localColumn: string; targetColumn: string } | null {
-  const sides = on.split('=');
+  const sides = joinConditionColumns(on).split('=');
   if (sides.length !== 2) {
     return null;
   }
@@ -1718,7 +1719,7 @@ function parseJoinOn(
   targetName: string,
 ): { fromColumn: string; toColumn: string } | null {
   // Match: table.column = table.column (with optional whitespace)
-  const match = on.match(/^(\w+)\.(\w+)\s*=\s*(\w+)\.(\w+)$/);
+  const match = joinConditionColumns(on).match(/^(\w+)\.(\w+)\s*=\s*(\w+)\.(\w+)$/);
   if (!match) {
     return null;
   }

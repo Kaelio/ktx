@@ -81,7 +81,7 @@ const MAX_KEY_COLUMN_NULL_RATE = 0.02;
 const MIN_SOURCE_COVERAGE = 0.9;
 const MAX_VIOLATION_RATIO = 0.01;
 // Below this, the match has more than a 1 in 150 (e^-5) chance of being a coincidence.
-const MIN_KEY_EVIDENCE_NATS = 5;
+export const MIN_KEY_EVIDENCE_NATS = 5;
 const MAX_KEYS_PER_TABLE_PAIR = 3;
 
 function enabledTables(schema: KtxEnrichedSchema): KtxEnrichedTable[] {
