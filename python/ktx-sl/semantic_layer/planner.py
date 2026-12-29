@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter
+from collections.abc import Sequence
 
 import sqlglot
 from sqlglot import exp
@@ -586,20 +587,28 @@ class QueryPlanner:
     def _expand_predefined_chain(
         self, m: ResolvedMeasure, names: dict[tuple[str, str], str]
     ) -> ResolvedMeasure:
-        """Make a pre-defined measure that uses other measures a derived one."""
+        """Make a pre-defined measure read the other measures that it uses.
+
+        It is derived from their results, unless it needs the rows behind them: for
+        its own filter, or for an aggregate next to them as in `sum(x) / total`.
+        """
         if m.provenance != Provenance.VERIFIED or not m.original_name:
             return m
         mdef, deps = self._measure_and_deps(m.source_name, m.original_name)
         if not deps:
             return m
         dep_names = {dep: names[m.source_name, dep] for dep in deps}
+        depends_on = sorted(dep_names.values())
+        expr = self._rename_measure_refs(mdef.expr, dep_names)
+        if m.filter or outermost_aggregates(parse_predicate(expr, self.dialect)):
+            expr = self._qualify_predefined_expr(expr, m.source_name, depends_on)
+            return m.model_copy(update={"expr": expr, "depends_on": depends_on})
         return m.model_copy(
             update={
-                "expr": self._rename_measure_refs(mdef.expr, dep_names),
+                "expr": expr,
                 "source_name": "__derived__",
                 "is_derived": True,
-                "depends_on": sorted(dep_names.values()),
-                "filter": None,
+                "depends_on": depends_on,
             }
         )
 
@@ -957,7 +966,9 @@ class QueryPlanner:
 
         return updated
 
-    def _qualify_predefined_expr(self, expr: str, source_name: str) -> str:
+    def _qualify_predefined_expr(
+        self, expr: str, source_name: str, measure_names: Sequence[str] = ()
+    ) -> str:
         """Qualify bare column references in predefined measure expressions using sqlglot AST.
 
         BFS-traverses many_to_one/one_to_one joins from the measure's source to find
@@ -1015,6 +1026,7 @@ class QueryPlanner:
                 isinstance(node, exp.Column)
                 and not node.table
                 and node.name in col_to_source
+                and node.name not in measure_names
             ):
                 target_source = col_to_source[node.name]
                 return exp.Column(

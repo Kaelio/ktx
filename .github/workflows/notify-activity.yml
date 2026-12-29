@@ -9,10 +9,8 @@ on:
     types: [opened, edited, closed, reopened]
   issue_comment:
     types: [created, edited]
-  pull_request_target:
-    types: [opened, edited, closed, reopened, synchronize, ready_for_review]
   workflow_run:
-    workflows: [Review activity]
+    workflows: [Pull request activity]
     types: [requested]
 
 permissions:
@@ -34,9 +32,9 @@ jobs:
       cancel-in-progress: false
     env:
       GH_TOKEN: ${{ github.token }}
-      EVENT: ${{ github.event_name }}
+      EVENT: ${{ github.event.workflow_run.event || github.event_name }}
       ACTION: ${{ github.event.action }}
-      NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+      NUMBER: ${{ github.event.issue.number }}
     steps:
       - name: Update the activity comment
         run: |

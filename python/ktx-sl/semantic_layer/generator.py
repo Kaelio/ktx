@@ -178,14 +178,7 @@ class SqlGenerator:
 
         # ORDER BY
         if plan.order_by:
-            order_parts = []
-            for ob in plan.order_by:
-                field = self._resolve_order_field(ob.field, plan)
-                direction = (
-                    ob.direction.upper() if ob.direction.lower() != "asc" else ""
-                )
-                order_parts.append(f"{field} {direction}".strip())
-            parts.append("ORDER BY " + ", ".join(order_parts))
+            parts.append(self._build_order_by(plan))
         elif dim_exprs:
             parts.append(
                 "ORDER BY " + ", ".join(str(i) for i in range(1, len(dim_exprs) + 1))
@@ -344,14 +337,7 @@ class SqlGenerator:
 
         # ORDER BY
         if plan.order_by:
-            order_parts = []
-            for ob in plan.order_by:
-                field = self._resolve_order_field(ob.field, plan)
-                direction = (
-                    ob.direction.upper() if ob.direction.lower() != "asc" else ""
-                )
-                order_parts.append(f"{field} {direction}".strip())
-            parts.append("ORDER BY " + ", ".join(order_parts))
+            parts.append(self._build_order_by(plan))
         elif all_dim_keys:
             parts.append(
                 "ORDER BY " + ", ".join(str(i) for i in range(1, len(all_dim_keys) + 1))
@@ -379,7 +365,7 @@ class SqlGenerator:
             select_cols.append(f"{dk['expr']} AS {dk['alias']}")
 
         for m in group.measures:
-            measure_expr = self._build_measure_expr(m, sources)
+            measure_expr = self._build_measure_expr(m, plan, sources)
             select_cols.append(f"{measure_expr} AS {m.name}")
 
         parts.append("  SELECT\n    " + ",\n    ".join(select_cols))
@@ -726,6 +712,7 @@ class SqlGenerator:
     def _build_measure_expr(
         self,
         m: ResolvedMeasure,
+        plan: ResolvedPlan,
         sources: dict[str, SourceDefinition],
         row_exists: str | None = None,
     ) -> str:
@@ -735,7 +722,16 @@ class SqlGenerator:
         # Translate custom functions (median, percentile, count_distinct)
         expr = self._translate_custom_funcs(expr)
 
-        if "/" in expr:
+        used = {
+            other.name: self._build_measure_expr(other, plan, sources)
+            for other in plan.measures
+            if other.name in m.depends_on
+        }
+        if used:
+            expr = self._substitute_measure_refs(expr, used)
+            if m.filter:
+                expr = self._guard_count_divisors(expr)
+        elif "/" in expr:
             tree = sqlglot.parse_one(
                 f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
                 read=self.dialect,
@@ -761,7 +757,7 @@ class SqlGenerator:
         """Build a measure that ignores the row a LEFT JOIN adds when nothing matches."""
         join = next((j for j in plan.joins if j.to_source == m.source_name), None)
         if not plan.include_empty or join is None:
-            return self._build_measure_expr(m, sources)
+            return self._build_measure_expr(m, plan, sources)
 
         # A row matched by `a = b` has a non-NULL join key. Any other join, such as
         # `coalesce(a, -1) = b`, can match a NULL key, so check the grain too. Not
@@ -781,7 +777,7 @@ class SqlGenerator:
                 for name in sources[m.source_name].grain
             ]
         row_exists = " OR ".join(f"{c} IS NOT NULL" for c in dict.fromkeys(columns))
-        expr = self._build_measure_expr(m, sources, row_exists=row_exists)
+        expr = self._build_measure_expr(m, plan, sources, row_exists=row_exists)
         return self._guard_count_divisors(expr)
 
     def _skips_missing_rows(self, expr: str, source_name: str) -> bool:
@@ -1122,6 +1118,26 @@ class SqlGenerator:
         if dim.granularity:
             alias = f"{alias}_{dim.granularity}"
         return alias
+
+    def _build_order_by(self, plan: ResolvedPlan) -> str:
+        """Build ORDER BY for the requested fields, with groups without data last.
+
+        An ascending dimension keeps the database's own NULL order. sqlglot would
+        write it as a CASE on the dimension's expression, which MySQL rejects for a
+        computed one such as a month, and SQL Server rejects with SELECT DISTINCT.
+        """
+        measures = {m.name for m in plan.measures}
+        order_parts = []
+        for ob in plan.order_by:
+            part = self._resolve_order_field(ob.field, plan)
+            is_measure = part in measures
+            descending = ob.direction.lower() != "asc"
+            if descending:
+                part += f" {ob.direction.upper()}"
+            if descending or is_measure:
+                part += " NULLS LAST"
+            order_parts.append(part)
+        return "ORDER BY " + ", ".join(order_parts)
 
     def _resolve_order_field(self, field: str, plan: ResolvedPlan) -> str:
         colliding = self._colliding_dim_leaves(plan.dimensions)
