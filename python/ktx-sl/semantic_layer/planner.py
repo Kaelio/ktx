@@ -66,6 +66,10 @@ class QueryPlanner:
 
         # 2. Resolve measures (parse, look up pre-defined, classify)
         raw_measures = self._resolve_measures(query.measures, dimensions, query.filters)
+        if filter_only := self._filter_only_measures(query.filters, raw_measures):
+            raw_measures = self._resolve_measures(
+                query.measures + filter_only, dimensions, query.filters
+            )
 
         if query.predefined_measures_only:
             self._reject_composed_measures(raw_measures)
@@ -276,6 +280,38 @@ class QueryPlanner:
         measures = self._qualify_duplicate_names(measures)
         return measures
 
+    def _filter_only_measures(
+        self, filters: list[str], requested: list[ResolvedMeasure]
+    ) -> list[str]:
+        """The predefined measures that only filters read.
+
+        A filter reads the column if a source has one with the same name.
+        """
+        requested_refs = {m.qualified_ref for m in requested}
+        known_names = {m.name for m in requested} | {
+            c.name for source in self.sources.values() for c in source.columns
+        }
+        refs: list[tuple[str, str]] = []
+        for f in filters:
+            if not f or not f.strip():
+                continue
+            for column in parse_predicate(f, self.dialect).find_all(exp.Column):
+                if column.table:
+                    ref = self._predefined_ref(column)
+                    if ref and self._has_column(*ref):
+                        ref = None
+                elif column.name in known_names:
+                    ref = None
+                else:
+                    ref = self._resolve_unqualified_measure(column.name)
+                if ref and ref not in refs and ".".join(ref) not in requested_refs:
+                    refs.append(ref)
+        return [f"{quote_name(source, self.dialect)}.{name}" for source, name in refs]
+
+    def _has_column(self, source_name: str, name: str) -> bool:
+        source = self.sources[self.graph.alias_map.get(source_name, source_name)]
+        return any(c.name == name for c in source.columns)
+
     def _reject_composed_measures(self, measures: list[ResolvedMeasure]) -> None:
         composed = [m for m in measures if m.provenance is Provenance.COMPOSED]
         if not composed:
@@ -413,10 +449,7 @@ class QueryPlanner:
             ref = self._predefined_ref(column)
             if ref is None:
                 continue
-            source = self.sources[self.graph.alias_map.get(ref[0], ref[0])]
-            if id(column) in in_aggregates and any(
-                c.name == column.name for c in source.columns
-            ):
+            if id(column) in in_aggregates and self._has_column(*ref):
                 continue
             nodes.append((column, ref))
         return nodes
