@@ -9,6 +9,7 @@ import sqlglot
 from sqlglot import exp
 
 from semantic_layer.engine import SemanticEngine
+from semantic_layer.generator import _table_ref
 from semantic_layer.models import SourceDefinition
 
 
@@ -193,6 +194,35 @@ def test_table_and_column_with_a_space(query: dict, expected: list[tuple]) -> No
 def test_other_names_that_need_quotes(notes: str) -> None:
     query = {"measures": [f"{notes}.written"], "dimensions": ["orders.status"]}
     assert _rows(query, notes=notes, key="2024") == [("closed", 1), ("open", 2)]
+
+
+@pytest.mark.parametrize(
+    ("dialect", "table", "expected"),
+    [
+        ("postgres", "order notes", '"order notes"'),
+        ("postgres", "my shop.order-notes", '"my shop"."order-notes"'),
+        ("mysql", "shop.2024 notes", "shop.`2024 notes`"),
+        ("tsql", "shop..order notes", "shop..[order notes]"),
+        ("bigquery", "my-project.shop.notes", "my-project.shop.notes"),
+        ("postgres", "shop.notes", "shop.notes"),
+        ("postgres", 'shop."order notes"', 'shop."order notes"'),
+        ("postgres", "shop.notes /* a b */", "shop.notes /* a b */"),
+        ("postgres", "generate_series(1, 3)", "generate_series(1, 3)"),
+        ("snowflake", "@stage/notes.csv", "@stage/notes.csv"),
+    ],
+)
+def test_table_with_another_name_than_the_source(
+    dialect: str, table: str, expected: str
+) -> None:
+    source = SourceDefinition.model_validate(
+        {
+            "name": "notes",
+            "table": table,
+            "grain": ["id"],
+            "columns": [{"name": "id", "type": "number"}],
+        }
+    )
+    assert _table_ref(source, dialect) == expected
 
 
 def test_numbers_are_not_read_as_names() -> None:

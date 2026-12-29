@@ -53,13 +53,22 @@ def _unquoted(ref: str) -> str:
 
 
 def _table_ref(src: SourceDefinition, dialect: str) -> str | None:
-    """The table to read, as ingest writes it: `schema.name`, without quotes."""
-    if is_plain_name(src.name) or not src.table:
+    """The table to read, with the names in `schema.order notes` quoted.
+
+    A `table` that parses as SQL is kept as written, such as a table function.
+    """
+    if not src.table:
         return src.table
-    path = src.table.removesuffix(src.name)
-    if path == src.table or (path and not path.endswith(".")):
-        return src.table
-    return f"{path}{quote_name(src.name, dialect)}"
+    path, name = src.table, ""
+    if not is_plain_name(src.name) and path.endswith(src.name):
+        prefix = path.removesuffix(src.name)
+        if not prefix or prefix.endswith("."):
+            path, name = prefix, quote_name(src.name, dialect)
+    try:
+        sqlglot.parse_one(f"SELECT * FROM {path}{name} AS t", read=dialect)
+    except sqlglot.errors.SqlglotError:
+        path = ".".join(quote_name(p, dialect) if p else p for p in path.split("."))
+    return f"{path}{name}"
 
 
 class SqlGenerator:
