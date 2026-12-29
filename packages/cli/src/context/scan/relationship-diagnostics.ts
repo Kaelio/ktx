@@ -8,6 +8,7 @@ import type {
   KtxResolvedRelationshipDiscoveryCandidate,
   KtxResolvedRelationshipStatus,
 } from './relationship-graph-resolver.js';
+import type { JoinKeyFormat } from '../sl/join-key-format.js';
 import type { KtxCompositeRelationshipCandidate } from './relationship-composite-candidates.js';
 import type { KtxRelationshipProfileArtifact } from './relationship-profiling.js';
 import type { KtxConnectionDriver, KtxScanWarning } from './types.js';
@@ -37,6 +38,7 @@ interface KtxRelationshipArtifactEdge {
   evidence: unknown | null;
   validation: unknown | null;
   graph: unknown | null;
+  keyFormat?: JoinKeyFormat;
   reasons: string[];
 }
 
@@ -181,6 +183,7 @@ function resolvedEdge(candidate: KtxResolvedRelationshipDiscoveryCandidate): Ktx
     evidence: candidate.evidence,
     validation: candidate.validation,
     graph: candidate.graph,
+    ...(candidate.keyFormat ? { keyFormat: candidate.keyFormat } : {}),
     reasons: uniqueReasons([
       ...candidate.evidence.reasons,
       ...candidate.validation.reasons,
