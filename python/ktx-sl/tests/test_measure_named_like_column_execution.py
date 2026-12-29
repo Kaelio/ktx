@@ -42,7 +42,10 @@ def run():
     [
         ("orders.average", {"average": 60}),
         ("orders.large", {"large": 150}),
-        ("orders.per_order", {"amount": 180, "per_order": 60}),
+        (
+            "orders.per_order",
+            {"amount": 180, "count_orders_amount": 3, "per_order": 60},
+        ),
         ("orders.double", {"amount": 180, "double": 360}),
         ("orders.average * 2", {"average": 60, "orders_average_2": 120}),
     ],

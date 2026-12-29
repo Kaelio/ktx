@@ -359,24 +359,22 @@ class QueryPlanner:
         mdef = next(md for md in source.measures if md.name == measure_name)
         others = {md.name for md in source.measures} - {measure_name}
         expr = self._qualify_aggregated_columns(
-            mdef.expr, source_name, others & {c.name for c in source.columns}
+            mdef.expr, source_name, {c.name for c in source.columns}
         )
         mdef = mdef.model_copy(update={"expr": expr})
         parsed = self.parser.parse(expr, known_measure_names=others)
         return mdef, sorted(parsed.depends_on_measures)
 
     def _qualify_aggregated_columns(
-        self, expr: str, source_name: str, ambiguous: set[str]
+        self, expr: str, source_name: str, column_names: set[str]
     ) -> str:
         """Tell the column in `avg(amount)` from a measure that is also named `amount`."""
-        if not ambiguous:
-            return expr
         tree = parse_predicate(expr, self.dialect)
         columns = [
             column
             for aggregate in outermost_aggregates(tree)
             for column in aggregate.find_all(exp.Column)
-            if not column.table and column.name in ambiguous
+            if not column.table and column.name in column_names
         ]
         for column in columns:
             column.set("table", exp.to_identifier(source_name))
@@ -507,34 +505,29 @@ class QueryPlanner:
         taken = {column.name for column in self._build_columns(measures, dimensions)}
         result: list[ResolvedMeasure] = []
         for m in measures:
-            if m.is_derived:
-                result.append(m)
-                continue
             tree = parse_predicate(m.expr, self.dialect)
             aggregates = outermost_aggregates(tree)
             sources = [
                 {c.table for c in agg.find_all(exp.Column) if c.table}
                 for agg in aggregates
             ]
-            groups = {name: [] for refs in sources for name in sorted(refs)}
-            if (
-                any(len(refs) > 1 for refs in sources)
-                or len(groups) < 2
-                or len(self._merge_safe_measure_groups(groups)) < 2
-            ):
+            if not self._needs_split(m, sources):
                 result.append(m)
                 continue
 
-            parts: set[str] = set()
+            known = set().union(*sources) | self._base_sources(m, by_name)
+            parts = set(m.depends_on)
             for agg, refs in zip(aggregates, sources):
                 expr = agg.sql(dialect=self.dialect)
-                if not refs:
-                    self._raise_sourceless_measure_error(expr, set(groups))
+                if not refs and len(known) != 1:
+                    self._raise_sourceless_measure_error(expr, known)
+                source_name = min(refs or known)
                 name = base = self._auto_measure_name(expr)
                 number = 1
                 while name in taken and not (
                     name in by_name
                     and by_name[name].filter == m.filter
+                    and by_name[name].source_name == source_name
                     and parse_predicate(by_name[name].expr, self.dialect) == agg
                 ):
                     number += 1
@@ -545,18 +538,21 @@ class QueryPlanner:
                         name=name,
                         original_name=name,
                         expr=expr,
-                        source_name=refs.pop(),
+                        source_name=source_name,
                         filter=m.filter,
                         provenance=m.provenance,
                     )
                     result.append(by_name[name])
                 parts.add(name)
-                agg.replace(exp.column(name))
+                if agg is tree:
+                    tree = exp.column(name)
+                else:
+                    agg.replace(exp.column(name))
             result.append(
                 m.model_copy(
                     update={
                         "expr": tree.sql(dialect=self.dialect),
-                        "original_expr": m.expr,
+                        "original_expr": m.original_expr or m.expr,
                         "source_name": "__derived__",
                         "is_derived": True,
                         "depends_on": sorted(parts),
@@ -565,6 +561,27 @@ class QueryPlanner:
                 )
             )
         return result
+
+    def _needs_split(self, m: ResolvedMeasure, sources: list[set[str]]) -> bool:
+        if m.is_derived:
+            return bool(sources)
+        groups = {name: [] for refs in sources for name in sorted(refs)}
+        return (
+            all(len(refs) < 2 for refs in sources)
+            and len(groups) > 1
+            and len(self._merge_safe_measure_groups(groups)) > 1
+        )
+
+    def _base_sources(
+        self, m: ResolvedMeasure, by_name: dict[str, ResolvedMeasure]
+    ) -> set[str]:
+        """The sources of the measures that a measure is built from."""
+        needed = [m.name]
+        for name in needed:  # grows while it is read
+            dependencies = by_name[name].depends_on if name in by_name else []
+            needed.extend(d for d in dependencies if d not in needed)
+        measures = [by_name[name] for name in needed if name in by_name]
+        return {d.source_name for d in measures if not d.is_derived}
 
     def _expand_predefined_chain(
         self, m: ResolvedMeasure, names: dict[tuple[str, str], str]

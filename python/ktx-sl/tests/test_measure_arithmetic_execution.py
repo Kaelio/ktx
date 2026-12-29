@@ -93,6 +93,8 @@ def run():
         ("orders.revenue / orders.rows", 60),
         ("orders.revenue / notes.written", 60),
         ("orders.revenue - sum(orders.tax)", 162),
+        ("orders.revenue / count(notes.id)", 60),
+        ("orders.revenue / count(*)", 60),
         ("orders.tax * 2", 36),
     ],
 )
@@ -110,6 +112,17 @@ def test_measure_next_to_calculations_on_it(run):
     assert run(
         "orders.revenue", "orders.revenue * 2", "orders.revenue", "orders.revenue / 2"
     ) == [{"revenue": 180, "orders_revenue_2": 360, "orders_revenue_2_2": 90}]
+
+
+def test_mixed_calculation_next_to_another_source(run):
+    row = run("orders.revenue - sum(orders.tax)", "notes.written")[0]
+    assert row["orders_revenue_sum_orders_tax"] == 162
+    assert row["written"] == 3
+
+
+def test_count_without_a_clear_source_is_rejected(run):
+    with pytest.raises(ValueError, match="multiple sources: notes, orders"):
+        run("orders.revenue / notes.written + count(*)")
 
 
 def test_sort_and_filter_by_calculation(run):
