@@ -221,7 +221,7 @@ class QueryPlanner:
         for m in raw:
             if isinstance(m, dict) and m.get("name"):
                 named.add(m["name"])
-        colliding_predefined_names = self._collect_colliding_predefined_names(raw)
+        predefined_names = self._name_predefined_measures(raw)
 
         # Collect candidate sources from dimensions, other measures, and filters
         candidate_sources: set[str] = set()
@@ -229,11 +229,7 @@ class QueryPlanner:
             candidate_sources.update(self.parser.extract_source_refs(d.field))
 
         for m in raw:
-            candidate_sources.update(
-                self._extract_sources_from_raw_measure(
-                    m, colliding_predefined_names, named
-                )
-            )
+            candidate_sources.update(self._extract_sources_from_raw_measure(m, named))
 
         for f in filters or ():
             if f and f.strip():
@@ -244,7 +240,7 @@ class QueryPlanner:
                 measures.append(
                     self._resolve_measure_str(
                         m,
-                        colliding_predefined_names,
+                        predefined_names,
                         candidate_sources=candidate_sources,
                     )
                 )
@@ -253,15 +249,26 @@ class QueryPlanner:
                     self._resolve_measure_dict(
                         m,
                         named,
-                        colliding_predefined_names,
+                        predefined_names,
                         candidate_sources=candidate_sources,
                     )
                 )
 
+        # Auto-add predefined measures that the requested ones are built from
+        requested = {m.name for m in measures}
+        dependencies = [
+            self._resolve_measure_str(
+                f"{quote_name(source_name, self.dialect)}.{measure_name}",
+                predefined_names,
+            )
+            for (source_name, measure_name), name in predefined_names.items()
+            if name not in requested
+        ]
         # Expand pre-defined measure chains (e.g., profit = revenue - total_cost)
-        measures = self._expand_predefined_chains(measures)
-        # Auto-add predefined measures referenced by derived measures
-        measures = self._auto_add_predefined_deps(measures)
+        measures = [
+            self._expand_predefined_chain(m, predefined_names)
+            for m in dependencies + measures
+        ]
         # Qualify duplicate measure names across sources
         measures = self._qualify_duplicate_names(measures)
         return measures
@@ -302,28 +309,58 @@ class QueryPlanner:
             f"(e.g. 'orders.revenue > 100')."
         )
 
-    def _collect_colliding_predefined_names(self, raw: list[str | dict]) -> set[str]:
-        counts: Counter[str] = Counter()
+    def _name_predefined_measures(
+        self, raw: list[str | dict]
+    ) -> dict[tuple[str, str], str]:
+        """Name every (source, measure) the query needs, directly or through another.
+
+        Names are unique, since dependencies are matched by name from here on.
+        """
+        refs: list[tuple[str, str]] = []
+        query_names: set[str] = set()
         for item in raw:
             if isinstance(item, str):
                 ref = self._match_predefined_ref(item)
+                if ref is None and item.strip().isidentifier():
+                    try:
+                        ref = self._resolve_unqualified_measure(item.strip())
+                    except ValueError:
+                        pass  # ambiguous — caught later during resolution
                 if ref:
-                    _, measure_name = ref
-                    counts[measure_name] += 1
-                else:
-                    bare = item.strip()
-                    if bare.isidentifier():
-                        try:
-                            unq = self._resolve_unqualified_measure(bare)
-                            if unq:
-                                counts[unq[1]] += 1
-                        except ValueError:
-                            pass  # ambiguous — caught later during resolution
+                    refs.append(ref)
             elif isinstance(item, dict):
-                expr = item.get("expr", "")
-                for _, measure_name in self._extract_predefined_refs(expr):
-                    counts[measure_name] += 1
-        return {name for name, count in counts.items() if count > 1}
+                query_names.add(item.get("name", ""))
+                refs.extend(sorted(self._extract_predefined_refs(item.get("expr", ""))))
+
+        # Grows while it is read, to reach the dependencies of dependencies.
+        needed = list(dict.fromkeys(refs))
+        for source_name, measure_name in needed:
+            _, deps = self._measure_and_deps(source_name, measure_name)
+            needed.extend(
+                (source_name, d) for d in deps if (source_name, d) not in needed
+            )
+
+        ref_counts = Counter(name for _, name in refs)
+        source_counts = Counter(name for _, name in needed)
+        names: dict[tuple[str, str], str] = {}
+        for source_name, measure_name in needed:
+            name = measure_name
+            if ref_counts[name] > 1 or source_counts[name] > 1 or name in query_names:
+                name = self._qualified_measure_name(source_name, measure_name)
+            while name in query_names:
+                name = f"{name}_1"
+            names[source_name, measure_name] = name
+        return names
+
+    def _measure_and_deps(
+        self, source_name: str, measure_name: str
+    ) -> tuple[MeasureDefinition, list[str]]:
+        """A predefined measure and the measures of its source that it uses."""
+        source = self.sources[self.graph.alias_map.get(source_name, source_name)]
+        mdef = next(md for md in source.measures if md.name == measure_name)
+        others = {md.name for md in source.measures} - {measure_name}
+        parsed = self.parser.parse(mdef.expr, known_measure_names=others)
+        return mdef, sorted(parsed.depends_on_measures)
 
     def _extract_predefined_refs(self, expr: str) -> list[tuple[str, str]]:
         refs: list[tuple[str, str]] = []
@@ -394,73 +431,6 @@ class QueryPlanner:
         if normalized[0].isdigit():
             return f"m_{normalized}"
         return normalized
-
-    def _measure_definition_for_resolved(
-        self,
-        source: SourceDefinition,
-        source_name: str,
-        resolved_name: str,
-        original_name: str | None = None,
-    ):
-        for candidate in (original_name, resolved_name):
-            if not candidate:
-                continue
-            mdef = next((md for md in source.measures if md.name == candidate), None)
-            if mdef:
-                return mdef
-        for mdef in source.measures:
-            if resolved_name == self._qualified_measure_name(source_name, mdef.name):
-                return mdef
-        return None
-
-    def _split_qualified_dep_token(self, token: str) -> tuple[str, str] | None:
-        for source_name, source in self.sources.items():
-            prefix = f"{source_name}_"
-            if not token.startswith(prefix):
-                continue
-            measure_name = token[len(prefix) :]
-            if any(md.name == measure_name for md in source.measures):
-                return source_name, measure_name
-        return None
-
-    def _auto_add_predefined_deps(
-        self, measures: list[ResolvedMeasure]
-    ) -> list[ResolvedMeasure]:
-        """Auto-add predefined measures that derived measures depend on but aren't in the list."""
-        existing_names = {m.name for m in measures}
-        extra: list[ResolvedMeasure] = []
-        for m in measures:
-            if not m.is_derived:
-                continue
-            for dep in m.depends_on:
-                if dep in existing_names:
-                    continue
-                exact = self._split_qualified_dep_token(dep)
-                if exact:
-                    src_name, measure_name = exact
-                    resolved = self._resolve_measure_str(
-                        f"{quote_name(src_name, self.dialect)}.{measure_name}",
-                        set(),
-                    )
-                    if resolved.name != dep:
-                        resolved = resolved.model_copy(update={"name": dep})
-                    extra.append(resolved)
-                    existing_names.add(dep)
-                    continue
-                # Try to resolve as a predefined measure from any source
-                for src in self.sources.values():
-                    mdef = next((md for md in src.measures if md.name == dep), None)
-                    if mdef:
-                        source_ref = quote_name(src.name, self.dialect)
-                        extra.append(
-                            self._resolve_measure_str(f"{source_ref}.{dep}", set())
-                        )
-                        existing_names.add(dep)
-                        break
-        if extra:
-            # Prepend extras so dependencies come before derived measures
-            measures = extra + measures
-        return measures
 
     def _qualify_duplicate_names(
         self, measures: list[ResolvedMeasure]
@@ -561,120 +531,46 @@ class QueryPlanner:
             )
         return result
 
-    def _expand_predefined_chains(
-        self, measures: list[ResolvedMeasure]
-    ) -> list[ResolvedMeasure]:
-        """Expand pre-defined measures that reference other pre-defined measures.
-
-        Fully recursive: handles chains of arbitrary depth (e.g.,
-        margin = net_profit / revenue, where net_profit = gross_profit - tax,
-        where gross_profit = revenue - cost).
-        """
-        existing_names = {m.name for m in measures}
-        extra_measures: list[ResolvedMeasure] = []
-        updated: list[ResolvedMeasure] = []
-        # Track already-expanded deps to avoid duplicates
-        expanded: set[str] = set()
-
-        def _ensure_dep(
-            dep_name: str, source: SourceDefinition, source_name: str
-        ) -> None:
-            """Recursively ensure a dependency measure is added."""
-            if dep_name in existing_names or dep_name in expanded:
-                return
-            dep_mdef = next((md for md in source.measures if md.name == dep_name), None)
-            if not dep_mdef:
-                return
-
-            dep_other = {md.name for md in source.measures if md.name != dep_name}
-            dep_parsed = self.parser.parse(dep_mdef.expr, known_measure_names=dep_other)
-
-            if dep_parsed.depends_on_measures:
-                # Recursively add sub-dependencies first
-                for sub_dep in sorted(dep_parsed.depends_on_measures):
-                    _ensure_dep(sub_dep, source, source_name)
-                # This dependency is itself derived
-                extra_measures.append(
-                    ResolvedMeasure(
-                        name=dep_name,
-                        original_name=dep_name,
-                        expr=dep_mdef.expr,
-                        source_name="__derived__",
-                        provenance=Provenance.VERIFIED,
-                        is_derived=True,
-                        depends_on=sorted(dep_parsed.depends_on_measures),
-                        description=dep_mdef.description,
-                    )
-                )
-            else:
-                # Leaf dependency: qualify and add as concrete measure
-                extra_measures.append(
-                    ResolvedMeasure(
-                        name=dep_name,
-                        original_name=dep_name,
-                        qualified_ref=f"{source_name}.{dep_name}",
-                        expr=self._qualify_predefined_expr(dep_mdef.expr, source_name),
-                        source_name=source_name,
-                        filter=self._compose_measure_filter(dep_mdef, source_name),
-                        provenance=Provenance.VERIFIED,
-                        description=dep_mdef.description,
-                    )
-                )
-            existing_names.add(dep_name)
-            expanded.add(dep_name)
-
-        for m in measures:
-            if m.provenance != Provenance.VERIFIED or m.is_derived:
-                updated.append(m)
-                continue
-
-            actual_source_name = self.graph.alias_map.get(m.source_name, m.source_name)
-            source = self.sources.get(actual_source_name)
-            if not source:
-                updated.append(m)
-                continue
-
-            mdef = self._measure_definition_for_resolved(
-                source, m.source_name, m.name, m.original_name
-            )
-            if not mdef:
-                updated.append(m)
-                continue
-
-            other_measure_names = {
-                md.name for md in source.measures if md.name != mdef.name
+    def _expand_predefined_chain(
+        self, m: ResolvedMeasure, names: dict[tuple[str, str], str]
+    ) -> ResolvedMeasure:
+        """Make a pre-defined measure that uses other measures a derived one."""
+        if m.provenance != Provenance.VERIFIED or not m.original_name:
+            return m
+        mdef, deps = self._measure_and_deps(m.source_name, m.original_name)
+        if not deps:
+            return m
+        dep_names = {dep: names[m.source_name, dep] for dep in deps}
+        return m.model_copy(
+            update={
+                "expr": self._rename_measure_refs(mdef.expr, dep_names),
+                "source_name": "__derived__",
+                "is_derived": True,
+                "depends_on": sorted(dep_names.values()),
+                "filter": None,
             }
-            parsed = self.parser.parse(
-                mdef.expr, known_measure_names=other_measure_names
-            )
+        )
 
-            if not parsed.depends_on_measures:
-                updated.append(m)
-                continue
+    def _rename_measure_refs(self, expr: str, names: dict[str, str]) -> str:
+        """Replace bare measure names in an expression."""
+        if all(old == new for old, new in names.items()):
+            return expr
+        tree = sqlglot.parse_one(
+            f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
+            read=self.dialect,
+        )
 
-            # Recursively add all dependencies
-            for dep_name in sorted(parsed.depends_on_measures):
-                _ensure_dep(dep_name, source, m.source_name)
+        def _rename(node: exp.Expression) -> exp.Expression:
+            if isinstance(node, exp.Column) and not node.table and node.name in names:
+                return exp.column(names[node.name])
+            return node
 
-            # Convert this measure to derived
-            updated.append(
-                m.model_copy(
-                    update={
-                        "expr": mdef.expr,
-                        "source_name": "__derived__",
-                        "is_derived": True,
-                        "depends_on": sorted(parsed.depends_on_measures),
-                        "filter": None,
-                    }
-                )
-            )
-
-        return extra_measures + updated
+        return tree.transform(_rename).expressions[0].sql(dialect=self.dialect)
 
     def _resolve_measure_str(
         self,
         s: str,
-        colliding_predefined_names: set[str],
+        predefined_names: dict[tuple[str, str], str],
         candidate_sources: set[str] | None = None,
     ) -> ResolvedMeasure:
         """
@@ -707,7 +603,7 @@ class QueryPlanner:
                         qualified,
                     )
                     return self._resolve_measure_str(
-                        qualified, colliding_predefined_names, candidate_sources
+                        qualified, predefined_names, candidate_sources
                     )
 
         if predefined_ref:
@@ -716,13 +612,8 @@ class QueryPlanner:
             source = self.sources[actual_source_name]
             for mdef in source.measures:
                 if mdef.name == measure_name:
-                    resolved_name = measure_name
-                    if measure_name in colliding_predefined_names:
-                        resolved_name = self._qualified_measure_name(
-                            source_name, measure_name
-                        )
                     return ResolvedMeasure(
-                        name=resolved_name,
+                        name=predefined_names[source_name, measure_name],
                         original_name=measure_name,
                         qualified_ref=f"{source_name}.{measure_name}",
                         expr=self._qualify_predefined_expr(mdef.expr, source_name),
@@ -773,7 +664,7 @@ class QueryPlanner:
         self,
         d: dict,
         named: set[str],
-        colliding_predefined_names: set[str],
+        predefined_names: dict[tuple[str, str], str],
         candidate_sources: set[str] | None = None,
     ) -> ResolvedMeasure:
         expr = d.get("expr", "")
@@ -802,9 +693,7 @@ class QueryPlanner:
         if predefined_deps:
             replacement_map: dict[str, str] = {}
             for ref, src_name, measure_name in predefined_deps:
-                dep_name = measure_name
-                if measure_name in colliding_predefined_names:
-                    dep_name = self._qualified_measure_name(src_name, measure_name)
+                dep_name = predefined_names[src_name, measure_name]
                 replacement_map[ref] = dep_name
                 all_dep_names.add(dep_name)
                 named.add(dep_name)
@@ -864,7 +753,6 @@ class QueryPlanner:
     def _extract_sources_from_raw_measure(
         self,
         m: str | dict,
-        colliding_predefined_names: set[str],
         known_measure_names: set[str],
     ) -> set[str]:
         sources = set()
