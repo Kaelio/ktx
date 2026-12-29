@@ -25,6 +25,7 @@ from semantic_layer.models import (
 )
 from semantic_layer.parser import (
     ExpressionParser,
+    outermost_aggregates,
     parse_predicate,
     quote_name,
     quote_reserved_identifiers,
@@ -68,6 +69,8 @@ class QueryPlanner:
         if query.predefined_measures_only:
             self._reject_composed_measures(raw_measures)
             self._reject_composed_filter_aggregates(query.filters)
+
+        raw_measures = self._split_measures_across_sources(raw_measures, dimensions)
 
         # 3. Topological sort for derived measures
         measures = self._topological_sort_measures(raw_measures)
@@ -485,6 +488,77 @@ class QueryPlanner:
                     name = f"{base}_{number}"
                 m = m.model_copy(update={"name": name})
             result.append(m)
+        return result
+
+    def _split_measures_across_sources(
+        self, measures: list[ResolvedMeasure], dimensions: list[QueryDimension]
+    ) -> list[ResolvedMeasure]:
+        """Give each aggregate of `sum(orders.amount) / count(notes.id)` its own measure.
+
+        Joining both sources first would repeat an order for each of its notes. An
+        aggregate that reads several sources needs the joined rows, so it stays whole.
+        """
+        by_name = {m.name: m for m in measures}
+        taken = {column.name for column in self._build_columns(measures, dimensions)}
+        result: list[ResolvedMeasure] = []
+        for m in measures:
+            if m.is_derived:
+                result.append(m)
+                continue
+            tree = parse_predicate(m.expr, self.dialect)
+            aggregates = outermost_aggregates(tree)
+            sources = [
+                {c.table for c in agg.find_all(exp.Column) if c.table}
+                for agg in aggregates
+            ]
+            groups = {name: [] for refs in sources for name in sorted(refs)}
+            if (
+                any(len(refs) > 1 for refs in sources)
+                or len(groups) < 2
+                or len(self._merge_safe_measure_groups(groups)) < 2
+            ):
+                result.append(m)
+                continue
+
+            parts: set[str] = set()
+            for agg, refs in zip(aggregates, sources):
+                expr = agg.sql(dialect=self.dialect)
+                if not refs:
+                    self._raise_sourceless_measure_error(expr, set(groups))
+                name = base = self._auto_measure_name(expr)
+                number = 1
+                while name in taken and not (
+                    name in by_name
+                    and by_name[name].filter == m.filter
+                    and parse_predicate(by_name[name].expr, self.dialect) == agg
+                ):
+                    number += 1
+                    name = f"{base}_{number}"
+                if name not in taken:
+                    taken.add(name)
+                    by_name[name] = ResolvedMeasure(
+                        name=name,
+                        original_name=name,
+                        expr=expr,
+                        source_name=refs.pop(),
+                        filter=m.filter,
+                        provenance=m.provenance,
+                    )
+                    result.append(by_name[name])
+                parts.add(name)
+                agg.replace(exp.column(name))
+            result.append(
+                m.model_copy(
+                    update={
+                        "expr": tree.sql(dialect=self.dialect),
+                        "original_expr": m.expr,
+                        "source_name": "__derived__",
+                        "is_derived": True,
+                        "depends_on": sorted(parts),
+                        "filter": None,
+                    }
+                )
+            )
         return result
 
     def _expand_predefined_chains(
@@ -1226,7 +1300,7 @@ class QueryPlanner:
         # (alias siblings or pure one_to_one chains). many_to_one chains are not
         # safe to flatten because the "one" side measure is duplicated by the
         # "many" side rows.
-        merged_groups = self._merge_safe_measure_groups(groups, dim_sources)
+        merged_groups = self._merge_safe_measure_groups(groups)
 
         if len(merged_groups) <= 1:
             # All measure sources are on the same safe join chain
@@ -1297,7 +1371,6 @@ class QueryPlanner:
     def _merge_safe_measure_groups(
         self,
         groups: dict[str, list[ResolvedMeasure]],
-        dim_sources: set[str],
     ) -> dict[str, list[ResolvedMeasure]]:
         """Merge only row-safe measure groups.
 
