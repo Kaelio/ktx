@@ -1,6 +1,6 @@
 [project]
 name = "ktx-sl"
-version = "0.18.2"
+version = "0.18.3"
 description = "Agent-first semantic layer engine with aggregate locality"
 readme = "README.md"
 requires-python = ">=3.13"
