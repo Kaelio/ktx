@@ -67,7 +67,7 @@
   {
     "name": "wiki_search",
     "title": "Wiki Search",
-    "description": "Search ktx wiki pages for reusable business context. Pass connectionId to scope results to one warehouse (unscoped pages plus pages tagged with that connection) when a concept name collides across databases. Example: wiki_search({ query: \"revenue recognition\", connectionId: \"warehouse\", limit: 5 }).",
+    "description": "Search only the wiki pages of a ktx project for reusable business context. Many projects have few or no wiki pages; tables, columns, and semantic-layer sources are found with discover_data, which also covers the wiki. Pass connectionId to scope results to one warehouse (unscoped pages plus pages tagged with that connection) when a concept name collides across databases. Example: wiki_search({ query: \"revenue recognition\", connectionId: \"warehouse\", limit: 5 }).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -178,6 +178,9 @@
         },
         "totalFound": {
           "type": "number"
+        },
+        "hint": {
+          "type": "string"
         }
       },
       "required": [
@@ -1161,7 +1164,7 @@
   {
     "name": "discover_data",
     "title": "Discover Data",
-    "description": "Search across ktx wiki pages, semantic-layer sources, measures, dimensions, raw tables, and columns. Example: discover_data({ query: \"monthly orders by customer\", connectionId: \"warehouse\", kinds: [\"sl_source\", \"table\"] }).",
+    "description": "Start here for any question about the data: one search across ktx wiki pages, semantic-layer sources, measures, dimensions, raw tables, and columns. Example: discover_data({ query: \"monthly orders by customer\", connectionId: \"warehouse\", kinds: [\"sl_source\", \"table\"] }).",
     "inputSchema": {
       "type": "object",
       "properties": {
