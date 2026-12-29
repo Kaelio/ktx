@@ -39,6 +39,22 @@ from semantic_layer.parser import (
 
 logger = logging.getLogger(__name__)
 
+# An expression built only from these is NULL when its columns are NULL.
+_NULL_PROPAGATING = (
+    exp.Add,
+    exp.Cast,
+    exp.Column,
+    exp.DataType,
+    exp.Distinct,
+    exp.Div,
+    exp.Identifier,
+    exp.Literal,
+    exp.Mul,
+    exp.Neg,
+    exp.Paren,
+    exp.Sub,
+)
+
 
 def _qi(name: str, dialect: str) -> str:
     """Quote an identifier if it is a SQL reserved word or not a plain name."""
@@ -641,7 +657,7 @@ class SqlGenerator:
         measure_expr_map: dict[str, str] = {}
         for m in plan.measures:
             if not m.is_derived:
-                measure_expr = self._build_measure_expr(m, sources)
+                measure_expr = self._build_joined_measure_expr(m, plan, sources)
                 cols.append(f"{measure_expr} AS {m.name}")
                 measure_expr_map[m.name] = measure_expr
             else:
@@ -654,13 +670,18 @@ class SqlGenerator:
                         if dep in measure_expr_map
                     },
                 )
+                if plan.include_empty and plan.joins:
+                    expr = self._guard_count_divisors(expr)
                 cols.append(f"{expr} AS {m.name}")
                 measure_expr_map[m.name] = expr
 
         return cols
 
     def _build_measure_expr(
-        self, m: ResolvedMeasure, sources: dict[str, SourceDefinition]
+        self,
+        m: ResolvedMeasure,
+        sources: dict[str, SourceDefinition],
+        row_exists: str | None = None,
     ) -> str:
         """Build the SQL expression for a single measure."""
         expr = self._qualify_expr(m.expr, sources)
@@ -668,11 +689,70 @@ class SqlGenerator:
         # Translate custom functions (median, percentile, count_distinct)
         expr = self._translate_custom_funcs(expr)
 
+        conditions = []
+        if row_exists and not self._skips_missing_rows(expr, m.source_name):
+            conditions.append(row_exists)
         if m.filter:
-            filter_sql = self._qualify_expr(m.filter, sources)
-            return self._apply_measure_filter(expr, filter_sql)
+            conditions.append(self._qualify_expr(m.filter, sources))
+        if conditions:
+            return self._apply_measure_filter(expr, self._and_join(conditions))
 
         return expr
+
+    def _build_joined_measure_expr(
+        self,
+        m: ResolvedMeasure,
+        plan: ResolvedPlan,
+        sources: dict[str, SourceDefinition],
+    ) -> str:
+        """Build a measure that ignores the row a LEFT JOIN adds when nothing matches."""
+        join = next((j for j in plan.joins if j.to_source == m.source_name), None)
+        if not plan.include_empty or join is None:
+            return self._build_measure_expr(m, sources)
+
+        # A matched row has a non-NULL join key. The grain can be NULL: without a
+        # primary key it is every column.
+        on = parse_predicate(join.on, self.dialect)
+        keys = dict.fromkeys(
+            f"{column.sql(dialect=self.dialect)} IS NOT NULL"
+            for column in on.find_all(exp.Column)
+            if column.table == m.source_name
+        )
+        expr = self._build_measure_expr(m, sources, row_exists=" OR ".join(keys))
+        return self._guard_count_divisors(expr)
+
+    def _skips_missing_rows(self, expr: str, source_name: str) -> bool:
+        """Whether every aggregate reads NULL from a row that `source_name` lacks."""
+        tree = sqlglot.parse_one(
+            f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
+            read=self.dialect,
+        )
+        return all(
+            any(c.table == source_name for c in agg.this.find_all(exp.Column))
+            and all(isinstance(node, _NULL_PROPAGATING) for node in agg.this.walk())
+            for agg in tree.find_all(exp.AggFunc)
+            # The column of an ordered-set aggregate is in its ORDER BY.
+            if isinstance(agg.this, exp.Expression)
+            and not isinstance(agg.parent, exp.WithinGroup)
+        )
+
+    def _guard_count_divisors(self, expr: str) -> str:
+        """Divide by NULL instead of 0 where a group without rows has a count of 0."""
+        tree = sqlglot.parse_one(
+            f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
+            read=self.dialect,
+        )
+
+        def _guard(node: exp.Expression) -> exp.Expression:
+            if isinstance(node, exp.Div):
+                divisor = node.expression
+                if divisor.find(exp.Count) and not isinstance(divisor, exp.Nullif):
+                    zero = exp.Literal.number(0)
+                    node.set("expression", exp.Nullif(this=divisor, expression=zero))
+            return node
+
+        guarded = tree.transform(_guard)
+        return expr if guarded == tree else guarded.expressions[0].sql(self.dialect)
 
     def _apply_measure_filter(self, expr: str, filter_sql: str) -> str:
         """Apply a measure-level filter by injecting CASE WHEN into each aggregate."""
@@ -1386,19 +1466,15 @@ class SqlGenerator:
         # Build a map of qualified measure ref → SQL aggregate expression
         measure_expr_map: dict[str, str] = {}
         for m in plan.measures:
+            if m.is_derived:
+                continue
+            measure_expr = self._build_joined_measure_expr(m, plan, sources)
             if m.source_name and m.source_name != "__derived__":
-                if not m.is_derived:
-                    if m.qualified_ref:
-                        measure_expr_map[m.qualified_ref] = self._build_measure_expr(
-                            m, sources
-                        )
-                    qualified_ref = f"{m.source_name}.{m.name}"
-                    measure_expr_map[qualified_ref] = self._build_measure_expr(
-                        m, sources
-                    )
+                if m.qualified_ref:
+                    measure_expr_map[m.qualified_ref] = measure_expr
+                measure_expr_map[f"{m.source_name}.{m.name}"] = measure_expr
             # Also map bare measure name for unqualified references
-            if not m.is_derived:
-                measure_expr_map[m.name] = self._build_measure_expr(m, sources)
+            measure_expr_map[m.name] = measure_expr
 
         if not measure_expr_map:
             return f
