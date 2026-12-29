@@ -14,6 +14,7 @@ type BigQueryTableNameRef = Pick<KtxTableRef, 'name'> & Partial<Pick<KtxTableRef
 /** @internal */
 export class KtxBigQueryDialect implements KtxSqlDialect {
   readonly type = 'bigquery' as const;
+  readonly unquotedNameCase = null;
 
   private readonly typeMappings: Record<string, KtxSchemaDimensionType> = {
     TIMESTAMP: 'time',

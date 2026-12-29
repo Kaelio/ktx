@@ -13,6 +13,7 @@ type DuckDbTableNameRef = Pick<KtxTableRef, 'name'> & Partial<Pick<KtxTableRef, 
 /** @internal */
 export class KtxDuckDbDialect implements KtxSqlDialect {
   readonly type = 'duckdb' as const;
+  readonly unquotedNameCase = null;
 
   private readonly typeMappings: Record<string, KtxSchemaDimensionType> = {
     TIMESTAMP: 'time',

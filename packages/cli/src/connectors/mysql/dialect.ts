@@ -13,6 +13,7 @@ type MysqlTableNameRef = Pick<KtxTableRef, 'name'> & Partial<Pick<KtxTableRef, '
 /** @internal */
 export class KtxMysqlDialect implements KtxSqlDialect {
   readonly type = 'mysql' as const;
+  readonly unquotedNameCase = null;
 
   private readonly typeMappings: Record<string, KtxSchemaDimensionType> = {
     datetime: 'time',

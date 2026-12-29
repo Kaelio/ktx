@@ -532,8 +532,6 @@ export class SemanticLayerService {
       return exact;
     }
 
-    const lowered = ref.toLowerCase();
-    const dotSuffix = `.${lowered}`;
     const schemaDir = `${SL_DIR_PREFIX}/${connectionId}/_schema`;
 
     let yamlFiles: string[];
@@ -552,8 +550,7 @@ export class SemanticLayerService {
           continue;
         }
         for (const [name, entry] of Object.entries(shard.tables)) {
-          const tablePath = entry.table?.toLowerCase() ?? '';
-          if (tablePath === lowered || tablePath.endsWith(dotSuffix)) {
+          if (entry.table && tableMatchesRef(entry.table, ref)) {
             return projectManifestEntry(name, entry, await this.manifestQuoterFor(connectionId));
           }
         }
@@ -609,7 +606,7 @@ export class SemanticLayerService {
       // The table has no column named like the alias of a dotted column, so a source has to give the expr.
       const connectionType = await this.connectionTypeFor(manifestMatch.connectionId);
       const dottedColumns = manifestSource.columns.flatMap(({ name, expr }) =>
-        expr ? [{ name, pattern: dottedColumnPattern(expr, connectionType) }] : [],
+        expr?.includes('.') ? [{ name, pattern: dottedColumnPattern(expr, connectionType) }] : [],
       );
       const aliases = new Set(dottedColumns.map((c) => c.name.toLowerCase()));
       const isPhysicalColumn = (name: string) =>
@@ -1164,10 +1161,14 @@ export interface ManifestTableEntry {
   usage?: TableUsageOutput;
 }
 
-export type ManifestIdentifierQuoter = (identifier: string) => string;
+export interface ManifestIdentifierQuoter {
+  quote(identifier: string): string;
+  /** Whether the warehouse reads the name as another one when it has no quotes. */
+  changesWithoutQuotes(identifier: string): boolean;
+}
 
 /**
- * Quotes a physical column reference in the dialect the Python planner parses
+ * Quotes a physical reference in the dialect the Python planner parses
  * `expr` with. Null for non-SQL connections, which are never SQL-queried.
  */
 export function manifestIdentifierQuoterForConnectionType(
@@ -1178,15 +1179,39 @@ export function manifestIdentifierQuoterForConnectionType(
     return null;
   }
   const dialect = getSqlDialectForDriver(driver);
-  if (driver === 'bigquery') {
-    // BigQuery column names cannot contain '.', so a dotted name is a path into a STRUCT.
-    return (path) =>
-      path
-        .split('.')
-        .map((field) => dialect.quoteIdentifier(field))
-        .join('.');
+  const nameCase = dialect.unquotedNameCase;
+  return {
+    quote:
+      driver === 'bigquery'
+        ? // BigQuery column names cannot contain '.', so a dotted name is a path into a STRUCT.
+          (path) =>
+            path
+              .split('.')
+              .map((field) => dialect.quoteIdentifier(field))
+              .join('.')
+        : (identifier) => dialect.quoteIdentifier(identifier),
+    changesWithoutQuotes: (identifier) =>
+      nameCase !== null &&
+      identifier !== (nameCase === 'lower' ? identifier.toLowerCase() : identifier.toUpperCase()),
+  };
+}
+
+// A scan stores the exact names, so quotes are right wherever the warehouse would
+// change a name without them. A name written by hand may rely on that change.
+function manifestTableRef(name: string, table: string, quoter: ManifestIdentifierQuoter | null): string {
+  if (!quoter || /["`[\]]/.test(table)) {
+    return table;
   }
-  return (identifier) => dialect.quoteIdentifier(identifier);
+  const parts = table.endsWith(`.${name}`)
+    ? [...table.slice(0, -name.length - 1).split('.'), name]
+    : table.split('.');
+  return parts.some((part) => quoter.changesWithoutQuotes(part))
+    ? parts.map((part) => (part ? quoter.quote(part) : part)).join('.')
+    : table;
+}
+
+function manifestColumnExpr(name: string, quoter: ManifestIdentifierQuoter | null): string | undefined {
+  return quoter && (name.includes('.') || quoter.changesWithoutQuotes(name)) ? quoter.quote(name) : undefined;
 }
 
 // A physical column name may contain '.', but the contract reads a dot in `name`
@@ -1225,19 +1250,22 @@ function joinsOnDottedColumn(join: { to: string; on: string }, sourceName: strin
 export function projectManifestEntry(
   name: string,
   entry: ManifestTableEntry,
-  quoteIdentifier: ManifestIdentifierQuoter | null,
+  quoter: ManifestIdentifierQuoter | null,
 ): SemanticLayerSource {
   const renames = manifestColumnRenames(entry.columns.map((c) => c.name));
-  const columns = entry.columns.map((c) => ({
-    name: renames.get(c.name) ?? c.name,
-    type: c.type,
-    role: c.type === 'time' ? 'time' : undefined,
-    descriptions: c.descriptions,
-    constraints: c.constraints,
-    enum_values: c.enum_values,
-    tests: c.tests,
-    ...(renames.has(c.name) && quoteIdentifier ? { expr: quoteIdentifier(c.name) } : {}),
-  }));
+  const columns = entry.columns.map((c) => {
+    const expr = manifestColumnExpr(c.name, quoter);
+    return {
+      name: renames.get(c.name) ?? c.name,
+      type: c.type,
+      role: c.type === 'time' ? 'time' : undefined,
+      descriptions: c.descriptions,
+      constraints: c.constraints,
+      enum_values: c.enum_values,
+      tests: c.tests,
+      ...(expr ? { expr } : {}),
+    };
+  });
 
   const pkColumns = entry.columns.filter((c) => c.pk).map((c) => renames.get(c.name) ?? c.name);
   const grain = pkColumns.length > 0 ? pkColumns : columns.map((c) => c.name);
@@ -1245,7 +1273,7 @@ export function projectManifestEntry(
   // Table-level dbt config from manifest shards is surfaced on the source for search / tools.
   const source: SemanticLayerSource = {
     name,
-    table: entry.table,
+    table: manifestTableRef(name, entry.table, quoter),
     descriptions: entry.descriptions,
     grain,
     columns,
@@ -1346,9 +1374,13 @@ function manifestEntryMatchesRef(source: SemanticLayerSource, ref: string): bool
   if (source.name.toLowerCase() === ref.toLowerCase()) {
     return true;
   }
-  const table = source.table?.toLowerCase();
-  const lowered = ref.toLowerCase();
-  return !!table && (table === lowered || table.endsWith(`.${lowered}`));
+  return !!source.table && tableMatchesRef(source.table, ref);
+}
+
+/** Compares table paths without their quotes and case. `ref` may leave out the leading parts. */
+function tableMatchesRef(table: string, ref: string): boolean {
+  const [path, wanted] = [table, ref].map((value) => value.replace(/["`[\]]/g, '').toLowerCase());
+  return path === wanted || path.endsWith(`.${wanted}`);
 }
 
 function normalizeSqlExpressionForIdentifierScan(expr: string): string {

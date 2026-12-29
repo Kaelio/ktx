@@ -382,7 +382,8 @@ class SqlGenerator:
             if next_source in joined_sources:
                 continue
             join_ref = self._source_ref(next_source, sources)
-            parts.append(f"  JOIN {join_ref} ON {join.on}")
+            on = self._expand_computed_columns(join.on, sources)
+            parts.append(f"  JOIN {join_ref} ON {on}")
             joined_sources.add(next_source)
 
         # WHERE filters — only push down filters whose sources are within this CTE
@@ -761,7 +762,9 @@ class SqlGenerator:
         # A row matched by `a = b` has a non-NULL join key. Any other join, such as
         # `coalesce(a, -1) = b`, can match a NULL key, so check the grain too. Not
         # always: without a primary key the grain is every column.
-        on = parse_predicate(join.on, self.dialect)
+        on = parse_predicate(
+            self._expand_computed_columns(join.on, sources), self.dialect
+        )
         columns = [
             column.sql(dialect=self.dialect)
             for column in on.find_all(exp.Column)
@@ -1000,7 +1003,8 @@ class SqlGenerator:
                 join_ref = f"{quote_name(actual_source, self.dialect)} AS {alias}"
         else:
             join_ref = self._source_ref(join.to_source, sources)
-        return f"{join_type} {join_ref} ON {join.on}"
+        on = self._expand_computed_columns(join.on, sources)
+        return f"{join_type} {join_ref} ON {on}"
 
     def _build_group_by_exprs(
         self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]
@@ -1453,19 +1457,42 @@ class SqlGenerator:
     ) -> dict[str, str]:
         """Build a lookup from 'source.column' to qualified expression for computed columns."""
         result: dict[str, str] = {}
-        for src_name, src in sources.items():
+        aliased = {
+            alias: sources[name]
+            for alias, name in self._alias_map.items()
+            if name in sources
+        }
+        for src_name, src in {**aliased, **sources}.items():
             col_names = {c.name for c in src.columns}
+            quoted = self._quoted_columns(src)
             for col in src.columns:
                 if col.expr is None:
                     continue
                 qualified = self._qualify_bare_refs_in_expr(
-                    col.expr, src_name, col_names, {*sources, *self._alias_map}
+                    col.expr,
+                    src_name,
+                    col_names,
+                    {*sources, *self._alias_map},
+                    quoted,
                 )
                 result[f"{src_name}.{col.name}"] = f"({qualified})"
         return result
 
+    def _quoted_columns(self, src: SourceDefinition) -> dict[str, exp.Identifier]:
+        """Columns whose `expr` only puts quotes around their own name."""
+        quoted = {}
+        for col in src.columns:
+            if col.expr == exp.to_identifier(col.name, quoted=True).sql(self.dialect):
+                quoted[col.name] = exp.to_identifier(col.name, quoted=True)
+        return quoted
+
     def _qualify_bare_refs_in_expr(
-        self, expr: str, source_name: str, col_names: set[str], tables: set[str]
+        self,
+        expr: str,
+        source_name: str,
+        col_names: set[str],
+        tables: set[str],
+        quoted: dict[str, exp.Identifier],
     ) -> str:
         """Qualify bare column references in a computed column expression with the source name."""
         try:
@@ -1496,7 +1523,14 @@ class SqlGenerator:
                     and not node.table
                     and (node.name in col_names or "." in node.name)
                 ):
-                    return exp.Column(this=node.this.copy(), table=source.copy())
+                    name = quoted.get(node.name, node.this)
+                    return exp.Column(this=name.copy(), table=source.copy())
+                if (
+                    isinstance(node, exp.Column)
+                    and node.table == source_name
+                    and node.name in quoted
+                ):
+                    node.set("this", quoted[node.name].copy())
                 return node
 
             transformed = tree.transform(_qualify)

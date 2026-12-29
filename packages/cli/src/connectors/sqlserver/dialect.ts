@@ -13,6 +13,7 @@ type SqlServerTableNameRef = Pick<KtxTableRef, 'name'> & Partial<Pick<KtxTableRe
 /** @internal */
 export class KtxSqlServerDialect implements KtxSqlDialect {
   readonly type = 'sqlserver' as const;
+  readonly unquotedNameCase = null;
 
   private readonly typeMappings: Record<string, KtxSchemaDimensionType> = {
     datetime: 'time',
