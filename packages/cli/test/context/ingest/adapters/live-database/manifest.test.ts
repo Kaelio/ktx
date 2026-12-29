@@ -305,4 +305,48 @@ describe('buildLiveDatabaseManifestShards', () => {
       },
     });
   });
+
+  describe('joins on keys that are formatted differently', () => {
+    const table = (name: string, columns: string[]) => ({
+      name,
+      catalog: null,
+      db: 'public',
+      columns: columns.map((column) => ({ name: column, type: 'text' })),
+    });
+    const input = {
+      connectionType: 'POSTGRESQL',
+      mapColumnType: (nativeType: string) => nativeType,
+      tables: [table('orders', ['account_id']), table('accounts', ['id'])],
+      joins: [
+        {
+          fromTable: 'orders',
+          fromColumns: ['account_id'],
+          toTable: 'accounts',
+          toColumns: ['id'],
+          relationship: 'many_to_one',
+          source: 'inferred' as const,
+          keyFormat: { removeCharacters: ['#', '-'], ignoreCase: true },
+        },
+      ],
+    };
+    const on =
+      "REPLACE(REPLACE(LOWER(orders.account_id), '#', ''), '-', '') = REPLACE(REPLACE(LOWER(accounts.id), '#', ''), '-', '')";
+    const ordersJoins = (source: 'inferred' | 'manual') =>
+      buildLiveDatabaseManifestShards({
+        ...input,
+        existingPreservedJoins: new Map([
+          ['orders', [{ to: 'accounts', on: 'orders.account_id = accounts.id', relationship: 'many_to_one', source }]],
+        ]),
+      }).shards.get('public')?.tables.orders?.joins;
+
+    it('rewrites both sides, and replaces the plain join from an earlier ingest', () => {
+      expect(ordersJoins('inferred')).toEqual([{ to: 'accounts', on, relationship: 'many_to_one', source: 'inferred' }]);
+    });
+
+    it('keeps a manual join on the same columns instead', () => {
+      expect(ordersJoins('manual')).toEqual([
+        { to: 'accounts', on: 'orders.account_id = accounts.id', relationship: 'many_to_one', source: 'manual' },
+      ]);
+    });
+  });
 });

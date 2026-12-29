@@ -588,4 +588,77 @@ describe('relationship validation', () => {
       },
     });
   });
+
+  describe('keys that are formatted differently', () => {
+    async function validate(parents: string[], children: string[]) {
+      executor = new InMemorySqliteExecutor();
+      executor.db.exec('CREATE TABLE accounts (id TEXT); CREATE TABLE deals (id INTEGER, account_id TEXT);');
+      const addAccount = executor.db.prepare('INSERT INTO accounts VALUES (?)');
+      const addDeal = executor.db.prepare('INSERT INTO deals VALUES (?, ?)');
+      parents.forEach((id) => addAccount.run(id));
+      children.forEach((id, index) => addDeal.run(index, id));
+      const text = { nativeType: 'TEXT', normalizedType: 'text', dimensionType: 'string' as const };
+      const testSchema = schema([
+        table('accounts', [column('accounts', 'id', text)]),
+        table('deals', [column('deals', 'id'), column('deals', 'account_id', text)]),
+      ]);
+      const shared = {
+        connectionId: 'warehouse',
+        dialect: getSqlDialectForDriver('sqlite'),
+        executor,
+        ctx: { runId: 'key-format-test' },
+      };
+      const profiles = await profileKtxRelationshipSchema({ ...shared, driver: 'sqlite', schema: testSchema });
+      const [validated] = await validateKtxRelationshipDiscoveryCandidates({
+        ...shared,
+        candidates: generateKtxRelationshipDiscoveryCandidates(testSchema),
+        profiles,
+        tableCount: 2,
+      });
+      return validated;
+    }
+
+    it.each([
+      ['a stray prefix on either side', ['#A17X', 'B28Y', 'C39Z'], ['A17X', '#B28Y', 'C39Z'], ['#'], false],
+      ['missing separators', ['A-17-X', 'B-28-Y'], ['A17X', 'B-28-Y'], ['-'], false],
+      ['padding', ['A17X', 'B28Y'], ['  A17X', 'B28Y '], [' '], false],
+      ['case', ['A17X', 'B28Y'], ['a17x', 'B28Y'], [], true],
+      ['case only, between separators', ['A-17X', 'B-28Y'], ['a-17x', 'B-28Y'], [], true],
+      ['case that tells two keys apart', ['#a17X', 'A17X'], ['a17X', 'A17X'], ['#'], false],
+      ['punctuation that tells two keys apart', ['A-17X', 'A17X'], ['#A-17X', '#A17X'], ['#'], false],
+      ['a prefix, where removing the separator would merge child keys', ['#A-17X', 'A17X'], ['A-17X', 'A17X'], ['#'], false],
+    ])('accepts %s with the smallest rewrite', async (_label, parents, children, removeCharacters, ignoreCase) => {
+      expect(await validate(parents, children)).toMatchObject({
+        status: 'accepted',
+        keyFormat: { removeCharacters, ignoreCase },
+        validation: { sourceCoverage: 1, reasons: ['matched_ignoring_key_format', 'validation_passed'] },
+      });
+    });
+
+    it('keeps exact equality when the keys already match', async () => {
+      const validated = await validate(['#A17X', 'B-28Y'], ['#A17X', 'B-28Y']);
+      expect(validated).toMatchObject({ status: 'accepted' });
+      expect(validated?.keyFormat).toBeUndefined();
+    });
+
+    it.each([
+      ['the rewrite would merge two parent keys', ['A17X', '#A17X', 'B28Y'], ['##A17X', 'B28Y']],
+      ['the keys are different', ['#A17X', '#B28Y'], ['C39Z', 'D40W']],
+      ['the values are free text', ['a b, c. d! e?', 'f'], ['a b c d e', 'f']],
+    ])('rejects the join when %s', async (_label, parents, children) => {
+      const validated = await validate(parents, children);
+      expect(validated).toMatchObject({ status: 'rejected' });
+      expect(validated?.keyFormat).toBeUndefined();
+    });
+
+    it.each([
+      ['alone', []],
+      ['next to a long key that nothing refers to', ['UNRELATEDLONGID123456789']],
+    ])('sends a match of a few short keys to review, %s', async (_label, otherParents) => {
+      expect(await validate(['1', '2', '3', '4', ...otherParents], ['#1', '#2'])).toMatchObject({
+        status: 'review',
+        validation: { reasons: ['matched_ignoring_key_format', 'weak_key_evidence'] },
+      });
+    });
+  });
 });

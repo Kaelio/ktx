@@ -758,6 +758,25 @@ class TestTwoTierLoading:
         assert len(sources["orders"].joins) == 0
         assert all(join.to != "orders" for join in sources["customers"].joins)
 
+    def test_overlay_disable_joins_matches_rewritten_columns(self, tmp_path: Path):
+        schema_dir = tmp_path / "_schema"
+        _write_yaml(schema_dir / "public.yaml", _manifest_tables())
+        _write_yaml(
+            tmp_path / "orders.yaml",
+            {
+                "name": "orders",
+                "disable_joins": [
+                    "REPLACE(LOWER(orders.customer_id), '#', '') = "
+                    "REPLACE(LOWER(customers.id), '#', '')"
+                ],
+            },
+        )
+
+        sources = SourceLoader(tmp_path).load_all()
+
+        assert len(sources["orders"].joins) == 0
+        assert all(join.to != "orders" for join in sources["customers"].joins)
+
     def test_overlay_rejects_invalid(self, tmp_path: Path):
         schema_dir = tmp_path / "_schema"
         _write_yaml(schema_dir / "public.yaml", _manifest_tables())

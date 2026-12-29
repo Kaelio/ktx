@@ -1,3 +1,4 @@
+import { joinConditionColumns } from './join-key-format.js';
 import type { SemanticLayerSource } from './types.js';
 
 export interface DisabledJoin {
@@ -29,12 +30,13 @@ function columnRef(text: string, declaringSource: string): { qualified: boolean;
 /**
  * Direction-independent identity of an equi-join: `a.x = b.y` and `b.y = a.x`
  * share a key. Unqualified columns belong to `declaringSource`; only the last
- * qualifier of `schema.table.column` counts. Returns null for anything other
+ * qualifier of `schema.table.column` counts, and LOWER or REPLACE around a
+ * column does not. Returns null for anything other
  * than column equalities joined by AND, which then match by exact text only.
  */
 function joinRelationshipKey(on: string, declaringSource: string): string | null {
   const terms: string[] = [];
-  for (const term of normalizeWs(on).split(/ AND /i)) {
+  for (const term of normalizeWs(joinConditionColumns(on)).split(/ AND /i)) {
     const sides = term.split('=');
     if (sides.length !== 2) {
       return null;

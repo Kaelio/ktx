@@ -392,6 +392,7 @@ function relationshipRank(
 ): number {
   return (
     right.fkScore - left.fkScore ||
+    Number(left.keyFormat !== undefined) - Number(right.keyFormat !== undefined) ||
     right.validation.sourceCoverage - left.validation.sourceCoverage ||
     right.pkScore - left.pkScore ||
     candidateSortKey(left).localeCompare(candidateSortKey(right))

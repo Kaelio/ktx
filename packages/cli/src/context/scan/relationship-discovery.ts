@@ -71,6 +71,7 @@ function relationshipFromResolved(candidate: KtxResolvedRelationshipDiscoveryCan
     relationshipType: candidate.relationshipType,
     confidence: candidate.fkScore,
     isPrimaryKeyReference: candidate.pkScore >= 0.78,
+    ...(candidate.keyFormat ? { keyFormat: candidate.keyFormat } : {}),
   };
 }
 
