@@ -186,6 +186,36 @@ describe('local semantic-layer helpers', () => {
     });
   });
 
+  it('keeps every source readable when a manifest table has no columns', async () => {
+    await project.fileStore.writeFile(
+      'semantic-layer/shop/_schema/main.yaml',
+      `tables:
+  orders:
+    table: orders
+    columns:
+      - { name: id, type: number }
+  empty_table:
+    table: empty_table
+    columns: []
+`,
+      'ktx',
+      'ktx@example.com',
+      'Add manifest',
+    );
+    await project.fileStore.writeFile(
+      'semantic-layer/shop/empty_table.yaml',
+      'name: empty_table\ndescriptions:\n  user: Placeholder table\n',
+      'ktx',
+      'ktx@example.com',
+      'Describe the empty table',
+    );
+
+    await expect(listLocalSlSources(project, { connectionId: 'shop' })).resolves.toEqual([
+      expect.objectContaining({ name: 'empty_table', columnCount: 0, description: 'Placeholder table' }),
+      expect.objectContaining({ name: 'orders', columnCount: 1 }),
+    ]);
+  });
+
   it('validates table-backed sources against matching physical manifests when project context is provided', async () => {
     await project.fileStore.writeFile(
       'semantic-layer/postgres-warehouse/_schema/orbit_analytics.yaml',

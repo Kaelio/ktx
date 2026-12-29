@@ -8,7 +8,7 @@ import { connectionQueryPolicy, restrictedFederatedMemberIds } from '../connecti
 import { resolveRequiredConnectionId } from '../connections/resolve-connection.js';
 import { sqlAnalysisDialectForDriver } from '../sql-analysis/dialect.js';
 import { loadLocalSlSourceRecords } from './local-sl.js';
-import { toResolvedWire } from './semantic-layer.service.js';
+import { isQueryableSource, toResolvedWire } from './semantic-layer.service.js';
 import { assertSafeConnectionId } from './source-files.js';
 import type { SemanticLayerQueryExecutionResult, SemanticLayerQueryInput, SemanticLayerSource } from './types.js';
 
@@ -82,8 +82,8 @@ async function loadComputableSources(
   project: KtxLocalProject,
   connectionId: string,
 ): Promise<ReturnType<typeof toResolvedWire>[]> {
-  const records = (await loadLocalSlSourceRecords(project, { connectionId })).filter(
-    (record) => record.source.table || record.source.sql,
+  const records = (await loadLocalSlSourceRecords(project, { connectionId })).filter((record) =>
+    isQueryableSource(record.source),
   );
   const knownSourceNames = new Set(records.map((record) => record.source.name));
   return records.map((record) => toResolvedWire(withResolvableJoinsOnly(record.source, knownSourceNames)));

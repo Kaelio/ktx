@@ -105,6 +105,12 @@ export function toResolvedWire(source: SemanticLayerSource): ResolvedSemanticLay
   return parsed.data as ResolvedSemanticLayerSource;
 }
 
+// A scanned table can have no columns. It stays listed as a source, but the
+// planner contract requires columns, so it is never sent to the planner.
+export function isQueryableSource(source: SemanticLayerSource): boolean {
+  return Boolean(source.table || source.sql) && source.columns.length > 0;
+}
+
 export class SemanticLayerService {
   constructor(
     private readonly configService: KtxFileStorePort,
@@ -869,7 +875,7 @@ export class SemanticLayerService {
       return { errors: [...loadErrors, ...joinTargetErrors], warnings: [], perSourceWarnings: {} };
     }
 
-    const validatable = merged.filter((s) => s.table != null || s.sql != null);
+    const validatable = merged.filter((s) => s === toPush || isQueryableSource(s));
     if (validatable.length === 0) {
       return { errors: loadErrors, warnings: [], perSourceWarnings: {} };
     }
@@ -910,7 +916,7 @@ export class SemanticLayerService {
 
   async validateSourcesForConnection(connectionId: string): Promise<{ errors: string[]; warnings: string[] }> {
     const { sources: allSources, loadErrors } = await this.loadAllSources(connectionId);
-    const sources = allSources.filter((source) => source.table != null || source.sql != null);
+    const sources = allSources.filter(isQueryableSource);
     if (sources.length === 0) {
       return { errors: loadErrors, warnings: [] };
     }
@@ -1076,14 +1082,14 @@ export class SemanticLayerService {
    * the python SL engine, and execute the generated SQL against the data source.
    */
   async executeQuery(connectionId: string, query: SemanticLayerQueryInput): Promise<SemanticLayerQueryExecutionResult> {
-    // 1. Load sources, filtering out sources with no table or sql
+    // 1. Load sources, filtering out sources the planner cannot query
     const { sources: allSources, loadErrors } = await this.loadAllSources(connectionId);
     if (loadErrors.length > 0) {
       throw new Error(`Semantic layer source load failed: ${loadErrors.join('; ')}`);
     }
     const sources = allSources.filter((s) => {
-      if (!s.table && !s.sql) {
-        this.logger.warn(`Skipping source "${s.name}" with no table or sql defined`);
+      if (!isQueryableSource(s)) {
+        this.logger.warn(`Skipping source "${s.name}" with no table, sql, or columns defined`);
         return false;
       }
       return true;
@@ -1251,7 +1257,9 @@ export function projectManifestEntry(
     ...(entry.freshness?.dbt ? { freshness: entry.freshness } : {}),
     ...(entry.usage ? { usage: entry.usage } : {}),
   };
-  toResolvedWire(source);
+  if (columns.length > 0) {
+    toResolvedWire(source);
+  }
   return source;
 }
 
@@ -1662,7 +1670,9 @@ export function composeOverlay(base: SemanticLayerSource, overlay: Record<string
     const issues = overlayParse.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ');
     throw new ComposeContractError(`overlay for '${base.name}' violates the authoring schema: ${issues}`);
   }
-  toResolvedWire(result);
+  if (base.columns.length > 0 || result.columns.length > 0) {
+    toResolvedWire(result);
+  }
   return result;
 }
 
