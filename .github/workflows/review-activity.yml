@@ -1,6 +1,6 @@
 name: Review activity
 
-# Review events on fork PRs run without secrets, so this only gives
+# Review events on fork PRs run with a read-only token, so this only gives
 # notify-activity.yml a workflow_run event to react to.
 on:
   pull_request_review:
