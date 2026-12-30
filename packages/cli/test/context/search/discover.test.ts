@@ -575,6 +575,60 @@ describe('createKtxDiscoverDataService', () => {
     await expect(summaries()).resolves.toEqual(['Boxes at the depot']);
   });
 
+  describe('column embeddings of the scan', () => {
+    const embeddings = { backend: 'openai' as const, model: 'embedder', dimensions: 2 };
+    const embeddingService = {
+      maxBatchSize: 10,
+      computeEmbedding: async () => [1, 0],
+      computeEmbeddingsBulk: async (texts: string[]) => texts.map(() => [0, 1]),
+    };
+
+    async function seedColumnEmbeddings(syncId: string, vectors: Record<string, number[]>): Promise<void> {
+      await project.fileStore.writeFile(
+        `raw-sources/warehouse/live-database/${syncId}/enrichment/embeddings.json`,
+        JSON.stringify(Object.entries(vectors).map(([columnId, embedding]) => ({ columnId, text: columnId, embedding }))),
+        'ktx',
+        'ktx@example.com',
+        'seed column embeddings',
+      );
+    }
+
+    const search = async (query: string) =>
+      (
+        await createKtxDiscoverDataService(project, { embeddingService }).search({
+          query,
+          connectionId: 'warehouse',
+          kinds: ['sl_dimension', 'column'],
+        })
+      ).map((result) => result.id);
+
+    beforeEach(async () => {
+      project.config.ingest.embeddings = embeddings;
+      project.config.scan.enrichment = { mode: 'llm', embeddings };
+      await seedSchema();
+      await seedScan({ syncId: 'sync-1' });
+      await seedColumnEmbeddings('sync-1', { 'public.orders.id': [0, 3], 'public.orders.status': [2, 0] });
+    });
+
+    it('finds a column by meaning when it shares no word with the query', async () => {
+      expect((await search('how far along is it'))[0]).toBe('orders.status');
+    });
+
+    it('follows the latest scan', async () => {
+      await search('how far along is it');
+      await seedScan({ syncId: 'sync-2' });
+      await seedColumnEmbeddings('sync-2', { 'public.orders.id': [1, 0], 'public.orders.status': [0, 1] });
+
+      expect((await search('how far along is it'))[0]).toBe('orders.id');
+    });
+
+    it('ignores vectors of another model', async () => {
+      project.config.scan.enrichment = { mode: 'llm', embeddings: { ...embeddings, model: 'other' } };
+
+      await expect(search('how far along is it')).resolves.toEqual([]);
+    });
+  });
+
   it('re-reads the latest scan artifacts on each call', async () => {
     await seedScan({ syncId: 'sync-1', tableName: 'orders', comment: 'Old orders table' });
     const service = createKtxDiscoverDataService(project);
