@@ -289,6 +289,89 @@ describe('createKtxDiscoverDataService', () => {
     ]);
   });
 
+  describe('refs named by the query', () => {
+    const column = (name: string, description: string) =>
+      `      - { name: ${name}, type: string, descriptions: { ai: ${description} } }`;
+
+    async function seedLibrary(): Promise<void> {
+      await project.fileStore.writeFile(
+        'semantic-layer/warehouse/_schema/public.yaml',
+        [
+          'tables:',
+          '  shelves:',
+          '    table: public.shelves',
+          '    columns:',
+          column('loss_total', 'Shelf loss index input'),
+          column('status', 'Shelf state'),
+          '  overdue_loans:',
+          '    table: public.overdue_loans',
+          '    columns:',
+          column('renewal_count', 'Times renewed'),
+          column('status', 'Loan state'),
+          '',
+        ].join('\n'),
+        'ktx',
+        'ktx@example.com',
+        'seed library manifest',
+      );
+      const pages = {
+        'note-01-shelf-loss-index': '# Shelf Loss Index\n\nCopies lost per shelf.',
+        'status-codes': '# Status codes\n\nEvery status, with overdue loans and the renewal count.',
+      };
+      for (const [key, content] of Object.entries(pages)) {
+        await writeLocalKnowledgePage(project, { key, scope: 'GLOBAL', summary: 'Library note', content });
+      }
+    }
+
+    it.each([
+      ['Shelf Loss Index', 'note-01-shelf-loss-index'],
+      ['how is the shelf loss index calculated', 'note-01-shelf-loss-index'],
+      ['overdue loan', 'overdue_loans'],
+      ['renewal count', 'overdue_loans.renewal_count'],
+      ['renewal count of overdue loans', 'overdue_loans.renewal_count'],
+      ['overdue_loans.status', 'overdue_loans.status'],
+      ['status of overdue loans', 'overdue_loans.status'],
+      ['public.shelves.status', 'shelves.status'],
+    ])('puts the match for "%s" first', async (query, expected) => {
+      await seedLibrary();
+
+      const results = await createKtxDiscoverDataService(project).search({ query, connectionId: 'warehouse' });
+
+      expect(results.length).toBeGreaterThan(1);
+      expect(results[0]).toMatchObject({ id: expected, score: 1 });
+      const scores = results.map((result) => result.score);
+      expect(scores).toEqual([...scores].sort((left, right) => right - left));
+    });
+
+    it('does not favor a table that a question only mentions', async () => {
+      await seedLibrary();
+
+      const results = await createKtxDiscoverDataService(project).search({
+        query: 'which shelf loss index input includes overdue loans',
+        connectionId: 'warehouse',
+        kinds: ['sl_source', 'sl_dimension'],
+      });
+
+      const ids = results.map((result) => result.id);
+      expect(ids).toContain('overdue_loans');
+      expect(ids[0]).toBe('shelves.loss_total');
+    });
+
+    it('does not favor a column name that several tables share', async () => {
+      await seedLibrary();
+
+      const results = await createKtxDiscoverDataService(project).search({
+        query: 'status codes',
+        connectionId: 'warehouse',
+      });
+
+      expect(results[0]).toMatchObject({ kind: 'wiki', id: 'status-codes' });
+      const shared = results.filter((result) => result.id.endsWith('.status'));
+      expect(shared).toHaveLength(2);
+      expect(shared.every((result) => result.score < 0.6)).toBe(true);
+    });
+  });
+
   it('honors kind filters and connection scope', async () => {
     await seedWiki();
     await seedSl();
