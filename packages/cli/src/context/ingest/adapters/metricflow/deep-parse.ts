@@ -115,9 +115,9 @@ interface MetricFlowMetric {
   type_params: {
     measure?: string | { name: string; filter?: MetricFlowFilter; alias?: string };
     expr?: string;
-    metrics?: MetricFlowMetricInput[];
-    numerator?: MetricFlowMetricInput;
-    denominator?: MetricFlowMetricInput;
+    metrics?: Array<string | MetricFlowMetricInput>;
+    numerator?: string | MetricFlowMetricInput;
+    denominator?: string | MetricFlowMetricInput;
     window?: string;
     grain_to_date?: string;
     cumulative_type_params?: {
@@ -431,11 +431,14 @@ class MetricflowDeepParser {
     return [];
   }
 
-  /** Combine filters into one SQL predicate that requires all of them. */
-  private translateFilters(...filters: Array<MetricFlowFilter | undefined>): string | undefined {
+  /** Combine filters of a measure in `model` into one SQL predicate that requires all of them. */
+  private translateFilters(
+    model: ParsedSemanticModel | undefined,
+    ...filters: Array<MetricFlowFilter | undefined>
+  ): string | undefined {
     const clauses = filters
       .flatMap((filter) => this.normalizeFilter(filter))
-      .map((clause) => this.translateJinjaFilter(clause));
+      .map((clause) => this.translateJinjaFilter(clause, model));
     if (clauses.length < 2) {
       return clauses[0];
     }
@@ -443,9 +446,9 @@ class MetricflowDeepParser {
   }
 
   /** The filter of a simple or cumulative metric: its own and the one on its measure input. */
-  private translateMeasureMetricFilter(metric: MetricFlowMetric): string | undefined {
+  private translateMeasureMetricFilter(metric: MetricFlowMetric, model?: ParsedSemanticModel): string | undefined {
     const measure = metric.type_params.measure;
-    return this.translateFilters(typeof measure === 'object' ? measure.filter : undefined, metric.filter);
+    return this.translateFilters(model, typeof measure === 'object' ? measure.filter : undefined, metric.filter);
   }
 
   /**
@@ -453,14 +456,18 @@ class MetricflowDeepParser {
    * `role` identifies an input within its metric, which can use the same metric twice.
    */
   private getReferencedMetrics(metric: MetricFlowMetric): Array<MetricFlowMetricInput & { role: string }> {
+    // dbt accepts a plain metric name as short for `{ name: ... }`.
+    const toInput = (ref: string | MetricFlowMetricInput) => (typeof ref === 'string' ? { name: ref } : ref);
     if (metric.type === 'derived') {
-      return (metric.type_params.metrics ?? []).map((ref) => ({ ...ref, role: ref.alias ?? ref.name }));
+      return (metric.type_params.metrics ?? [])
+        .map(toInput)
+        .map((ref) => ({ ...ref, role: ref.alias ?? ref.name }));
     }
     if (metric.type === 'ratio') {
       const { numerator, denominator } = metric.type_params;
       return [
-        ...(numerator ? [{ ...numerator, role: 'numerator' }] : []),
-        ...(denominator ? [{ ...denominator, role: 'denominator' }] : []),
+        ...(numerator ? [{ ...toInput(numerator), role: 'numerator' }] : []),
+        ...(denominator ? [{ ...toInput(denominator), role: 'denominator' }] : []),
       ];
     }
     return [];
@@ -512,7 +519,7 @@ class MetricflowDeepParser {
     measureName: string,
     model: ParsedSemanticModel,
   ): string {
-    const filter = this.translateFilters(ref.filter);
+    const filter = this.translateFilters(model, ref.filter);
     if (!filter) {
       return measureName;
     }
@@ -530,6 +537,42 @@ class MetricflowDeepParser {
     return name;
   }
 
+  /**
+   * A metric with a filter or formula can have the name of a measure that other metrics use.
+   * The metric keeps the name, so rename the measure. Returns the new names by measure name.
+   */
+  private renameShadowedMeasures(
+    metrics: MetricFlowMetric[],
+    measureToModel: Map<string, string>,
+    models: ParsedSemanticModel[],
+  ): Map<string, string> {
+    const renamed = new Map<string, string>();
+    for (const metric of metrics) {
+      const isPlainMeasure = metric.type === 'simple' && !this.translateMeasureMetricFilter(metric);
+      const isUsedElsewhere = metrics.some(
+        (other) => other !== metric && this.extractMeasureName(other.type_params.measure) === metric.name,
+      );
+      const model = models.find((m) => m.name === measureToModel.get(metric.name));
+      const measure = model?.measures.find((m) => m.name === metric.name);
+      if (isPlainMeasure || !isUsedElsewhere || !measure) {
+        continue;
+      }
+      measure.name = `${metric.name}__unfiltered`;
+      renamed.set(metric.name, measure.name);
+    }
+    return renamed;
+  }
+
+  /** Add the measure of a metric, in place of a measure with the same name. */
+  private putMeasure(model: ParsedSemanticModel, measure: MeasureDefinition): void {
+    const index = model.measures.findIndex((m) => m.name === measure.name);
+    if (index === -1) {
+      model.measures.push(measure);
+    } else {
+      model.measures[index] = measure;
+    }
+  }
+
   private resolveMetrics(
     allMetrics: MetricFlowMetric[],
     measureToModel: Map<string, string>,
@@ -538,6 +581,7 @@ class MetricflowDeepParser {
   ): ParsedCrossModelMetric[] {
     const crossModelMetrics: ParsedCrossModelMetric[] = [];
     const metrics = this.dropUnsupportedMetrics(allMetrics, warnings);
+    const renamedMeasures = this.renameShadowedMeasures(metrics, measureToModel, models);
 
     // Build metric→model index from simple metrics (needed for derived-of-derived resolution)
     const metricToModel = new Map<string, string>();
@@ -560,7 +604,10 @@ class MetricflowDeepParser {
       if (metric.type === 'simple') {
         const measureName = this.extractMeasureName(metric.type_params.measure);
         if (measureName) {
-          metricToMeasureName.set(metric.name, this.translateMeasureMetricFilter(metric) ? metric.name : measureName);
+          metricToMeasureName.set(
+            metric.name,
+            this.translateMeasureMetricFilter(metric) ? metric.name : (renamedMeasures.get(measureName) ?? measureName),
+          );
         }
       }
     }
@@ -582,16 +629,17 @@ class MetricflowDeepParser {
           continue;
         }
 
-        const baseMeasure = model.measures.find((m) => m.name === measureName);
+        const baseMeasureName = renamedMeasures.get(measureName) ?? measureName;
+        const baseMeasure = model.measures.find((m) => m.name === baseMeasureName);
         if (!baseMeasure) {
           continue;
         }
 
-        const filter = this.translateMeasureMetricFilter(metric);
+        const filter = this.translateMeasureMetricFilter(metric, model);
 
         if (filter && baseMeasure.type === 'simple') {
           // Filtered metric: create a NEW measure (copy of base with metric's identity + filter)
-          const newMeasure: MeasureDefinition = {
+          this.putMeasure(model, {
             type: 'simple' as const,
             name: metric.name,
             column: baseMeasure.column,
@@ -599,15 +647,7 @@ class MetricflowDeepParser {
             label: metric.label ?? this.toTitleCase(metric.name),
             description: metric.description?.trim() || baseMeasure.description,
             filter,
-          };
-
-          if (metric.name === baseMeasure.name) {
-            // Same name as base measure: replace in-place to avoid duplicates
-            const idx = model.measures.indexOf(baseMeasure);
-            model.measures[idx] = newMeasure;
-          } else {
-            model.measures.push(newMeasure);
-          }
+          });
           measureToModel.set(metric.name, ownerModelName);
         } else {
           // Unfiltered metric: update base measure's label/description in-place
@@ -656,7 +696,7 @@ class MetricflowDeepParser {
             const measureNames = new Map(referencedMetrics.map((ref, i) => [ref.alias ?? ref.name, dependsOn[i]]));
             expr = (metric.type_params.expr ?? '').replace(/\w+/g, (word) => measureNames.get(word) ?? word);
           }
-          const filter = this.translateFilters(metric.filter);
+          const filter = this.translateFilters(model, metric.filter);
 
           const derivedMeasure: MeasureDefinition = {
             type: 'derived' as const,
@@ -668,7 +708,7 @@ class MetricflowDeepParser {
             ...(filter ? { filter } : {}),
           };
 
-          model.measures.push(derivedMeasure);
+          this.putMeasure(model, derivedMeasure);
 
           // Register this derived metric in metricToModel so derived-of-derived can find it
           metricToModel.set(metric.name, ownerModelName);
@@ -686,7 +726,7 @@ class MetricflowDeepParser {
             type: 'derived',
             expr: metric.type_params.expr ?? '',
             dependsOn,
-            filter: this.translateFilters(metric.filter) ?? null,
+            filter: this.translateFilters(undefined, metric.filter) ?? null,
           });
         }
       }
@@ -697,25 +737,34 @@ class MetricflowDeepParser {
 
   /**
    * Translate MetricFlow Jinja filter syntax to raw SQL.
-   * {{ Dimension('model__column') }} → column
-   * {{ TimeDimension('model__column', 'day') }} → column
+   * {{ Dimension('entity__dimension') }} → the dimension's column or expression in `model`
    */
-  translateJinjaFilter(filter: string): string {
+  translateJinjaFilter(filter: string, model?: ParsedSemanticModel): string {
     return filter
-      .replace(/\{\{\s*Dimension\s*\(\s*'([^']+)'\s*\)\s*\}\}/g, (_match, ref: string) => {
-        const parts = ref.split('__');
-        return parts[parts.length - 1];
-      })
-      .replace(/\{\{\s*TimeDimension\s*\(\s*'([^']+)'\s*(?:,\s*'[^']*'\s*)?\)\s*\}\}/g, (_match, ref: string) => {
-        const parts = ref.split('__');
-        return parts[parts.length - 1];
-      })
-      .replace(/\{\{\s*Entity\s*\(\s*'([^']+)'\s*\)\s*\}\}/g, (_match, ref: string) => {
-        const parts = ref.split('__');
-        return parts[parts.length - 1];
-      })
+      .replace(/\{\{\s*Dimension\s*\(\s*'([^']+)'\s*\)\s*\}\}/g, (_match, ref: string) =>
+        this.resolveFilterReference(ref, model),
+      )
+      .replace(/\{\{\s*TimeDimension\s*\(\s*'([^']+)'\s*(?:,\s*'[^']*'\s*)?\)\s*\}\}/g, (_match, ref: string) =>
+        this.resolveFilterReference(ref, model),
+      )
+      .replace(/\{\{\s*Entity\s*\(\s*'([^']+)'\s*\)\s*\}\}/g, (_match, ref: string) =>
+        this.resolveFilterReference(ref, model),
+      )
       .replace(/\{\{\s*Metric\s*\(\s*'([^']+)'\s*(?:,\s*[^)]+)?\)\s*\}\}/g, (_match, metricName: string) => metricName)
       .trim();
+  }
+
+  /** The SQL for a dimension or entity such as `order__size`. One of another model keeps its bare name. */
+  private resolveFilterReference(ref: string, model: ParsedSemanticModel | undefined): string {
+    const path = ref.split('__');
+    const name = path[path.length - 1];
+    const throughForeignEntity = model?.entities.some((e) => e.type === 'foreign' && e.name === path[0]);
+    if (!model || path.length > 2 || (path.length === 2 && throughForeignEntity)) {
+      return name;
+    }
+    const expr =
+      model.dimensions.find((d) => d.name === name)?.column ?? model.entities.find((e) => e.name === name)?.expr ?? name;
+    return /^[\w."`]+$/.test(expr) ? expr : `(${expr})`;
   }
 
   /**
