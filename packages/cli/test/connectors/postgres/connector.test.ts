@@ -80,7 +80,7 @@ function metadataResults(): Map<string, FakeQueryResponse> {
       },
     ],
     [
-      "tc.constraint_type = 'PRIMARY KEY'",
+      "con.contype = 'p'",
       {
         rows: [
           { table_name: 'customers', column_name: 'id' },
@@ -283,7 +283,7 @@ describe('KtxPostgresScanConnector', () => {
   it('soft-fails denied Postgres constraint discovery with scan warnings', async () => {
     const results = metadataResults();
     results.set(
-      "tc.constraint_type = 'PRIMARY KEY'",
+      "con.contype = 'p'",
       Object.assign(new Error('permission denied for information_schema'), { code: '42501' }),
     );
     results.set(
@@ -330,7 +330,7 @@ describe('KtxPostgresScanConnector', () => {
   it('propagates non-denial Postgres constraint discovery errors', async () => {
     const results = metadataResults();
     const resetError = Object.assign(new Error('connection reset'), { code: 'ECONNRESET' });
-    results.set("tc.constraint_type = 'PRIMARY KEY'", resetError);
+    results.set("con.contype = 'p'", resetError);
     const connector = new KtxPostgresScanConnector({
       connectionId: 'warehouse',
       connection: {
