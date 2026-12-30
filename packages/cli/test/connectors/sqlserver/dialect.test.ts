@@ -34,4 +34,13 @@ describe('KtxSqlServerDialect', () => {
     expect(dialect.getLimitOffsetClause(10, 20)).toBe('');
   });
 
+  it('returns column values in one collation, so columns with different ones can be combined', () => {
+    expect(dialect.generateDistinctValuesQuery('[dbo].[events]', '[event_name]', 5)).toContain(
+      'SELECT TOP 5 val COLLATE DATABASE_DEFAULT AS val',
+    );
+    expect(dialect.getSampleValueAggregation('SELECT 1 AS value')).toContain(
+      'STRING_AGG(CAST(value AS NVARCHAR(MAX)), CHAR(31)) COLLATE DATABASE_DEFAULT',
+    );
+  });
+
 });

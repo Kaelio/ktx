@@ -235,7 +235,7 @@ const fixtures: DialectFixture[] = [
     textLengthExpression: 'LEN(CAST([status] AS NVARCHAR(MAX)))',
     castToText: 'CAST([status] AS NVARCHAR(MAX))',
     sampleValueAggregation:
-      '(SELECT STRING_AGG(CAST(value AS NVARCHAR(MAX)), CHAR(31)) FROM (SELECT status AS value FROM orders) AS relationship_profile_values)',
+      '(SELECT STRING_AGG(CAST(value AS NVARCHAR(MAX)), CHAR(31)) COLLATE DATABASE_DEFAULT FROM (SELECT status AS value FROM orders) AS relationship_profile_values)',
     cardinalityContains: 'SELECT COUNT(DISTINCT val) AS cardinality',
     randomizedCardinalityContains: 'ORDER BY NEWID()',
     distinctValuesContains: 'SELECT TOP 20 val',
