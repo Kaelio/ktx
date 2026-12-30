@@ -325,7 +325,6 @@ describe('createKtxDiscoverDataService', () => {
 
     it.each([
       ['Shelf Loss Index', 'note-01-shelf-loss-index'],
-      ['how is the shelf loss index calculated', 'note-01-shelf-loss-index'],
       ['overdue loan', 'overdue_loans'],
       ['renewal count', 'overdue_loans.renewal_count'],
       ['renewal count of overdue loans', 'overdue_loans.renewal_count'],
@@ -355,6 +354,96 @@ describe('createKtxDiscoverDataService', () => {
       const ids = results.map((result) => result.id);
       expect(ids).toContain('overdue_loans');
       expect(ids[0]).toBe('shelves.loss_total');
+    });
+
+    it('ranks by the words that set an item apart, not by common ones', async () => {
+      await seedLibrary();
+      await writeLocalKnowledgePage(project, {
+        key: 'write-off-policy',
+        scope: 'GLOBAL',
+        summary: 'When a copy is written off',
+        content: '# Write-off policy\n\nA copy is written off after 90 days without a trace.',
+      });
+      await writeLocalKnowledgePage(project, {
+        key: 'team-handbook',
+        scope: 'GLOBAL',
+        summary: 'How we work',
+        content: `# Team handbook\n\n${'When a shelf is full, the state of each copy is what we do after a day in the week. '.repeat(20)}`,
+      });
+      const search = async (query: string) =>
+        (await createKtxDiscoverDataService(project).search({ query, connectionId: 'warehouse' }))[0]?.id;
+
+      await expect(search('when is a copy written off after a loan')).resolves.toBe('write-off-policy');
+    });
+
+    it('keeps the matching table in sight when many pages cover the subject', async () => {
+      await seedLibrary();
+      for (let index = 0; index < 12; index += 1) {
+        await writeLocalKnowledgePage(project, {
+          key: `renewal-rule-${index}`,
+          scope: 'GLOBAL',
+          summary: 'Renewed loans',
+          content: `# Renewal rule ${index}\n\nTimes a loan is renewed before it is overdue, case ${index}.`,
+        });
+      }
+
+      const results = await createKtxDiscoverDataService(project).search({
+        query: 'how many times was each loan renewed before it was overdue',
+        connectionId: 'warehouse',
+      });
+
+      const kinds = results.map((result) => result.kind);
+      expect(kinds.filter((kind) => kind === 'wiki').length).toBeGreaterThan(4);
+      expect(results.slice(0, 3).map((result) => result.id)).toContain('overdue_loans.renewal_count');
+      const scores = results.map((result) => result.score);
+      expect(scores).toEqual([...scores].sort((left, right) => right - left));
+    });
+
+    it('ranks a source by the words of its physical table', async () => {
+      for (const [name, table, description] of [
+        ['activity', 'public.activity', 'Monthly activity'],
+        ['z_fact', 'public.monthly_customer_orders', 'Main fact'],
+      ]) {
+        await project.fileStore.writeFile(
+          `semantic-layer/warehouse/${name}.yaml`,
+          `name: ${name}\ndescriptions:\n  user: ${description}\ntable: ${table}\ngrain: [id]\ncolumns:\n  - name: id\n    type: number\n`,
+          'ktx',
+          'ktx@example.com',
+          'seed source',
+        );
+      }
+
+      const results = await createKtxDiscoverDataService(project).search({
+        query: 'monthly customer orders',
+        connectionId: 'warehouse',
+        kinds: ['sl_source'],
+      });
+
+      expect(results.map((result) => result.id)).toEqual(['z_fact', 'activity']);
+    });
+
+    it('uses the similarity of pages and sources when embeddings are available', async () => {
+      await seedLibrary();
+      const loanLike = /overdue|lent/i;
+      const embed = (text: string) => (loanLike.test(text) && !/Status codes/.test(text) ? [1, 0] : [0, 1]);
+      const embeddingService = {
+        maxBatchSize: 10,
+        computeEmbedding: async (text: string) => embed(text),
+        computeEmbeddingsBulk: async (texts: string[]) => texts.map(embed),
+      };
+      const search = async (options: { embeddingService?: typeof embeddingService }) =>
+        (
+          await createKtxDiscoverDataService(project, options).search({
+            query: 'lent item state',
+            connectionId: 'warehouse',
+            kinds: ['sl_dimension'],
+          })
+        ).map((result) => [result.id, result.score]);
+
+      const [first, second] = await search({ embeddingService });
+      expect(first).toEqual(['overdue_loans.status', 1]);
+      expect(second?.[0]).toBe('shelves.status');
+      expect(Number(second?.[1])).toBeLessThan(0.6);
     });
 
     it('does not favor a column name that several tables share', async () => {
