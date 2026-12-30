@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -120,6 +120,44 @@ class WikiWritingWithRawPathAgentRunner implements AgentRunnerPort {
       });
       if (!(result.structured as { success?: boolean } | undefined)?.success) {
         throw new Error(result.markdown);
+      }
+    }
+    return { stopReason: 'natural' as const };
+  });
+}
+
+/** Writes one page per raw file, named after the file, and follows eviction_list during reconciliation. */
+class EvictingAgentRunner implements AgentRunnerPort {
+  evictionLists: string[] = [];
+  removesEvictions = true;
+
+  runLoop = vi.fn(async (params: RunLoopParams) => {
+    const call = async (name: string, input: Record<string, unknown>) => {
+      const result = await params.toolSet[name]?.execute?.(input);
+      if (!result || (result.structured as { success?: boolean } | undefined)?.success === false) {
+        throw new Error(result?.markdown ?? `${name} was not available`);
+      }
+      return result.markdown;
+    };
+    await call('record_verification_ledger', { summary: 'Fixture.', verifiedIdentifiers: [], unverifiedIdentifiers: [] });
+    if (params.telemetryTags?.operationName === 'ingest-bundle-wu') {
+      for (const rawPath of params.userPrompt.match(/\b[a-z]+\/[a-z]+\.json\b/g) ?? []) {
+        const key = rawPath.replace(/^.*\/|\.json$/g, '');
+        await call('wiki_write', { key, summary: key, content: `About ${key}.`, tags: [], rawPaths: [rawPath] });
+      }
+      return { stopReason: 'natural' as const };
+    }
+    const list = await call('eviction_list', {});
+    this.evictionLists.push(list);
+    if (!this.removesEvictions) {
+      return { stopReason: 'error' as const, error: new Error('model unavailable') };
+    }
+    let rawPath = '';
+    for (const line of list.split('\n')) {
+      rawPath = /^- raw_path: (.+)$/.exec(line)?.[1] ?? rawPath;
+      const key = /kind: wiki key: (\S+)/.exec(line)?.[1];
+      if (key) {
+        await call('wiki_remove', { key, rawPaths: [rawPath] });
       }
     }
     return { stopReason: 'natural' as const };
@@ -395,37 +433,92 @@ describe('canonical local ingest', () => {
     });
   });
 
-  it('processes a source file once while it stays the same, and notices when it is deleted', async () => {
-    const sourceDir = join(tempDir, 'source');
-    await mkdir(join(sourceDir, 'orders'), { recursive: true });
-    await writeFile(join(sourceDir, 'orders', 'orders.json'), '{"name":"orders"}\n', 'utf-8');
-    await writeFile(join(sourceDir, 'orders', 'refunds.json'), '{"name":"refunds"}\n', 'utf-8');
-    const agentRunner = new WikiWritingWithRawPathAgentRunner();
-    const sync = async (jobId: string) => {
+  describe('syncs of a changing source', () => {
+    let agentRunner: EvictingAgentRunner;
+    let syncCount = 0;
+
+    beforeEach(() => {
+      agentRunner = new EvictingAgentRunner();
+    });
+
+    async function sync(files: string[]) {
+      syncCount += 1;
+      const sourceDir = join(tempDir, `source-${syncCount}`);
+      for (const file of files) {
+        await mkdir(join(sourceDir, file, '..'), { recursive: true });
+        await writeFile(join(sourceDir, file), JSON.stringify({ name: file.replace(/^.*\//, '') }), 'utf-8');
+      }
+      const callsBefore = agentRunner.runLoop.mock.calls.length;
       const { report } = await runLocalIngest({
         project,
         adapters: [new FakeSourceAdapter()],
         adapter: 'fake',
         connectionId: 'warehouse',
         sourceDir,
-        jobId,
+        jobId: `sync-${syncCount}`,
         agentRunner,
       });
-      return report.body.diffSummary;
-    };
+      const { added, modified, deleted, unchanged } = report.body.diffSummary;
+      return { added, modified, deleted, unchanged, agentCalls: agentRunner.runLoop.mock.calls.length - callsBefore };
+    }
 
-    await expect(sync('sync-1')).resolves.toEqual({ added: 2, modified: 0, deleted: 0, unchanged: 0 });
-    const callsForFirstSync = agentRunner.runLoop.mock.calls.length;
+    async function pages(): Promise<string[]> {
+      return (await readdir(join(project.projectDir, 'wiki/global')))
+        .filter((file) => file.endsWith('.md'))
+        .sort();
+    }
 
-    await expect(sync('sync-2')).resolves.toEqual({ added: 0, modified: 0, deleted: 0, unchanged: 2 });
-    await expect(sync('sync-3')).resolves.toEqual({ added: 0, modified: 0, deleted: 0, unchanged: 2 });
-    expect(agentRunner.runLoop).toHaveBeenCalledTimes(callsForFirstSync);
+    it('processes a file once while it stays the same, and its deletion once', async () => {
+      const files = ['shop/orders.json', 'shop/refunds.json'];
+      await expect(sync(files)).resolves.toMatchObject({ added: 2, deleted: 0, unchanged: 0 });
+      await expect(sync(files)).resolves.toMatchObject({ added: 0, unchanged: 2, agentCalls: 0 });
+      await expect(sync(files)).resolves.toMatchObject({ added: 0, unchanged: 2, agentCalls: 0 });
 
-    await rm(join(sourceDir, 'orders', 'orders.json'));
-    await expect(sync('sync-4')).resolves.toEqual({ added: 0, modified: 0, deleted: 1, unchanged: 1 });
-    const evictionList = agentRunner.runLoop.mock.calls.at(-1)?.[0].toolSet.eviction_list;
-    await expect(evictionList?.execute?.({})).resolves.toMatchObject({
-      markdown: expect.stringContaining('kind: wiki key: orders_context'),
+      agentRunner.evictionLists = [];
+      await expect(sync(['shop/refunds.json'])).resolves.toMatchObject({ deleted: 1, unchanged: 1, agentCalls: 1 });
+      expect(agentRunner.evictionLists).toEqual([
+        '- raw_path: shop/orders.json\n  artifacts:\n  - kind: wiki key: orders (last action: wiki_written)',
+      ]);
+      await expect(pages()).resolves.toEqual(['refunds.md']);
+
+      await expect(sync(['shop/refunds.json'])).resolves.toMatchObject({ deleted: 0, unchanged: 1, agentCalls: 0 });
+      await expect(sync(files)).resolves.toMatchObject({ added: 1, modified: 0, deleted: 0 });
+      await expect(pages()).resolves.toEqual(['orders.md', 'refunds.md']);
+    });
+
+    it('lists a deletion again when reconciliation left its page behind', async () => {
+      await sync(['shop/orders.json', 'shop/refunds.json']);
+      agentRunner.evictionLists = [];
+      agentRunner.removesEvictions = false;
+      await expect(sync(['shop/refunds.json'])).resolves.toMatchObject({ deleted: 1 });
+      await expect(pages()).resolves.toEqual(['orders.md', 'refunds.md']);
+
+      agentRunner.removesEvictions = true;
+      await expect(sync(['shop/refunds.json'])).resolves.toMatchObject({ deleted: 1 });
+      expect(agentRunner.evictionLists[1]).toBe(agentRunner.evictionLists[0]);
+      expect(agentRunner.evictionLists[1]).toContain('key: orders');
+      await expect(pages()).resolves.toEqual(['refunds.md']);
+      await expect(sync(['shop/refunds.json'])).resolves.toMatchObject({ deleted: 0, agentCalls: 0 });
+    });
+
+    it('keeps the page of a file that moved', async () => {
+      await sync(['shop/orders.json']);
+      agentRunner.evictionLists = [];
+      await expect(sync(['sales/orders.json'])).resolves.toMatchObject({ added: 1, deleted: 1 });
+      expect(agentRunner.evictionLists).toEqual(['- raw_path: shop/orders.json\n  artifacts: (none)']);
+      await expect(pages()).resolves.toEqual(['orders.md']);
+      await expect(sync(['sales/orders.json'])).resolves.toMatchObject({ deleted: 0, unchanged: 1, agentCalls: 0 });
+    });
+
+    it('keeps a page until the last file that produces it is deleted', async () => {
+      await sync(['shop/orders.json', 'sales/orders.json', 'shop/refunds.json']);
+      agentRunner.evictionLists = [];
+      await expect(sync(['sales/orders.json', 'shop/refunds.json'])).resolves.toMatchObject({ deleted: 1 });
+      expect(agentRunner.evictionLists).toEqual(['- raw_path: shop/orders.json\n  artifacts: (none)']);
+      await expect(pages()).resolves.toEqual(['orders.md', 'refunds.md']);
+
+      await expect(sync(['shop/refunds.json'])).resolves.toMatchObject({ deleted: 1 });
+      await expect(pages()).resolves.toEqual(['refunds.md']);
     });
   });
 

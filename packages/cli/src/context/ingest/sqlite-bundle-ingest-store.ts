@@ -61,6 +61,7 @@ function parseActionType(action: string): ProvenanceActionType {
     case 'merged':
     case 'subsumed':
     case 'wiki_written':
+    case 'evicted':
     case 'skipped':
       return action;
     default:
@@ -293,7 +294,7 @@ export class SqliteBundleIngestStore
             AND r.source_key = @sourceKey
             AND r.status = 'completed'
         )
-        SELECT p.raw_path, p.raw_content_hash
+        SELECT p.raw_path, p.raw_content_hash, p.action_type
         FROM bundle_ingest_provenance p
         INNER JOIN completed_syncs s
           ON s.sync_id = p.sync_id
@@ -303,8 +304,16 @@ export class SqliteBundleIngestStore
         ORDER BY s.position, p.created_at, p.rowid
       `,
       )
-      .all({ connectionId, sourceKey }) as Pick<ProvenanceRow, 'raw_path' | 'raw_content_hash'>[];
-    return new Map(rows.map((row) => [row.raw_path, row.raw_content_hash]));
+      .all({ connectionId, sourceKey }) as Pick<ProvenanceRow, 'raw_path' | 'raw_content_hash' | 'action_type'>[];
+    const hashes = new Map<string, string>();
+    for (const row of rows) {
+      if (row.action_type === 'evicted') {
+        hashes.delete(row.raw_path);
+      } else {
+        hashes.set(row.raw_path, row.raw_content_hash);
+      }
+    }
+    return hashes;
   }
 
   async findLatestArtifactsForRawPaths(
@@ -334,17 +343,25 @@ export class SqliteBundleIngestStore
           AND r.sync_id = p.sync_id
         WHERE p.connection_id = ?
           AND p.source_key = ?
-          AND p.raw_path IN (${placeholders(rawPaths)})
+          AND p.raw_path IN (SELECT value FROM json_each(?))
           AND r.status = 'completed'
           AND p.action_type <> 'skipped'
         ORDER BY r.completed_at DESC, r.rowid DESC, p.created_at DESC, p.rowid DESC
       `,
       )
-      .all(connectionId, sourceKey, ...rawPaths) as ProvenanceRow[];
+      .all(connectionId, sourceKey, JSON.stringify(rawPaths)) as ProvenanceRow[];
 
     const selectedSyncByPath = new Map<string, string>();
+    // A sync writes its 'evicted' row last, so it comes before everything the path produced until then.
+    const evictedPaths = new Set<string>();
     const result = new Map<string, IngestProvenanceRow[]>();
     for (const row of rows) {
+      if (row.action_type === 'evicted') {
+        evictedPaths.add(row.raw_path);
+      }
+      if (evictedPaths.has(row.raw_path)) {
+        continue;
+      }
       if (!selectedSyncByPath.has(row.raw_path)) {
         selectedSyncByPath.set(row.raw_path, row.sync_id);
       }
