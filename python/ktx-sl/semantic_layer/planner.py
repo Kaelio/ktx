@@ -162,6 +162,14 @@ class QueryPlanner:
             joins = self._reroot(
                 self._join_tree(source_refs, next(iter(groups))), anchor_source
             )
+        if measure_groups:
+            shared = [d.field for d in dimensions] + where_filters
+            for group in measure_groups:
+                own = [e for m in group.measures for e in (m.expr, m.filter or "")]
+                refs = map(self.parser.extract_source_refs, shared + own)
+                self._reject_ambiguous_joins(group.joins, set().union(*refs))
+        else:
+            self._reject_ambiguous_joins(joins, source_refs)
         sources_used = {anchor_source}.union(
             *((j.from_source, j.to_source) for j in joins)
         )
@@ -1179,6 +1187,27 @@ class QueryPlanner:
             )
             for e in tree.edges
         ]
+
+    def _reject_ambiguous_joins(
+        self, joins: list[ResolvedJoin], targets: set[str]
+    ) -> None:
+        """Reject a join to `targets` that could use another key.
+
+        Such as an airport that is the origin or the destination.
+        """
+        joined_by = {join.to_source: join for join in joins}
+        for target in sorted(targets):
+            while join := joined_by.get(target):
+                target = join.from_source
+                keys = self.graph.join_conditions(target, join.to_source)
+                if len(keys) > 1:
+                    raise ValueError(
+                        f"'{target}' and '{join.to_source}' are joined in "
+                        f"{len(keys)} ways: {'; '.join(keys)}. Give each of these "
+                        f"joins an `alias` in the semantic layer and use the alias "
+                        f"instead of the joined source's name, such as "
+                        f"'<alias>.<column>'."
+                    )
 
     @staticmethod
     def _reroot(joins: list[ResolvedJoin], root: str) -> list[ResolvedJoin]:

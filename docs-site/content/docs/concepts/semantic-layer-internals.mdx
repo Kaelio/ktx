@@ -109,7 +109,8 @@ inverted, so the planner can traverse from any anchor.
 | `many_to_one` | Safe direction for adding dimensions |
 | `one_to_many` | Multiplies measures and triggers fanout handling |
 | `one_to_one` | Safe in either direction when keys match |
-| Equal-cost paths | Treated as ambiguous; aliases or explicit joins resolve them |
+| Two joins between the same sources | Rejected, since either key could be meant; give each join an `alias` |
+| Other equal-cost paths | One is picked; declare the join you want on the measure's source to choose it |
 
 <figure
   className="not-prose my-8 overflow-hidden rounded-lg border border-fd-border bg-fd-card p-4 shadow-sm"

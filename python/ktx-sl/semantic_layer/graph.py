@@ -209,6 +209,16 @@ class JoinGraph:
 
         return first_path
 
+    def join_conditions(self, source: str, other: str) -> list[str]:
+        """The different ways to join two sources."""
+        conditions: list[str] = []
+        for edge in self.adjacency.get(source, []):
+            if edge.to_source == other and not any(
+                self._same_condition(edge.on, on) for on in conditions
+            ):
+                conditions.append(edge.on)
+        return conditions
+
     def resolve_join_tree(
         self, source_names: set[str], root: str | None = None
     ) -> JoinTree:
