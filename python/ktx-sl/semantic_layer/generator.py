@@ -521,11 +521,11 @@ class SqlGenerator:
                 for dep_name in m.depends_on:
                     if dep_name in measure_source_map:
                         ref = f"{result_alias}.{self._quote(dep_name)}"
-                        if use_coalesce and dep_name not in unknown_without_rows:
-                            if dep_name in divisor_deps:
-                                ref = f"NULLIF(COALESCE({ref}, 0), 0)"
-                            else:
+                        if use_coalesce:
+                            if dep_name not in unknown_without_rows:
                                 ref = f"COALESCE({ref}, 0)"
+                            if dep_name in divisor_deps:
+                                ref = f"NULLIF({ref}, 0)"
                         replacements[dep_name] = ref
                     elif dep_name in derived_inline_map:
                         # Derived dependency — inline its already-resolved expression

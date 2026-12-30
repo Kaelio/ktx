@@ -120,3 +120,10 @@ def test_calculation_with_the_average_of_a_group_without_rows_is_empty():
     query = {"measures": [b, a, {"name": "c", "expr": f"{b} - a"}]}
     sql = engine.query(query).sql
     assert "COALESCE(merged_facts.in_euros, 0) - merged_facts.a AS c" in sql
+
+
+def test_dividing_by_an_average_of_zero_is_empty():
+    engine = make_engine(SOURCES)
+    a, b = {"name": "a", "expr": "avg(tickets.hours)"}, "orders.in_euros"
+    query = {"measures": [b, a, {"name": "c", "expr": f"{b} / a"}]}
+    assert "/ NULLIF(merged_facts.a, 0) AS c" in engine.query(query).sql
