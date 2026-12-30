@@ -355,6 +355,7 @@ export async function discoverKtxRelationships(
       connectionId: input.connectionId,
       dialect: input.dialect,
       relationships: accepted,
+      profile,
       executor,
       ctx: input.context,
       concurrency: input.settings.validationConcurrency,

@@ -2,13 +2,14 @@ import type { KtxSqlDialect } from '../connections/dialects.js';
 import { type JoinKeyFormat, joinKeySql } from '../sl/join-key-format.js';
 import type { KtxEnrichedRelationship, KtxRelationshipEndpoint } from './enrichment-types.js';
 import { type KtxRelationshipDetectionBudget, mapWithBudget } from './relationship-detection-budget.js';
-import type { KtxRelationshipReadOnlyExecutor } from './relationship-profiling.js';
+import type { KtxRelationshipProfileArtifact, KtxRelationshipReadOnlyExecutor } from './relationship-profiling.js';
 import type { KtxProgressPort, KtxScanContext, KtxScanWarning } from './types.js';
 
 interface MeasureKtxUnmatchedJoinRowsInput {
   connectionId: string;
   dialect: KtxSqlDialect;
   relationships: readonly KtxEnrichedRelationship[];
+  profile: Pick<KtxRelationshipProfileArtifact, 'warnings'>;
   executor: KtxRelationshipReadOnlyExecutor;
   ctx: KtxScanContext;
   concurrency: number;
@@ -59,9 +60,9 @@ async function measure(
     matchedRowsSql(input.dialect, 1, to, from, keyFormat),
   ].join(' UNION ALL ');
   const result = await input.executor.executeReadOnly({ connectionId: input.connectionId, sql, maxRows: 2 }, input.ctx);
-  const shareOf = (side: number): number | undefined => {
+  const shareOf = (side: number): number | null => {
     const [, allRows, matchedRows] = result.rows.find((row) => Number(row[0]) === side) ?? [];
-    return Number(allRows) > 0 ? rowShare(Number(allRows) - Number(matchedRows), Number(allRows)) : undefined;
+    return Number(allRows) > 0 ? rowShare(Number(allRows) - Number(matchedRows), Number(allRows)) : null;
   };
   return { ...relationship, unmatchedRowShare: { from: shareOf(0), to: shareOf(1) } };
 }
@@ -86,6 +87,8 @@ export async function measureKtxUnmatchedJoinRows(
         return await measure(input, relationship);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        // A profile warning makes the next scan retry instead of reusing this result.
+        input.profile.warnings.push(`unmatched_rows_failed:${relationship.id}:${message}`);
         warnings.push({
           code: 'statistics_failed',
           message: `Could not count the unmatched rows of this table's join to ${relationship.to.table.name}: ${message}`,

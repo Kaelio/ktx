@@ -369,7 +369,7 @@ async function loadExistingManifestState(
         unmatchedRowShares.set(joinIdentity(sourceName, join), join.unmatched_row_share);
       }
     }
-    const joins = namedJoins.filter(
+    const joins = namedJoins.map(({ unmatched_row_share: _share, ...join }) => join).filter(
       (join) =>
         (join.source === 'manual' ||
           // An inferred join on a shared name may have been found for the other table.

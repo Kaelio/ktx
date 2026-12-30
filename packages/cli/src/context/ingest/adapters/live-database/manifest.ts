@@ -76,7 +76,8 @@ export interface LiveDatabaseManifestJoinData {
   relationship: string;
   source: 'formal' | 'inferred' | 'manual';
   keyFormat?: JoinKeyFormat;
-  unmatchedRowShare?: { from?: number; to?: number };
+  /** Null for an empty table, unset when this scan did not measure the join. */
+  unmatchedRowShare?: { from: number | null; to: number | null };
 }
 
 export interface LiveDatabaseManifestExistingDescriptions {
@@ -255,8 +256,8 @@ export function joinIdentity(sourceName: string, join: LiveDatabaseManifestJoinE
   return JSON.stringify([sourceName, join.to, join.on]);
 }
 
-function rowShareField(share: number | undefined): Pick<LiveDatabaseManifestJoinEntry, 'unmatched_row_share'> {
-  return share === undefined ? {} : { unmatched_row_share: share };
+function rowShareField(share: number | null | undefined): Pick<LiveDatabaseManifestJoinEntry, 'unmatched_row_share'> {
+  return share == null ? {} : { unmatched_row_share: share };
 }
 
 function addJoinOnce(
@@ -369,6 +370,15 @@ export function buildLiveDatabaseManifestShards(
     input.existingPreservedJoins ?? new Map(),
     input.federatedSiblingTargets ?? new Set(),
   );
+  const measured = buildJoinsBySource(
+    input.sourceNames,
+    input.joins.filter((join) => join.unmatchedRowShare !== undefined),
+    new Map(),
+    input.federatedSiblingTargets,
+  );
+  const measuredJoins = new Set(
+    [...measured].flatMap(([sourceName, joins]) => joins.map((join) => joinIdentity(sourceName, join))),
+  );
   const shards = new Map<string, LiveDatabaseManifestShard>();
 
   for (const table of input.tables) {
@@ -421,12 +431,12 @@ export function buildLiveDatabaseManifestShards(
 
     const tableJoins = joinsBySource.get(sourceName);
     if (tableJoins && tableJoins.length > 0) {
-      entry.joins = tableJoins.map((join) => ({
-        ...join,
-        ...rowShareField(
-          join.unmatched_row_share ?? input.existingUnmatchedRowShares?.get(joinIdentity(sourceName, join)),
-        ),
-      }));
+      entry.joins = tableJoins.map((join) => {
+        const identity = joinIdentity(sourceName, join);
+        return measuredJoins.has(identity)
+          ? join
+          : { ...join, ...rowShareField(input.existingUnmatchedRowShares?.get(identity)) };
+      });
     }
 
     shard.tables[sourceName] = entry;

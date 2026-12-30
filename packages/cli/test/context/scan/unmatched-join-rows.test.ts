@@ -56,16 +56,19 @@ describe('measureKtxUnmatchedJoinRows', () => {
     db.close();
   });
 
-  function measure(relationships: KtxEnrichedRelationship[], budgetMs = 60_000) {
-    return measureKtxUnmatchedJoinRows({
+  async function measure(relationships: KtxEnrichedRelationship[], budgetMs = 60_000) {
+    const profile = { warnings: [] as string[] };
+    const measured = await measureKtxUnmatchedJoinRows({
       connectionId: 'warehouse',
       dialect: getSqlDialectForDriver('sqlite'),
       relationships,
+      profile,
       executor,
       ctx: { runId: 'run-1' },
       concurrency: 2,
       budget: createKtxRelationshipDetectionBudget({ budgetMs }),
     });
+    return { ...measured, profileWarnings: profile.warnings };
   }
 
   it('counts rows, not distinct keys, with empty and unknown keys as unmatched', async () => {
@@ -126,7 +129,7 @@ describe('measureKtxUnmatchedJoinRows', () => {
     db.exec('CREATE TABLE a (id INTEGER); CREATE TABLE b (id INTEGER); INSERT INTO b VALUES (1)');
     const { relationships } = await measure([join(['a', ['id']], ['b', ['id']])]);
 
-    expect(relationships[0]?.unmatchedRowShare).toEqual({ from: undefined, to: 1 });
+    expect(relationships[0]?.unmatchedRowShare).toEqual({ from: null, to: 1 });
   });
 
   it('keeps a join it cannot measure and says why', async () => {
@@ -138,8 +141,11 @@ describe('measureKtxUnmatchedJoinRows', () => {
       { code: 'statistics_failed', table: 'a', message: expect.stringContaining('no such table: missing') },
     ]);
 
+    expect(failed.profileWarnings).toHaveLength(1);
+
     const outOfTime = await measure([relationship], 0);
     expect(outOfTime.relationships).toEqual([relationship]);
     expect(outOfTime.warnings).toMatchObject([{ message: expect.stringContaining('unmatched rows of 1 joins') }]);
+    expect(outOfTime.profileWarnings).toEqual([]);
   });
 });

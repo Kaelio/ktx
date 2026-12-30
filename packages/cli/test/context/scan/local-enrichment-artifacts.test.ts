@@ -738,7 +738,7 @@ describe('writeLocalScanEnrichmentArtifacts', () => {
     );
   });
 
-  it('keeps the measured unmatched row share when a later write has no join results', async () => {
+  it('keeps measured unmatched row shares until the join is measured again', async () => {
     const write = (relationshipUpdate?: KtxLocalScanEnrichmentResult['relationshipUpdate']) =>
       writeLocalScanManifestShards({
         project,
@@ -755,12 +755,15 @@ describe('writeLocalScanEnrichmentArtifacts', () => {
       return [tables.orders, tables.customers].map((table) => table?.joins?.map((join) => join.unmatched_row_share));
     };
 
-    await write({
+    const measured = (
+      source: 'formal' | 'manual',
+      unmatchedRowShare: { from: number | null; to: number | null },
+    ): KtxLocalScanEnrichmentResult['relationshipUpdate'] => ({
       connectionId: 'warehouse',
       accepted: [
         {
           id: 'orders->customers',
-          source: 'formal',
+          source,
           from: {
             tableId: 'public.orders',
             columnIds: ['public.orders.customer_id'],
@@ -776,16 +779,24 @@ describe('writeLocalScanEnrichmentArtifacts', () => {
           relationshipType: 'many_to_one',
           confidence: 1,
           isPrimaryKeyReference: true,
-          unmatchedRowShare: { from: 0.15, to: 0 },
+          unmatchedRowShare,
         },
       ],
       rejected: [],
       skipped: [],
     });
-    expect(await readShares()).toEqual([[0.15], [0]]);
 
-    await write();
-    expect(await readShares()).toEqual([[0.15], [0]]);
+    for (const source of ['formal', 'manual'] as const) {
+      await write(measured(source, { from: 0.15, to: 0 }));
+      expect(await readShares()).toEqual([[0.15], [0]]);
+
+      await write();
+      expect(await readShares()).toEqual([[0.15], [0]]);
+
+      // The orders table is empty now, so its old share no longer holds.
+      await write(measured(source, { from: null, to: 1 }));
+      expect(await readShares()).toEqual([[undefined], [1]]);
+    }
   });
 
   it('writes manually applied relationship joins with manual source', async () => {
