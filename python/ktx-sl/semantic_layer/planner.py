@@ -1190,12 +1190,6 @@ class QueryPlanner:
                 measure_source_refs = self.parser.extract_source_refs(m.expr)
                 other_group_refs = measure_source_refs - {m.source_name}
                 for ref in other_group_refs:
-                    ref_actual = self.graph.alias_map.get(ref, ref)
-                    source_actual = self.graph.alias_map.get(
-                        m.source_name, m.source_name
-                    )
-                    if ref_actual == source_actual:
-                        continue
                     if ref in groups and ref != m.source_name:
                         raise ValueError(
                             f"Measure '{m.name}' references multiple independent "
@@ -1225,14 +1219,9 @@ class QueryPlanner:
             # Only flag fanout if those specific paths have one_to_many edges.
             if groups:
                 source_name = next(iter(groups))
-                source_actual = self.graph.alias_map.get(source_name, source_name)
                 has_o2m = False
                 for dim_src in dim_sources:
                     if dim_src == source_name:
-                        continue
-                    # Skip alias siblings (same underlying source — no fanout)
-                    dim_actual = self.graph.alias_map.get(dim_src, dim_src)
-                    if dim_actual == source_actual:
                         continue
                     path = self.graph.find_path(source_name, dim_src)
                     if path and path.has_one_to_many:
@@ -1261,7 +1250,7 @@ class QueryPlanner:
             return False, [], "No fanout", []
 
         # Multiple measure sources. Only merge groups that are provably row-safe
-        # (alias siblings or pure one_to_one chains). many_to_one chains are not
+        # (pure one_to_one chains). many_to_one chains are not
         # safe to flatten because the "one" side measure is duplicated by the
         # "many" side rows.
         merged_groups = self._merge_safe_measure_groups(groups)
@@ -1334,10 +1323,6 @@ class QueryPlanner:
 
     def _joins_without_repeats(self, source_name: str, other: str) -> bool:
         """Whether joining `other` keeps one row per row of `source_name`."""
-        if self.graph.alias_map.get(other, other) == self.graph.alias_map.get(
-            source_name, source_name
-        ):
-            return True
         path = self.graph.find_path(source_name, other)
         return path is not None and not path.has_one_to_many
 
@@ -1345,10 +1330,7 @@ class QueryPlanner:
         self, source_name: str, filter_sources: set[str]
     ) -> None:
         """Reject filters whose join would repeat the rows of the measure source."""
-        source_actual = self.graph.alias_map.get(source_name, source_name)
         for filter_src in filter_sources - {source_name}:
-            if self.graph.alias_map.get(filter_src, filter_src) == source_actual:
-                continue
             path = self.graph.find_path(source_name, filter_src)
             if path and path.has_one_to_many:
                 raise ValueError(
@@ -1397,9 +1379,6 @@ class QueryPlanner:
                         )
 
     def _repeats_rows(self, source: str, joined: str) -> bool:
-        aliases = self.graph.alias_map
-        if aliases.get(source, source) == aliases.get(joined, joined):
-            return False
         path = self.graph.find_path(source, joined)
         return bool(path) and any(
             edge.relationship == "one_to_many"
@@ -1433,30 +1412,10 @@ class QueryPlanner:
     ) -> dict[str, list[ResolvedMeasure]]:
         """Merge only row-safe measure groups.
 
-        Alias siblings are kept together to avoid false chasm detection for role-
-        based aliases, and pure one_to_one chains can be flattened safely.
+        Pure one_to_one chains can be flattened safely.
         many_to_one chains are intentionally not merged because measures from the
         "one" side are duplicated by the "many" side rows.
         """
-        names = list(groups.keys())
-
-        # First pass: merge aliases of the same underlying source.
-        # Pick one representative per underlying source.
-        alias_groups: dict[str, list[str]] = {}
-        for name in names:
-            actual = self.graph.alias_map.get(name, name)
-            alias_groups.setdefault(actual, []).append(name)
-
-        merged: dict[str, list[ResolvedMeasure]] = {}
-        assigned: dict[str, str] = {}  # source_name → merged anchor
-
-        # Merge alias siblings into the first alias name
-        for actual, siblings in alias_groups.items():
-            anchor = siblings[0]
-            merged[anchor] = []
-            for sib in siblings:
-                merged[anchor].extend(groups[sib])
-                assigned[sib] = anchor
 
         def _edge_is_grain_safe(edge) -> bool:
             if edge.relationship == "one_to_one":
@@ -1468,28 +1427,26 @@ class QueryPlanner:
         def _path_is_grain_safe(path) -> bool:
             return bool(path) and all(_edge_is_grain_safe(edge) for edge in path.edges)
 
-        # Second pass: check pairwise one_to_one reachability between merged groups
-        merged_names = list(merged.keys())
         final: dict[str, list[ResolvedMeasure]] = {}
         final_assigned: dict[str, str] = {}
 
-        for name in merged_names:
+        for name in groups:
             if name in final_assigned:
                 continue
-            final[name] = list(merged[name])
+            final[name] = list(groups[name])
             final_assigned[name] = name
 
-            for other in merged_names:
+            for other in groups:
                 if other == name or other in final_assigned:
                     continue
                 path_fwd = self.graph.find_path(name, other)
                 path_rev = self.graph.find_path(other, name)
                 if _path_is_grain_safe(path_fwd):
-                    final[name].extend(merged[other])
+                    final[name].extend(groups[other])
                     final_assigned[other] = name
                 elif _path_is_grain_safe(path_rev):
                     final.setdefault(other, []).extend(final.pop(name, []))
-                    final[other].extend(merged[other])
+                    final[other].extend(groups[other])
                     for k, v in final_assigned.items():
                         if v == name:
                             final_assigned[k] = other
