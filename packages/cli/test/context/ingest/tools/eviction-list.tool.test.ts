@@ -10,7 +10,6 @@ describe('eviction_list tool', () => {
             'views/old.lkml',
             [{ artifact_kind: 'sl', artifact_key: 'old_metric', action_type: 'source_created' } as any],
           ],
-          ['views/gone.lkml', []],
         ]),
       ),
     };
@@ -26,7 +25,7 @@ describe('eviction_list tool', () => {
     )) as string;
     expect(out).toContain('views/old.lkml');
     expect(out).toContain('old_metric');
-    expect(out).toContain('views/gone.lkml');
+    expect(out).toContain('- raw_path: views/gone.lkml\n  artifacts: (none)');
   });
 
   it('returns empty string when no deletions', async () => {

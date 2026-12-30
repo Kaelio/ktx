@@ -25,8 +25,9 @@ export function createEvictionListTool(deps: EvictionListDeps): Tool<z.infer<typ
         deps.sourceKey,
         deps.deletedRawPaths,
       );
-      return [...map.entries()]
-        .map(([path, rows]) => {
+      return deps.deletedRawPaths
+        .map((path) => {
+          const rows = map.get(path) ?? [];
           if (rows.length === 0) {
             return `- raw_path: ${path}\n  artifacts: (none)`;
           }

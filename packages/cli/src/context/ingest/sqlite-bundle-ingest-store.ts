@@ -46,13 +46,6 @@ interface ProvenanceRow {
   action_type: string;
 }
 
-interface ProvenanceHashCandidateRow {
-  raw_path: string;
-  raw_content_hash: string;
-  action_type: string;
-  report_body_json: string | null;
-}
-
 function parseArtifactKind(kind: string | null): IngestProvenanceRow['artifact_kind'] {
   if (kind === null || kind === 'sl' || kind === 'wiki') {
     return kind;
@@ -98,31 +91,6 @@ function toPortProvenanceRow(row: ProvenanceRow): IngestProvenanceRow {
     artifact_content_hash: row.artifact_content_hash,
     action_type: parseActionType(row.action_type),
   };
-}
-
-function recordValue(value: unknown, key: string): unknown {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)[key]
-    : undefined;
-}
-
-function isSuccessfulNoOutputSkippedBaseline(reportBodyJson: string | null): boolean {
-  if (reportBodyJson === null) {
-    return true;
-  }
-  const body = JSON.parse(reportBodyJson) as unknown;
-  const workUnits = recordValue(body, 'workUnits');
-  const failedWorkUnits = recordValue(body, 'failedWorkUnits');
-  return (
-    Array.isArray(workUnits) &&
-    workUnits.length > 0 &&
-    Array.isArray(failedWorkUnits) &&
-    failedWorkUnits.length === 0
-  );
-}
-
-function isProcessedHashBaseline(row: ProvenanceHashCandidateRow): boolean {
-  return row.action_type !== 'skipped' || isSuccessfulNoOutputSkippedBaseline(row.report_body_json);
 }
 
 function placeholders(values: readonly unknown[]): string {
@@ -304,41 +272,39 @@ export class SqliteBundleIngestStore
   }
 
   async findLatestHashesForCompletedSyncs(connectionId: string, sourceKey: string): Promise<Map<string, string>> {
+    // Every sync writes a 'skipped' row for each file it produced nothing from, also for files that didn't change.
+    // Such a row only counts as processed when its sync ran work units and none failed.
     const rows = this.db
       .prepare(
         `
-        SELECT
-          p.raw_path,
-          p.raw_content_hash,
-          p.action_type,
-          br.body_json AS report_body_json
+        WITH completed_syncs AS MATERIALIZED (
+          SELECT
+            r.sync_id,
+            ROW_NUMBER() OVER (ORDER BY r.completed_at, r.rowid) AS position,
+            br.body_json IS NULL
+              OR (
+                json_array_length(br.body_json, '$.workUnits') > 0
+                AND json_array_length(br.body_json, '$.failedWorkUnits') = 0
+              ) AS processed_skipped_paths
+          FROM bundle_ingest_runs r
+          LEFT JOIN bundle_ingest_reports br
+            ON br.run_id = r.id
+          WHERE r.connection_id = @connectionId
+            AND r.source_key = @sourceKey
+            AND r.status = 'completed'
+        )
+        SELECT p.raw_path, p.raw_content_hash
         FROM bundle_ingest_provenance p
-        INNER JOIN bundle_ingest_runs r
-          ON r.connection_id = p.connection_id
-          AND r.source_key = p.source_key
-          AND r.sync_id = p.sync_id
-        LEFT JOIN bundle_ingest_reports br
-          ON br.run_id = r.id
-        WHERE p.connection_id = ?
-          AND p.source_key = ?
-          AND r.status = 'completed'
-        ORDER BY r.completed_at DESC, r.rowid DESC, p.created_at DESC, p.rowid DESC
+        INNER JOIN completed_syncs s
+          ON s.sync_id = p.sync_id
+        WHERE p.connection_id = @connectionId
+          AND p.source_key = @sourceKey
+          AND (p.action_type <> 'skipped' OR s.processed_skipped_paths)
+        ORDER BY s.position, p.created_at, p.rowid
       `,
       )
-      .all(connectionId, sourceKey) as ProvenanceHashCandidateRow[];
-
-    const latest = new Map<string, string>();
-    const seen = new Set<string>();
-    for (const row of rows) {
-      if (seen.has(row.raw_path)) {
-        continue;
-      }
-      seen.add(row.raw_path);
-      if (isProcessedHashBaseline(row)) {
-        latest.set(row.raw_path, row.raw_content_hash);
-      }
-    }
-    return latest;
+      .all({ connectionId, sourceKey }) as Pick<ProvenanceRow, 'raw_path' | 'raw_content_hash'>[];
+    return new Map(rows.map((row) => [row.raw_path, row.raw_content_hash]));
   }
 
   async findLatestArtifactsForRawPaths(
@@ -370,6 +336,7 @@ export class SqliteBundleIngestStore
           AND p.source_key = ?
           AND p.raw_path IN (${placeholders(rawPaths)})
           AND r.status = 'completed'
+          AND p.action_type <> 'skipped'
         ORDER BY r.completed_at DESC, r.rowid DESC, p.created_at DESC, p.rowid DESC
       `,
       )

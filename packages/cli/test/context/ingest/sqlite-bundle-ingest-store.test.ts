@@ -446,6 +446,81 @@ describe('SqliteBundleIngestStore', () => {
     });
   });
 
+  it('remembers a path that later syncs did not process', async () => {
+    const store = new SqliteBundleIngestStore({ dbPath });
+    const recordSync = async (
+      syncId: string,
+      provenance: { rawPath: string; rawContentHash: string; actionType: 'wiki_written' | 'skipped' }[],
+      report: Partial<IngestReportBody>,
+    ) => {
+      const run = await store.create(runArgs({ jobId: `job-${syncId}`, syncId }));
+      await store.insertMany(
+        provenance.map((row) => ({
+          connectionId: 'docs',
+          sourceKey: 'notion',
+          syncId,
+          artifactKind: row.actionType === 'wiki_written' ? ('wiki' as const) : null,
+          artifactKey: row.actionType === 'wiki_written' ? 'wiki/global/revenue.md' : null,
+          artifactContentHash: null,
+          ...row,
+        })),
+      );
+      await store.markCompleted(run.id, diffSummary());
+      await store.create({
+        runId: run.id,
+        jobId: `job-${syncId}`,
+        connectionId: 'docs',
+        sourceKey: 'notion',
+        body: emptyReportBody(syncId, report),
+      });
+    };
+    const revenue = { rawPath: 'pages/revenue.md', rawContentHash: 'hash-revenue' };
+
+    await recordSync('sync-1', [{ ...revenue, actionType: 'wiki_written' }], reportBody('sync-1'));
+    await recordSync('sync-2', [{ ...revenue, actionType: 'skipped' }], { workUnits: [], failedWorkUnits: [] });
+
+    await expect(store.findLatestHashesForCompletedSyncs('docs', 'notion')).resolves.toEqual(
+      new Map([['pages/revenue.md', 'hash-revenue']]),
+    );
+
+    await recordSync(
+      'sync-3',
+      [
+        { ...revenue, actionType: 'skipped' },
+        { rawPath: 'pages/churn.md', rawContentHash: 'hash-churn', actionType: 'skipped' },
+      ],
+      {
+        workUnits: [
+          {
+            unitKey: 'churn-policy',
+            rawFiles: ['pages/churn.md'],
+            status: 'failed',
+            reason: 'invalid_grant',
+            actions: [],
+            touchedSlSources: [],
+          },
+        ],
+        failedWorkUnits: ['churn-policy'],
+      },
+    );
+
+    await expect(
+      new DiffSetService(store).compute('docs', 'notion', new Map([['pages/churn.md', 'hash-churn']])),
+    ).resolves.toEqual({
+      added: ['pages/churn.md'],
+      modified: [],
+      deleted: ['pages/revenue.md'],
+      unchanged: [],
+    });
+    const artifacts = await store.findLatestArtifactsForRawPaths('docs', 'notion', [
+      'pages/revenue.md',
+      'pages/churn.md',
+    ]);
+    expect([...artifacts]).toEqual([
+      ['pages/revenue.md', [expect.objectContaining({ sync_id: 'sync-1', artifact_key: 'wiki/global/revenue.md' })]],
+    ]);
+  });
+
   it('returns the latest stored report across bundle ingest runs', async () => {
     const store = new SqliteBundleIngestStore({
       dbPath,
