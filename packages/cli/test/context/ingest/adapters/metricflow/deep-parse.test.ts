@@ -1224,6 +1224,75 @@ metrics:
     });
   });
 
+  describe('parseFiles — names in filters', () => {
+    function parseFilter(filter: string) {
+      const { semanticModels } = parseOne(yaml`
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    entities:
+      - { name: order, type: primary, expr: id }
+      - { name: customer, type: foreign, expr: customer_id }
+    dimensions:
+      - { name: channel, type: categorical }
+      - { name: ordered_at, type: time, expr: created_at }
+      - { name: size, type: categorical, expr: "case when amount >= 10 then '$&' else 'small' end" }
+    measures:
+      - { name: order_total, agg: sum, expr: amount }
+metrics:
+  - name: some_revenue
+    type: simple
+    type_params: { measure: order_total }
+    filter: "${filter}"
+`);
+      return semanticModels[0].measures.find((m) => m.name === 'some_revenue')?.filter;
+    }
+
+    it.each([
+      ["{{ Dimension('order__channel') }} = 'paid'", "channel = 'paid'"],
+      ["{{ TimeDimension('order__ordered_at', 'day') }} >= '2026-12-01'", "created_at >= '2026-12-01'"],
+      ["{{ Dimension('order__size') }} = 'small'", "(case when amount >= 10 then '$&' else 'small' end) = 'small'"],
+      ["{{ Entity('customer') }} = 7", 'customer_id = 7'],
+      ["{{ Dimension('customer__size') }} = 'small'", "size = 'small'"],
+    ])('translates %s', (filter, expected) => {
+      expect(parseFilter(filter)).toBe(expected);
+    });
+  });
+
+  describe('parseFiles — metrics named like a measure', () => {
+    const model = yaml`
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    measures:
+      - { name: gross, agg: sum, expr: amount }
+      - { name: orders_n, agg: count, expr: id }
+metrics:
+  - { name: us_only, type: derived, type_params: { expr: gross * 2, metrics: [{ name: gross }] } }
+  - { name: value, type: ratio, type_params: { numerator: gross_all, denominator: orders_all } }
+  - { name: gross, type: simple, type_params: { measure: gross }, filter: "region = 'us'" }
+  - { name: orders_all, type: simple, type_params: { measure: orders_n } }
+`;
+
+    it('keeps the unfiltered measure for other metrics', () => {
+      const { semanticModels } = parseOne(
+        `${model}\n  - { name: gross_all, label: Gross, type: simple, type_params: { measure: gross } }\n`,
+      );
+      const measures = Object.fromEntries(semanticModels[0].measures.map((m) => [m.name, m]));
+      expect(measures.gross).toMatchObject({ column: 'amount', filter: "region = 'us'" });
+      expect(measures.gross__unfiltered).toMatchObject({ column: 'amount', label: 'Gross' });
+      expect(measures.gross__unfiltered).not.toHaveProperty('filter');
+      expect(measures.value).toMatchObject({ expr: 'gross__unfiltered / NULLIF(orders_n, 0)' });
+      expect(measures.us_only).toMatchObject({ expr: 'gross * 2' });
+    });
+
+    it('replaces the measure when no other metric uses it', () => {
+      const { semanticModels } = parseOne(model);
+      const names = semanticModels[0].measures.map((m) => m.name);
+      expect(names.filter((name) => name.startsWith('gross'))).toEqual(['gross']);
+    });
+  });
+
   describe('parseFiles — filters of ratio and derived metrics', () => {
     const orders = yaml`
 semantic_models:
@@ -1342,6 +1411,43 @@ metrics:
     filter: "channel = 'paid'"
 `),
       ).toEqual([{ name: 'large_paid_revenue', filter: "amount >= 1000 AND channel = 'paid'" }]);
+    });
+
+    it('reads inputs written as plain metric names', () => {
+      expect(
+        parseMetrics(yaml`
+  - name: order_value
+    type: ratio
+    type_params: { numerator: revenue, denominator: order_total }
+  - name: double_revenue
+    type: derived
+    type_params: { expr: revenue * 2, metrics: [revenue] }
+`),
+      ).toEqual([
+        {
+          name: 'order_value',
+          expr: 'order_total / NULLIF(order_count, 0)',
+          dependsOn: ['order_total', 'order_count'],
+        },
+        { name: 'double_revenue', expr: 'order_total * 2', dependsOn: ['order_total'] },
+      ]);
+    });
+
+    it('skips a metric whose plain-name input is not supported', () => {
+      const { semanticModels, crossModelMetrics, warnings } = parseOne(
+        orders +
+          yaml`
+  - name: revenue_mtd
+    type: cumulative
+    type_params: { measure: order_total }
+  - name: mtd_share
+    type: ratio
+    type_params: { numerator: revenue_mtd, denominator: revenue }
+`,
+      );
+      expect(semanticModels[0].measures.map((m) => m.name)).toEqual(['order_total', 'order_count']);
+      expect(crossModelMetrics).toEqual([]);
+      expect(warnings).toContain("Metric 'mtd_share': it uses 'revenue_mtd', which is not supported, skipped");
     });
 
     it('replaces input names all at once when a measure has the name of another metric', () => {
