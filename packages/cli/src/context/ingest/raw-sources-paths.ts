@@ -11,8 +11,12 @@ export function buildSyncId(now: Date, jobId: string): string {
   return `${y}-${m}-${d}-${hh}${mm}${ss}-${jobId}`;
 }
 
+export function rawSourcesDirForSource(connectionId: string, sourceKey: string): string {
+  return `${rawSourcesRoot}/${connectionId}/${sourceKey}`;
+}
+
 export function rawSourcesDirForSync(connectionId: string, sourceKey: string, syncId: string): string {
-  return `${rawSourcesRoot}/${connectionId}/${sourceKey}/${syncId}`;
+  return `${rawSourcesDirForSource(connectionId, sourceKey)}/${syncId}`;
 }
 
 /** @internal */

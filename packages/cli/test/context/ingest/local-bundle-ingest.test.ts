@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FakeSourceAdapter } from '../../../src/context/ingest/adapters/fake/fake.adapter.js';
 import { projectHistoricSqlEvidence } from '../../../src/context/ingest/adapters/historic-sql/projection.js';
 import { LocalLookerRuntimeStore } from '../../../src/context/ingest/adapters/looker/local-runtime-store.js';
+import { NotionSourceAdapter } from '../../../src/context/ingest/adapters/notion/notion.adapter.js';
 import { createDefaultLocalIngestAdapters, localPullConfigForAdapter } from '../../../src/context/ingest/local-adapters.js';
 import { getLocalIngestStatus, runLocalIngest } from '../../../src/context/ingest/local-ingest.js';
 import type {
@@ -130,6 +131,7 @@ class WikiWritingWithRawPathAgentRunner implements AgentRunnerPort {
 class EvictingAgentRunner implements AgentRunnerPort {
   evictionLists: string[] = [];
   removesEvictions = true;
+  rawPathsOf = (params: RunLoopParams): string[] => params.userPrompt.match(/\b[a-z]+\/[a-z]+\.json\b/g) ?? [];
 
   runLoop = vi.fn(async (params: RunLoopParams) => {
     const call = async (name: string, input: Record<string, unknown>) => {
@@ -141,8 +143,8 @@ class EvictingAgentRunner implements AgentRunnerPort {
     };
     await call('record_verification_ledger', { summary: 'Fixture.', verifiedIdentifiers: [], unverifiedIdentifiers: [] });
     if (params.telemetryTags?.operationName === 'ingest-bundle-wu') {
-      for (const rawPath of params.userPrompt.match(/\b[a-z]+\/[a-z]+\.json\b/g) ?? []) {
-        const key = rawPath.replace(/^.*\/|\.json$/g, '');
+      for (const rawPath of this.rawPathsOf(params)) {
+        const key = rawPath.replace(/\.json$|\/page\.md$/, '').replace(/^.*\//, '');
         await call('wiki_write', { key, summary: key, content: `About ${key}.`, tags: [], rawPaths: [rawPath] });
       }
       return { stopReason: 'natural' as const };
@@ -395,6 +397,70 @@ describe('canonical local ingest', () => {
 
   afterEach(async () => {
     await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it('keeps the wiki pages of Notion pages that could not be loaded, and of the pages below them', async () => {
+    const childrenOf: Record<string, string[]> = {
+      handbook: ['refunds', 'shipping'],
+      refunds: ['chargebacks'],
+      chargebacks: [],
+      shipping: [],
+    };
+    let refunds: 'available' | 'unreachable' | 'gone' = 'available';
+    vi.stubGlobal('fetch', async (url: URL | string) => {
+      const [, kind, id] = /\/v1\/(pages|blocks)\/([a-z]+)/.exec(String(url)) ?? [];
+      if (id === 'refunds' && refunds === 'unreachable') {
+        throw new Error('fetch failed');
+      }
+      if (id === 'refunds' && refunds === 'gone') {
+        return Response.json({ object: 'error', status: 404, code: 'object_not_found', message: 'Gone' }, { status: 404 });
+      }
+      if (kind === 'pages') {
+        const title = { type: 'title', title: [{ plain_text: id }] };
+        return Response.json({ id, url: `https://notion.test/${id}`, properties: { Name: title } });
+      }
+      const results = childrenOf[id].map((child) => ({ id: child, type: 'child_page', child_page: { title: child } }));
+      return Response.json({ results, has_more: false, next_cursor: null });
+    });
+    vi.stubEnv('NOTION_TEST_TOKEN', 'secret');
+    const notionYaml = [
+      'connections:',
+      '  docs:',
+      '    driver: notion',
+      '    auth_token_ref: env:NOTION_TEST_TOKEN',
+      '    crawl_mode: selected_roots',
+      '    root_page_ids: [handbook]',
+      'ingest:',
+      '  adapters: [notion]',
+      '  embeddings:',
+      '    backend: none',
+    ].join('\n');
+    await writeFile(join(project.projectDir, 'ktx.yaml'), `${notionYaml}\n`, 'utf-8');
+    project = await loadKtxProject({ projectDir: project.projectDir });
+    const agentRunner = new EvictingAgentRunner();
+    agentRunner.rawPathsOf = ({ telemetryTags }) => [
+      `pages/${telemetryTags?.unitKey?.replace('notion-page-', '')}/page.md`,
+    ];
+    const syncedPages = async (jobId: string) => {
+      const adapters = [new NotionSourceAdapter({ projectDir: project.projectDir })];
+      await runLocalIngest({ project, adapters, adapter: 'notion', connectionId: 'docs', jobId, agentRunner });
+      const files = await readdir(join(project.projectDir, 'wiki/global'));
+      return files.filter((file) => file.endsWith('.md')).sort();
+    };
+
+    try {
+      await expect(syncedPages('1')).resolves.toEqual(['chargebacks.md', 'handbook.md', 'refunds.md', 'shipping.md']);
+      refunds = 'unreachable';
+      await expect(syncedPages('2')).resolves.toEqual(['chargebacks.md', 'handbook.md', 'refunds.md', 'shipping.md']);
+      // A page that keeps failing doesn't hide that another one was deleted.
+      childrenOf.handbook = ['refunds'];
+      await expect(syncedPages('3')).resolves.toEqual(['chargebacks.md', 'handbook.md', 'refunds.md']);
+      refunds = 'gone';
+      await expect(syncedPages('4')).resolves.toEqual(['handbook.md']);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('runs the full IngestBundleRunner through local ports and stores a bundle report', async () => {

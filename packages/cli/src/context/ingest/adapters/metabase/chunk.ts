@@ -110,7 +110,7 @@ interface ChunkOptions {
  * Cross-card `{{#N}}` references widen `dependencyPaths` (the referenced card's JSON
  * is read by the WU agent for context, even when it lives in a different collection).
  */
-async function loadUnresolvedCards(stagedDir: string): Promise<UnresolvedCardInfo[] | undefined> {
+export async function loadUnresolvedCards(stagedDir: string): Promise<UnresolvedCardInfo[] | undefined> {
   try {
     const body = await readFile(join(stagedDir, STAGED_FILES.unresolvedCards), 'utf-8');
     const parsed = JSON.parse(body);

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { retryNotionRequest } from '../../../../../src/context/ingest/adapters/notion/notion-client.js';
+import { isNotionObjectNotFound, retryNotionRequest } from '../../../../../src/context/ingest/adapters/notion/notion-client.js';
 
 describe('Notion client retry helper', () => {
   it('retries rate-limited requests and then returns the response', async () => {
@@ -61,5 +61,14 @@ describe('Notion client retry helper', () => {
     await expect(retryNotionRequest(operation, { sleep, maxAttempts: 2, authToken: 'secret' })).rejects.toThrow(
       /token \*\*\* leaked/,
     );
+  });
+
+  it('keeps the error code, so a page that is gone can be told from a failed request', async () => {
+    const failWith = (error: unknown) =>
+      retryNotionRequest(vi.fn().mockRejectedValue(error), { maxAttempts: 1 }).catch((caught: unknown) => caught);
+
+    const notFound = { code: 'object_not_found', status: 404, message: 'Could not find page' };
+    expect(isNotionObjectNotFound(await failWith(notFound))).toBe(true);
+    expect(isNotionObjectNotFound(await failWith(new Error('fetch failed')))).toBe(false);
   });
 });
