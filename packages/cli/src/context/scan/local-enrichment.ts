@@ -1,9 +1,10 @@
+import { isDeepStrictEqual } from 'node:util';
 import pLimit from 'p-limit';
 import { getKtxCliPackageInfo } from '../../cli-runtime.js';
 import type { KtxLlmRuntimePort } from '../../context/llm/runtime-port.js';
 import { getSqlDialectForDriver } from '../connections/dialects.js';
 import { buildDefaultKtxProjectConfig, type KtxScanRelationshipConfig } from '../project/config.js';
-import { KtxDescriptionGenerator } from './description-generation.js';
+import { KTX_DESCRIPTION_PROMPT_VERSION, KtxDescriptionGenerator } from './description-generation.js';
 import { buildKtxColumnEmbeddingText } from './embedding-text.js';
 import {
   completedKtxScanEnrichmentStateSummary,
@@ -121,6 +122,8 @@ export interface KtxLocalScanEnrichmentResult {
     table: KtxTableRef;
     tableDescription: string | null;
     columnDescriptions: Record<string, string | null>;
+    /** The {@link KTX_DESCRIPTION_PROMPT_VERSION} that wrote them; absent before versions were stored. */
+    promptVersion?: number;
   }>;
   embeddingUpdates: KtxEmbeddingUpdate[];
   relationshipUpdate: KtxRelationshipUpdate | null;
@@ -336,6 +339,14 @@ function isEnrichedDescriptionUpdate(update: KtxScanDescriptionUpdate): boolean 
   return update.tableDescription !== null || Object.values(update.columnDescriptions).some((value) => value !== null);
 }
 
+function isOutdatedDescriptionUpdate(update: KtxScanDescriptionUpdate): boolean {
+  return isEnrichedDescriptionUpdate(update) && (update.promptVersion ?? 0) < KTX_DESCRIPTION_PROMPT_VERSION;
+}
+
+function descriptionsByTable(updates: readonly KtxScanDescriptionUpdate[]): Map<string, KtxScanDescriptionUpdate> {
+  return new Map(updates.filter(isEnrichedDescriptionUpdate).map((update) => [tableRefKey(update.table), update]));
+}
+
 function nullDescriptionUpdate(table: KtxSchemaTable): KtxScanDescriptionUpdate {
   return {
     table: tableRef(table),
@@ -350,6 +361,10 @@ async function generateDescriptions(input: {
   context: KtxScanContext;
   providers: KtxLocalScanEnrichmentProviders;
   inputHash: string;
+  /** Descriptions already written for this input; a table that fails keeps its own. */
+  stored: readonly KtxScanDescriptionUpdate[];
+  /** Replace stored descriptions: those of an older prompt and missing ones, or all when there are none of these. */
+  rewrite: boolean;
   resumeStore?: KtxScanDescriptionResumeStore | null;
   progress?: KtxProgressPort;
   warnings?: KtxScanWarning[];
@@ -379,18 +394,21 @@ async function generateDescriptions(input: {
     return [];
   }
 
-  // Resume: recover already-enriched tables (inputHash-gated) and re-issue LLM
-  // calls only for the remainder. A failed/skipped table carries null descriptions
-  // and is not recovered, so it is retried.
-  const recovered = input.resumeStore ? ((await input.resumeStore.load(input.inputHash)) ?? []) : [];
-  const enrichedById = new Map<string, KtxScanDescriptionUpdate>();
-  for (const update of recovered) {
-    if (isEnrichedDescriptionUpdate(update)) {
-      enrichedById.set(tableRefKey(update.table), update);
+  // A failed table is not stored, so it is retried.
+  const enrichedById = descriptionsByTable(input.stored);
+  const unfinished = input.snapshot.tables.filter((table) => {
+    const update = enrichedById.get(tableRefKey(tableRef(table)));
+    return !update || (input.rewrite && isOutdatedDescriptionUpdate(update));
+  });
+  const rewriteAll = input.rewrite && unfinished.length === 0;
+  const remaining = rewriteAll ? input.snapshot.tables : unfinished;
+  if (rewriteAll) {
+    // Tables that this run doesn't reach stay marked, so the next rewrite sends only those.
+    for (const [key, { promptVersion: _promptVersion, ...update }] of enrichedById) {
+      enrichedById.set(key, update);
     }
   }
-  const remaining = input.snapshot.tables.filter((table) => !enrichedById.has(tableRefKey(tableRef(table))));
-  const recoveredCount = enrichedById.size;
+  const recoveredCount = totalTables - remaining.length;
   if (recoveredCount > 0) {
     input.context.logger?.info(
       `[enrich] resume: recovered ${recoveredCount}/${totalTables} descriptions, enriching ${remaining.length}`,
@@ -399,6 +417,7 @@ async function generateDescriptions(input: {
 
   const pendingChanged = new Set<KtxTableRefKey>();
   let sinceFlush = 0;
+  let writtenCount = 0;
   let flushing = false;
   const flush = async (force: boolean): Promise<void> => {
     if (!input.resumeStore || flushing || pendingChanged.size === 0) {
@@ -465,6 +484,7 @@ async function generateDescriptions(input: {
             table: tableRef(table),
             tableDescription: batched.tableDescription,
             columnDescriptions: Object.fromEntries(batched.columnDescriptions),
+            promptVersion: KTX_DESCRIPTION_PROMPT_VERSION,
           };
         } catch (error) {
           if (input.context.signal?.aborted) {
@@ -485,18 +505,19 @@ async function generateDescriptions(input: {
           enrichedById.set(tableRefKey(tableRef(table)), update);
           pendingChanged.add(tableRefKey(tableRef(table)));
           sinceFlush += 1;
+          writtenCount += 1;
           await flush(false);
         }
       }),
     ),
   );
   await flush(true);
-  if (enrichedById.size === 0) {
+  if (writtenCount === 0 && (input.rewrite || enrichedById.size === 0)) {
     const firstFailure = warningSink?.find(
       (warning) => warning.code === 'enrichment_failed' || warning.code === 'enrichment_timeout',
     );
     throw new Error(
-      `no descriptions were generated for any of ${totalTables} tables.${firstFailure ? ` First failure: ${firstFailure.message}` : ''}`,
+      `no descriptions were generated for any of ${remaining.length} tables.${firstFailure ? ` First failure: ${firstFailure.message}` : ''}`,
     );
   }
   await input.progress?.update(
@@ -599,8 +620,7 @@ async function runEnrichmentStage<TOutput>(input: {
   /**
    * When true the stage re-enters compute() even if a completed row matches,
    * skipping the spec-19 short-circuit. The intent of naming a stage in
-   * `--stages` is "recompute this" (D3); the inner compute() still honors the
-   * spec-20 per-table resume record.
+   * `--stages` is "recompute this" (D3).
    */
   forceRecompute?: boolean;
   /** A completed row whose output fails this check is a miss, so an incomplete result is retried, not replayed. */
@@ -756,6 +776,12 @@ export async function runLocalScanEnrichment(
     const providers = input.providers;
     if (runsStage('descriptions')) {
       const descriptionProgress = progress?.startPhase(0.45);
+      const recorded = (await input.descriptionResumeStore?.load(descriptionsHash)) ?? null;
+      const completed = await input.stateStore?.findCompletedStage<KtxScanDescriptionUpdate[]>({
+        connectionId: input.connectionId,
+        stage: 'descriptions',
+        inputHash: descriptionsHash,
+      });
       descriptions = await runEnrichmentStage({
         stateStore: input.stateStore,
         runId: input.context.runId,
@@ -766,7 +792,10 @@ export async function runLocalScanEnrichment(
         inputHash: descriptionsHash,
         now,
         forceRecompute: forcesStage('descriptions'),
-        reusable: (output) => output.every(isEnrichedDescriptionUpdate),
+        // The record is newer than the completed row when a rewrite was interrupted.
+        reusable: (output) =>
+          output.every(isEnrichedDescriptionUpdate) &&
+          (recorded === null || isDeepStrictEqual(descriptionsByTable(recorded), descriptionsByTable(output))),
         resumedStages: state.resumedStages,
         completedStages: state.completedStages,
         failedStages: state.failedStages,
@@ -777,12 +806,23 @@ export async function runLocalScanEnrichment(
             context: input.context,
             providers,
             inputHash: descriptionsHash,
+            stored: recorded ?? completed?.output ?? [],
+            rewrite: forcesStage('descriptions'),
             resumeStore: input.descriptionResumeStore,
             progress: descriptionProgress,
             warnings,
           }),
       });
       descriptionsRanThisInvocation = true;
+      const outdatedCount = descriptions.filter(isOutdatedDescriptionUpdate).length;
+      if (outdatedCount > 0) {
+        warnings.push({
+          code: 'descriptions_outdated',
+          message: `This ktx version can write better descriptions for ${outdatedCount} ${outdatedCount === 1 ? 'table' : 'tables'} of ${input.connectionId}. Rewrite them with \`ktx ingest ${input.connectionId} --stages descriptions,embeddings\` (one LLM call per table).`,
+          recoverable: true,
+          metadata: { outdatedCount },
+        });
+      }
       summary.dataDictionary = input.connector.sampleColumn ? 'completed' : 'skipped';
       summary.tableDescriptions = 'completed';
       summary.columnDescriptions = 'completed';

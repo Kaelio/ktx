@@ -342,6 +342,9 @@ function promptValues(values: readonly unknown[]): string {
   return [...shown].join(', ');
 }
 
+/** Raise it when a prompt change is worth paying to rewrite the descriptions that users already have. */
+export const KTX_DESCRIPTION_PROMPT_VERSION = 1;
+
 function batchedPrompt(input: {
   table: KtxGenerateBatchedTableDescriptionsInput['table'];
   relatedTables: KtxRelatedTables;

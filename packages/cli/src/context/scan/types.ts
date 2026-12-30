@@ -393,6 +393,7 @@ type KtxScanWarningCode =
   | 'relationship_detection_partial'
   | 'enrichment_stage_skipped'
   | 'enrichment_stage_stale'
+  | 'descriptions_outdated'
   | 'relationship_llm_invalid_reference'
   | 'relationship_llm_proposal_failed'
   | 'credential_redacted'

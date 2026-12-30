@@ -87,6 +87,7 @@ export interface KtxPublicIngestTargetResult {
     detail?: string;
     debugCommand?: string;
   }>;
+  notices?: string[];
 }
 
 export type KtxPublicIngestProject = Pick<KtxLocalProject, 'projectDir' | 'config'>;
@@ -760,6 +761,14 @@ function renderPlainResults(results: KtxPublicIngestTargetResult[], io: KtxCliIo
       io.stdout.write(`  ${detail}\n`);
     }
   }
+
+  const notices = results.flatMap((result) => result.notices ?? []);
+  if (notices.length > 0) {
+    io.stdout.write('\nNotices:\n');
+    for (const notice of notices) {
+      io.stdout.write(`  ${notice}\n`);
+    }
+  }
 }
 
 function hasInteractiveInput(io: KtxCliIo): boolean {
@@ -988,13 +997,16 @@ async function runIngestTargetSteps(
         : null
       : createCapturedPublicIngestIo();
     const scanIo = capturedScanIo ?? io;
-    const scanDeps = {
+    const notices: string[] = [];
+    const scanDeps: KtxScanDeps = {
+      onNotice: (message) => notices.push(message),
       ...(deps.scanProgress ? { progress: deps.scanProgress } : {}),
       ...(deps.runtimeIo ? { runtimeIo: deps.runtimeIo } : {}),
     };
     deps.onPhaseStart?.('database-schema');
-    const scanExitCode =
-      Object.keys(scanDeps).length > 0 ? await runScan(scanArgs, scanIo, scanDeps) : await runScan(scanArgs, scanIo);
+    const scanExitCode = await runScan(scanArgs, scanIo, scanDeps);
+    const withNotices = (result: KtxPublicIngestTargetResult): KtxPublicIngestTargetResult =>
+      notices.length > 0 ? { ...result, notices } : result;
     if (scanExitCode !== 0) {
       deps.onPhaseEnd?.('database-schema', 'failed');
       if (target.queryHistory?.enabled === true) {
@@ -1054,12 +1066,12 @@ async function runIngestTargetSteps(
           capturedOutput: capturedIngestIo ? capturedIngestIo.capturedOutput() : undefined,
         });
         deps.onPhaseEnd?.('query-history', 'failed', detail);
-        return markTargetWithSkippedQueryHistory(target, args, detail);
+        return withNotices(markTargetWithSkippedQueryHistory(target, args, detail));
       }
       deps.onPhaseEnd?.('query-history', 'done');
     }
 
-    return markTargetResult(target, args, 'done');
+    return withNotices(markTargetResult(target, args, 'done'));
   }
 
   const { runKtxIngest } = await import('./ingest.js');

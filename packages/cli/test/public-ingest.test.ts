@@ -1477,6 +1477,34 @@ describe('runKtxPublicIngest', () => {
     expect(io.stdout()).not.toContain('historic-sql');
   });
 
+  it('prints the notices of a scan after the results', async () => {
+    const io = makeIo();
+    const project = deepReadyProject({ warehouse: { driver: 'postgres' } });
+    const runScan = vi.fn(async (_args: unknown, _io: unknown, deps?: { onNotice?: (message: string) => void }) => {
+      deps?.onNotice?.('Rewrite them with `ktx ingest warehouse --stages descriptions,embeddings`.');
+      return 0;
+    });
+
+    await expect(
+      runKtxPublicIngest(
+        {
+          command: 'run',
+          projectDir: '/tmp/project',
+          targetConnectionId: 'warehouse',
+          all: false,
+          json: false,
+          inputMode: 'disabled',
+        },
+        io.io,
+        { loadProject: vi.fn(async () => project), runScan },
+      ),
+    ).resolves.toBe(0);
+
+    expect(io.stdout()).toContain(
+      'Notices:\n  Rewrite them with `ktx ingest warehouse --stages descriptions,embeddings`.\n',
+    );
+  });
+
   it('reports the query-history failure without leaking earlier scan report output', async () => {
     const io = makeIo();
     const project = deepReadyProject({

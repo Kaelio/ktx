@@ -111,6 +111,11 @@ database hasn't changed, so improvements to join detection reach existing
 projects. Descriptions and embeddings are kept. An inferred join that no longer
 passes the checks is removed; joins with `source: manual` are kept.
 
+When a new version writes better descriptions than the ones you have,
+`ktx ingest` says so in a notice after the results. It doesn't rewrite them by
+itself, because that costs one LLM call per table. Run
+`ktx ingest warehouse --stages descriptions,embeddings` when you want them.
+
 `--stages <list>` re-runs a chosen subset on an already-ingested connection. A
 named stage is **force-recomputed** (it bypasses the completed-stage cache),
 while unselected stages are left exactly as they are on disk:
@@ -120,10 +125,11 @@ while unselected stages are left exactly as they are on disk:
 - `ktx ingest --all --stages relationships --no-query-history` — backfill joins
   across every database after enabling `llmProposals`, without re-paying for
   descriptions.
-- `ktx ingest warehouse --stages descriptions` — re-run thin descriptions (for
-  example after raising `KTX_ENRICH_LLM_TIMEOUT_MS`). When nothing the
-  descriptions depend on changed, the per-table resume record means only the
-  tables that previously failed are re-sent to the LLM.
+- `ktx ingest warehouse --stages descriptions` — rewrite the AI descriptions.
+  If some tables failed or have descriptions from an older version, only those
+  are sent to the LLM, for example after raising `KTX_ENRICH_LLM_TIMEOUT_MS` or
+  after an interrupted rewrite. Otherwise all tables are. A table that fails
+  keeps the description it had.
 
 Stage names are validated: an unknown or empty name (`--stages foo`, `--stages
 descriptions,foo`, `--stages ""`) is a hard parse error. Naming all three
@@ -132,8 +138,9 @@ recompute, which is **not** the same as omitting the flag (omitting resumes
 whatever is already done). After a selective run, **ktx** warns
 (`enrichment_stage_stale`) when an unselected stage's inputs no longer match what
 it was last built from — for example, re-running `descriptions` flags
-`embeddings` as stale until you re-run `--stages embeddings`. The warning is
-informational; **ktx** never silently cascades the extra work.
+`embeddings` as stale until you re-run `--stages embeddings`. The warning appears
+under `Notices` after the results and is informational; **ktx** never silently
+cascades the extra work.
 
 ## Examples
 
