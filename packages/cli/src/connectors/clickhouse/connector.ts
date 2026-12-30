@@ -102,7 +102,6 @@ interface ClickHouseColumnRow {
   name: string;
   type: string;
   comment: string;
-  is_in_primary_key: number;
 }
 
 interface ClickHouseDatabaseRow {
@@ -366,7 +365,7 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
     );
     const columns = await this.queryEachRow<ClickHouseColumnRow>(
       `
-      SELECT database, table, name, type, comment, is_in_primary_key
+      SELECT database, table, name, type, comment
       FROM system.columns
       WHERE database IN {databases:Array(String)}
         ${columnTableNameClause}
@@ -565,7 +564,8 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
       normalizedType: this.dialect.mapDataType(column.type),
       dimensionType: this.dialect.mapToDimensionType(column.type),
       nullable: isNullableClickHouseType(column.type),
-      primaryKey: column.is_in_primary_key === 1,
+      // ClickHouse sorts by its primary key and allows repeats, so it doesn't identify a row.
+      primaryKey: false,
       comment: column.comment || null,
     };
   }

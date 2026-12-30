@@ -30,9 +30,9 @@ function fakeClientFactory(): KtxClickHouseClientFactory {
     }
     if (input.query.includes('FROM system.columns')) {
       return result([
-        { table: 'events', name: 'id', type: 'UInt64', comment: 'PK', is_in_primary_key: 1 },
-        { table: 'events', name: 'event_name', type: 'LowCardinality(String)', comment: '', is_in_primary_key: 0 },
-        { table: 'event_summary', name: 'event_name', type: 'String', comment: '', is_in_primary_key: 0 },
+        { table: 'events', name: 'id', type: 'UInt64', comment: 'Sorting key' },
+        { table: 'events', name: 'event_name', type: 'LowCardinality(String)', comment: '' },
+        { table: 'event_summary', name: 'event_name', type: 'String', comment: '' },
       ]);
     }
     if (input.query.includes('SELECT `id`, `event_name` FROM `analytics`.`events` LIMIT 1')) {
@@ -108,7 +108,6 @@ function multiDatabaseClickHouseClientFactory(): KtxClickHouseClientFactory {
           name: 'id',
           type: 'UInt64',
           comment: '',
-          is_in_primary_key: 1,
         },
         {
           database: 'mart',
@@ -116,7 +115,6 @@ function multiDatabaseClickHouseClientFactory(): KtxClickHouseClientFactory {
           name: 'id',
           type: 'UInt64',
           comment: '',
-          is_in_primary_key: 1,
         },
       ]);
     }
@@ -224,8 +222,8 @@ describe('KtxClickHouseScanConnector', () => {
       normalizedType: 'UInt64',
       dimensionType: 'number',
       nullable: false,
-      primaryKey: true,
-      comment: 'PK',
+      primaryKey: false,
+      comment: 'Sorting key',
     });
     expect(snapshot.tables.find((table) => table.name === 'events')?.foreignKeys).toEqual([]);
   });
@@ -275,7 +273,6 @@ describe('KtxClickHouseScanConnector', () => {
                 name: 'id',
                 type: 'UInt64',
                 comment: '',
-                is_in_primary_key: 1,
               },
             ]);
           }
@@ -496,8 +493,8 @@ describe('KtxClickHouseScanConnector', () => {
           normalizedType: 'UInt64',
           dimensionType: 'number',
           nullable: false,
-          primaryKey: true,
-          comment: 'PK',
+          primaryKey: false,
+          comment: 'Sorting key',
         },
         {
           name: 'event_name',
