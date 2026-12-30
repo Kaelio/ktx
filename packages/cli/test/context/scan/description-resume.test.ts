@@ -180,7 +180,7 @@ describe('descriptions stage incremental persistence + resume', () => {
       generateText: vi.fn(async () => 'AI column description'),
       generateObject: vi.fn(async (input: { prompt: string }) => {
         calls += 1;
-        if (input.prompt.includes('orders')) {
+        if (input.prompt.includes('Table: orders')) {
           throw new Error('backend overloaded');
         }
         return { tableDescription: 'AI table description', columns: [] };

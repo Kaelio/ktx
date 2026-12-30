@@ -34,6 +34,7 @@ import type { KtxCompositeRelationshipCandidate } from './relationship-composite
 import type { KtxRelationshipDetectionStopReason } from './relationship-detection-budget.js';
 import type { KtxResolvedRelationshipDiscoveryCandidate } from './relationship-graph-resolver.js';
 import { discoverKtxRelationships } from './relationship-discovery.js';
+import { relatedTablesFinder } from './related-tables.js';
 import type { KtxRelationshipProfileArtifact } from './relationship-profiling.js';
 import type {
   KtxEmbeddingPort,
@@ -247,8 +248,9 @@ function deterministicLlmRuntime(): KtxLlmRuntimePort {
       return `Deterministic description for ${input.prompt.slice(0, 64).trim() || 'data source'}`;
     },
     async generateObject(input) {
-      if (input.prompt.includes('Sample rows:')) {
-        const columns = Array.from(input.prompt.matchAll(/^- ([^\s(]+)/gm), (match) => ({
+      if (input.prompt.includes('Columns with sample values:')) {
+        const [columnLines = ''] = input.prompt.split('\nRelated tables:');
+        const columns = Array.from(columnLines.matchAll(/^- ([^\s(]+)/gm), (match) => ({
           name: match[1] ?? 'column',
           description: `Deterministic description for ${match[1] ?? 'column'}`,
         }));
@@ -421,6 +423,7 @@ async function generateDescriptions(input: {
     }
   };
 
+  const relatedTables = relatedTablesFinder(input.snapshot);
   const limitTable = pLimit(DESCRIPTION_TABLE_CONCURRENCY);
   await Promise.all(
     remaining.map((table, index) =>
@@ -456,6 +459,7 @@ async function generateDescriptions(input: {
                 ...(column.comment ? { rawDescriptions: { db: column.comment } } : {}),
               })),
             },
+            relatedTables: relatedTables(table),
           });
           update = {
             table: tableRef(table),

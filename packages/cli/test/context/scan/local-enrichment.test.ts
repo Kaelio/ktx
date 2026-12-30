@@ -853,7 +853,7 @@ describe('local scan enrichment', () => {
     const generateObject = vi
       .spyOn(providers.llmRuntime, 'generateObject')
       .mockImplementation(async (request) => {
-        if (request.prompt.includes('orders')) {
+        if (request.prompt.includes('Table: orders')) {
           throw new Error('429 rate limited');
         }
         return describe(request);

@@ -5,6 +5,7 @@ import {
   KtxSubprocessDeadlineError,
   runGenerateObjectInSubprocess,
 } from '../../context/llm/subprocess-generate-object.js';
+import type { KtxRelatedTables } from './related-tables.js';
 import type {
   KtxColumnSampleInput,
   KtxColumnSampleResult,
@@ -128,6 +129,7 @@ export interface KtxGenerateBatchedTableDescriptionsInput {
     rawDescriptions?: Record<string, string>;
     columns: Array<KtxDescriptionColumn & { type?: string; comment?: string | null }>;
   };
+  relatedTables: KtxRelatedTables;
 }
 
 export interface KtxBatchedTableDescriptionsResult {
@@ -316,43 +318,65 @@ function sampleValuesByColumn(
   return values;
 }
 
+const MAX_PROMPT_VALUES = 6;
+const MAX_PROMPT_VALUE_CHARS = 240;
+
+/** Distinct values within one length budget, so long texts leave room for fewer of them. */
+function promptValues(values: readonly unknown[]): string {
+  const shown = new Set<string>();
+  let remaining = MAX_PROMPT_VALUE_CHARS;
+  for (const value of values) {
+    const text =
+      typeof value === 'object' && !(value instanceof Date)
+        ? JSON.stringify(value, (_key, nested) => (typeof nested === 'bigint' ? String(nested) : nested))
+        : String(value);
+    if (text === '' || shown.has(text)) {
+      continue;
+    }
+    if (shown.size === MAX_PROMPT_VALUES || (shown.size > 0 && text.length > remaining)) {
+      break;
+    }
+    shown.add(text.length > remaining ? `${text.slice(0, remaining)}...` : text);
+    remaining -= text.length;
+  }
+  return [...shown].join(', ');
+}
+
 function batchedPrompt(input: {
   table: KtxGenerateBatchedTableDescriptionsInput['table'];
-  sampleData: KtxTableSampleResult | null;
+  relatedTables: KtxRelatedTables;
+  sampleValues: Map<string, unknown[]>;
   dataSourceType: string;
   tableMaxWords: number;
   columnMaxWords: number;
 }): KtxDescriptionPrompt {
-  const columnLines = input.table.columns
-    .map((column) => {
-      const typePart = column.type ? ` (${column.type})` : '';
-      const commentPart = column.rawDescriptions?.db ? ` - ${column.rawDescriptions.db}` : '';
-      return `- ${column.name}${typePart}${commentPart}`;
-    })
-    .join('\n');
-  const sampleLines =
-    input.sampleData && input.sampleData.rows.length > 0
-      ? input.sampleData.rows
-          .slice(0, 5)
-          .map((row) =>
-            input.sampleData!.headers.map((header, index) => `${header}=${String(row[index] ?? '')}`).join(', '),
-          )
-          .join('\n')
-      : 'unavailable';
+  const columnLines = input.table.columns.map((column) => {
+    const typePart = column.type ? ` (${column.type})` : '';
+    const commentPart = column.rawDescriptions?.db ? ` - ${column.rawDescriptions.db}` : '';
+    const values = promptValues(input.sampleValues.get(column.name) ?? []);
+    return `- ${column.name}${typePart}${commentPart}${values ? `: ${values}` : ''}`;
+  });
+  const tableComment = input.table.rawDescriptions?.db;
+  const { related, others } = input.relatedTables;
   return {
     system: [
       'Analyze one database table and return structured JSON matching the supplied schema.',
       `The table description must be ${input.tableMaxWords} words or less.`,
       `Each column description must be ${input.columnMaxWords} words or less.`,
       'Describe business meaning directly. Do not repeat table or column names as filler.',
+      'Work out what abbreviated names stand for from the values, the other columns and the related tables.',
+      'Include the unit and the meaning of codes when the name or the values show them, and leave them out when you would have to guess. For a column that you cannot identify, write that its meaning is unclear.',
     ].join('\n'),
     user: [
-      `Table: ${input.table.name}`,
+      `Table: ${input.table.name}${tableComment ? ` - ${tableComment}` : ''}`,
       `Data source type: ${input.dataSourceType}`,
-      'Columns:',
-      columnLines,
-      'Sample rows:',
-      sampleLines,
+      'Columns with sample values:',
+      ...columnLines,
+      ...(input.sampleValues.size === 0 ? ['Sample values: unavailable'] : []),
+      ...(related.length > 0
+        ? ['Related tables:', ...related.map((table) => `- ${table.name} (${table.columns.join(', ')})`)]
+        : []),
+      ...(others.length > 0 ? [`Other tables: ${others.join(', ')}`] : []),
     ].join('\n'),
   };
 }
@@ -784,7 +808,8 @@ export class KtxDescriptionGenerator {
     try {
       const prompt = batchedPrompt({
         table: input.table,
-        sampleData,
+        relatedTables: input.relatedTables,
+        sampleValues,
         dataSourceType: input.dataSourceType,
         tableMaxWords: this.settings.tableMaxWords,
         columnMaxWords: this.settings.columnMaxWords,
