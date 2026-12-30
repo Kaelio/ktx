@@ -386,18 +386,11 @@ class SqlGenerator:
             parts.append(f"  JOIN {join_ref} ON {on}")
             joined_sources.add(next_source)
 
-        # WHERE filters — only push down filters whose sources are within this CTE
         if plan.where_filters:
-            relevant_where = []
-            for f in plan.where_filters:
-                filter_sources = self._parser.extract_source_refs(f)
-                if not filter_sources or filter_sources <= joined_sources:
-                    relevant_where.append(f)
-            if relevant_where:
-                where_clauses = [
-                    self._qualify_filter(f, sources, plan) for f in relevant_where
-                ]
-                parts.append("  WHERE " + self._and_join(where_clauses))
+            where_clauses = [
+                self._qualify_filter(f, sources, plan) for f in plan.where_filters
+            ]
+            parts.append("  WHERE " + self._and_join(where_clauses))
 
         # GROUP BY dimension keys
         if dim_keys:
@@ -1195,25 +1188,10 @@ class SqlGenerator:
                 if path is not None:
                     target_sources.add(ds)
 
-        known_sources = set(target_sources)
-        known_sources.add(group.source_name)
         for filter_expr in plan.where_filters:
-            filter_sources = self._parser.extract_source_refs(filter_expr)
-            if not filter_sources or filter_sources & known_sources:
-                for fs in filter_sources:
-                    if fs == group.source_name:
-                        target_sources.add(fs)
-                        continue
-                    path = self._find_join_path_steps(group.source_name, fs, safe_adj)
-                    if path is not None:
-                        target_sources.add(fs)
-                        known_sources.add(fs)
-            elif all(
-                self._find_join_path_steps(group.source_name, fs, safe_adj)
-                for fs in filter_sources
-            ):
-                # Only this filter needs these tables; without them it is dropped.
-                target_sources |= filter_sources
+            target_sources |= self._parser.extract_source_refs(filter_expr)
+
+        known_sources = target_sources | {group.source_name}
 
         # Include sources from measure-level filters
         for m in group.measures:

@@ -56,8 +56,12 @@ SOURCES = {
 }
 
 
-def _run(measures, dimensions=()):
-    query = {"measures": measures, "dimensions": list(dimensions)}
+def _run(measures, dimensions=(), filters=()):
+    query = {
+        "measures": measures,
+        "dimensions": list(dimensions),
+        "filters": list(filters),
+    }
     sql = make_engine(SOURCES, dialect="sqlite").query(query).sql
     db = sqlite3.connect(":memory:")
     db.executescript(
@@ -128,3 +132,10 @@ def test_joins_a_source_that_has_one_row_per_key(on):
     }
     query = {"measures": ["count(customers.id)", "avg(scores.score)"]}
     assert "JOIN" in make_engine(sources).query(query).sql
+
+
+def test_filter_has_to_reach_every_measure():
+    measures = ["orders.revenue", "invoices.billed", "items.large"]
+    with pytest.raises(ValueError, match="can't be applied to revenue, billed,"):
+        _run(measures, filters=[HW])
+    assert _run(measures, filters=["orders.amount > 900"]) == [(1000, 1100, 6)]

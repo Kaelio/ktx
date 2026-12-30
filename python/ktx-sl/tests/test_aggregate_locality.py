@@ -302,26 +302,6 @@ class TestFanOutWithFilters:
         assert "WHERE" in outer_query.upper()
         assert "10000" in outer_query
 
-    def test_source_specific_where_filter_in_chasm_stays_in_relevant_cte(self):
-        planner, gen, sources = _make_engine(_build_chasm_sources())
-        query = SemanticQuery(
-            measures=["sum(orders.amount)", "count(tickets.id)"],
-            dimensions=["customers.segment"],
-            filters=["tickets.priority = 'high'"],
-        )
-        plan = planner.plan(query)
-        sql = gen.generate(plan, sources)
-
-        orders_cte_start = sql.index("orders_agg AS")
-        tickets_cte_start = sql.index("tickets_agg AS")
-        orders_cte = sql[orders_cte_start:tickets_cte_start]
-        filter_index = sql.index("tickets.priority = 'high'")
-
-        assert "tickets.priority = 'high'" not in orders_cte
-        assert filter_index > tickets_cte_start
-        assert sql.count("tickets.priority = 'high'") == 1
-        sqlglot.parse(sql)
-
     @pytest.mark.parametrize("dimensions", [[], ["customers.segment"]])
     @pytest.mark.parametrize(
         "condition",
@@ -343,17 +323,29 @@ class TestFanOutWithFilters:
         sqlglot.parse(sql)
 
     @pytest.mark.parametrize("dimensions", [[], ["customers.segment"]])
-    def test_filter_on_two_facts_is_rejected(self, dimensions):
-        planner, gen, sources = _make_engine(_build_chasm_sources())
+    @pytest.mark.parametrize(
+        "condition, unfiltered",
+        [
+            ("tickets.priority = 'high'", "sum_orders_amount"),
+            ("orders.amount > 100", "count_tickets_id"),
+            (
+                "orders.amount > 100 OR tickets.priority = 'high'",
+                "count_tickets_id",
+            ),
+        ],
+    )
+    def test_filter_that_misses_a_fact_is_rejected(
+        self, dimensions, condition, unfiltered
+    ):
+        planner, _, _ = _make_engine(_build_chasm_sources())
         query = SemanticQuery(
             measures=["sum(orders.amount)", "count(tickets.id)"],
             dimensions=dimensions,
-            filters=["orders.amount > 100 OR tickets.priority = 'high'"],
+            filters=[condition],
         )
-        plan = planner.plan(query)
 
-        with pytest.raises(ValueError, match="cannot safely reach 'tickets'"):
-            gen.generate(plan, sources)
+        with pytest.raises(ValueError, match=f"can't be applied to {unfiltered},"):
+            planner.plan(query)
 
     def test_locality_order_by_dimension_uses_output_alias(self):
         planner, gen, sources = _make_engine(_build_chasm_sources())
@@ -1469,7 +1461,7 @@ class TestFilterUnreachableInLocality:
             dimensions=["hub.segment"],
             filters=["details.tag = 'important'"],
         )
-        with pytest.raises(ValueError, match="not reachable via many_to_one"):
+        with pytest.raises(ValueError, match="can't be applied to"):
             planner.plan(query)
 
     def test_filter_on_reachable_source_works(self):

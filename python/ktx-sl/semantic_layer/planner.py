@@ -146,13 +146,15 @@ class QueryPlanner:
             for e in tree.edges
         ]
 
-        # 8. Detect fanout / chasm trap
-        has_fan_out, measure_groups, fan_out_desc, locality_descs = (
-            self._detect_fan_out(measures, dimensions, tree, filters=query.filters)
-        )
-
-        # 9. Classify filters
+        # 8. Classify filters
         where_filters, having_filters = self._classify_filters(query.filters, measures)
+
+        # 9. Detect fanout / chasm trap
+        has_fan_out, measure_groups, fan_out_desc, locality_descs = (
+            self._detect_fan_out(
+                measures, dimensions, tree, where_filters, having_filters
+            )
+        )
 
         # 10. Compute anchor grain
         dim_sources = set()
@@ -1097,7 +1099,8 @@ class QueryPlanner:
         measures: list[ResolvedMeasure],
         dimensions: list[QueryDimension],
         tree,
-        filters: list[str] | None = None,
+        where_filters: list[str],
+        having_filters: list[str],
     ) -> tuple[bool, list[MeasureGroup], str, list[str]]:
         """
         Detect fanout and chasm traps. Group measures by source.
@@ -1148,9 +1151,8 @@ class QueryPlanner:
             dim_sources.update(refs)
 
         # Collect filter sources
-        filter_sources: set[str] = set()
-        for f in filters or []:
-            filter_sources.update(self.parser.extract_source_refs(f))
+        row_filter_sources = self._referenced_sources(where_filters)
+        filter_sources = row_filter_sources | self._referenced_sources(having_filters)
 
         if len(groups) <= 1:
             # Single measure group: check the path FROM measure source TO dimension sources.
@@ -1224,31 +1226,28 @@ class QueryPlanner:
             return False, [], "No fanout", []
 
         # True chasm trap — independent measure sources that can't be safely merged.
-        # Before building groups, validate that all filter sources are reachable
-        # from at least one measure source without traversing one_to_many edges.
-        # If not, the filter would be silently dropped during CTE generation.
-        for filter_src in filter_sources - dim_sources:
-            reachable_from_any = False
-            for source_name in merged_groups:
-                if filter_src == source_name:
-                    reachable_from_any = True
-                    break
-                filter_actual = self.graph.alias_map.get(filter_src, filter_src)
-                source_actual = self.graph.alias_map.get(source_name, source_name)
-                if filter_actual == source_actual:
-                    reachable_from_any = True
-                    break
-                path = self.graph.find_path(source_name, filter_src)
-                if path and not path.has_one_to_many:
-                    reachable_from_any = True
-                    break
-            if not reachable_from_any:
-                raise ValueError(
-                    f"Filter on '{filter_src}' is not reachable via many_to_one/one_to_one "
-                    f"edges from any measure source ({', '.join(merged_groups.keys())}). "
-                    f"The filter would be silently dropped in aggregate locality mode. "
-                    f"Consider moving the filter condition into a SQL source or removing it."
-                )
+        # A row filter has to reach every group; each one is aggregated on its own.
+        for filter_src in sorted(filter_sources - dim_sources):
+            missed = [
+                name
+                for name in merged_groups
+                if not self._joins_without_repeats(name, filter_src)
+            ]
+            if not missed or (
+                filter_src not in row_filter_sources
+                and len(missed) < len(merged_groups)
+            ):
+                continue
+            unfiltered = ", ".join(
+                m.name for name in missed for m in merged_groups[name]
+            )
+            raise ValueError(
+                f"Filter on '{filter_src}' can't be applied to {unfiltered}, "
+                f"because {' and '.join(missed)} can't be joined to it without "
+                f"repeating rows. Query those measures separately, or put the "
+                f"condition inside the measures it is meant for, such as "
+                f"sum(case when <condition> then <column> end)."
+            )
 
         measure_groups = []
         locality_descs = []
@@ -1266,6 +1265,22 @@ class QueryPlanner:
             f"Chasm trap: {len(merged_groups)} independent measure sources ({', '.join(merged_groups.keys())})",
             locality_descs,
         )
+
+    def _referenced_sources(self, expressions: list[str]) -> set[str]:
+        return {
+            source
+            for expression in expressions
+            for source in self.parser.extract_source_refs(expression)
+        }
+
+    def _joins_without_repeats(self, source_name: str, other: str) -> bool:
+        """Whether joining `other` keeps one row per row of `source_name`."""
+        if self.graph.alias_map.get(other, other) == self.graph.alias_map.get(
+            source_name, source_name
+        ):
+            return True
+        path = self.graph.find_path(source_name, other)
+        return path is not None and not path.has_one_to_many
 
     def _reject_filter_fan_out(
         self, source_name: str, filter_sources: set[str]
