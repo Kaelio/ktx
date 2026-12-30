@@ -26,6 +26,7 @@ from semantic_layer.models import (
 )
 from semantic_layer.parser import (
     ExpressionParser,
+    aggregate_key,
     outermost_aggregates,
     parse_predicate,
     quote_name,
@@ -107,6 +108,10 @@ class QueryPlanner:
         # 3b. Validate column references exist
         self._validate_column_refs(measures, dimensions, query.filters)
 
+        # 3c. Classify filters
+        where_filters, having_filters = self._classify_filters(query.filters, measures)
+        filter_measures = self._filter_measures(having_filters, measures)
+
         # 4. Collect all referenced sources
         source_refs: set[str] = set()
         for m in measures:
@@ -146,17 +151,12 @@ class QueryPlanner:
             for e in tree.edges
         ]
 
-        # 8. Classify filters
-        where_filters, having_filters = self._classify_filters(query.filters, measures)
-
-        # 9. Detect fanout / chasm trap
+        # 8. Detect fanout / chasm trap
         has_fan_out, measure_groups, fan_out_desc, locality_descs = (
-            self._detect_fan_out(
-                measures, dimensions, tree, where_filters, having_filters
-            )
+            self._detect_fan_out(measures + filter_measures, dimensions, where_filters)
         )
 
-        # 10. Compute anchor grain
+        # 9. Compute anchor grain
         dim_sources = set()
         for d in dimensions:
             refs = self.parser.extract_source_refs(d.field)
@@ -165,13 +165,13 @@ class QueryPlanner:
         for d in dimensions:
             anchor_grain.append(d.field)
 
-        # 11. Build resolved columns
+        # 10. Build resolved columns
         columns = self._build_columns(measures, dimensions)
 
-        # 12. Build join path descriptions
+        # 11. Build join path descriptions
         join_paths = [f"{j.on} ({j.relationship})" for j in joins]
 
-        # 13. Resolve order_by
+        # 12. Resolve order_by
         order_by_clauses = []
         for ob in query.order_by:
             if isinstance(ob, dict):
@@ -195,6 +195,7 @@ class QueryPlanner:
             having_filters=having_filters,
             columns=columns,
             measures=measures,
+            filter_measures=filter_measures,
             dimensions=dimensions,
             order_by=order_by_clauses,
             limit=query.limit,
@@ -330,6 +331,70 @@ class QueryPlanner:
                 if ref and ref not in refs and ".".join(ref) not in requested_refs:
                     refs.append(ref)
         return [f"{quote_name(source, self.dialect)}.{name}" for source, name in refs]
+
+    def _filter_measures(
+        self, having_filters: list[str], measures: list[ResolvedMeasure]
+    ) -> list[ResolvedMeasure]:
+        """The aggregates that filters write out and no measure provides.
+
+        A measure with a filter of its own is not the aggregate it is built from:
+        `sum(orders.amount)` is not the sum of the paid orders.
+        """
+        base = [m for m in measures if not m.is_derived]
+        keys = [
+            aggregate_key(parse_predicate(m.expr, self.dialect), self.dialect)
+            for m in base
+        ]
+        known = {key for key, m in zip(keys, base) if m.filter is None}
+        taken = {m.name for m in measures}
+        result: list[ResolvedMeasure] = []
+        for f in having_filters:
+            for call in outermost_aggregates(parse_predicate(f, self.dialect)):
+                key = aggregate_key(call, self.dialect)
+                in_subquery = call.parent_select and call.parent_select.parent
+                if key in known or in_subquery:
+                    continue
+                known.add(key)
+                expr = call.sql(dialect=self.dialect)
+                same = {m.source_name for k, m in zip(keys, base) if k == key}
+                name, number = "ktx_filter", 1
+                while name in taken:
+                    number += 1
+                    name = f"ktx_filter_{number}"
+                taken.add(name)
+                measure = ResolvedMeasure(
+                    name=name, expr=expr, original_expr=expr, source_name=""
+                )
+                measure.source_name = self._filter_measure_source(
+                    measure, same or {m.source_name for m in base}
+                )
+                result.append(measure)
+        return result
+
+    def _filter_measure_source(
+        self, measure: ResolvedMeasure, measure_sources: set[str]
+    ) -> str:
+        """The source to aggregate at, given the sources of the query's measures."""
+        refs = self.parser.extract_source_refs(measure.expr)
+        if not refs:
+            groups = self._merge_safe_measure_groups(
+                {name: [] for name in sorted(measure_sources)}
+            )
+            if len(groups) != 1:
+                self._raise_sourceless_measure_error(measure.expr, measure_sources)
+            return next(iter(groups))
+        candidates = sorted(refs)
+        # A maximum can be read from joined rows; a sum would count some twice.
+        if len(measure_sources) == 1 and not self._repeatable_aggregates(measure):
+            candidates = [*measure_sources, *candidates]
+        return next(
+            (
+                name
+                for name in candidates
+                if all(self._joins_without_repeats(name, ref) for ref in refs)
+            ),
+            candidates[0],
+        )
 
     def _has_column(self, source_name: str, name: str) -> bool:
         source = self.sources[self.graph.alias_map.get(source_name, source_name)]
@@ -1098,9 +1163,7 @@ class QueryPlanner:
         self,
         measures: list[ResolvedMeasure],
         dimensions: list[QueryDimension],
-        tree,
         where_filters: list[str],
-        having_filters: list[str],
     ) -> tuple[bool, list[MeasureGroup], str, list[str]]:
         """
         Detect fanout and chasm traps. Group measures by source.
@@ -1151,8 +1214,9 @@ class QueryPlanner:
             dim_sources.update(refs)
 
         # Collect filter sources
-        row_filter_sources = self._referenced_sources(where_filters)
-        filter_sources = row_filter_sources | self._referenced_sources(having_filters)
+        filter_sources: set[str] = set()
+        for f in where_filters:
+            filter_sources.update(self.parser.extract_source_refs(f))
 
         if len(groups) <= 1:
             # Single measure group: check the path FROM measure source TO dimension sources.
@@ -1233,13 +1297,12 @@ class QueryPlanner:
                 for name in merged_groups
                 if not self._joins_without_repeats(name, filter_src)
             ]
-            if not missed or (
-                filter_src not in row_filter_sources
-                and len(missed) < len(merged_groups)
-            ):
+            if not missed:
                 continue
             unfiltered = ", ".join(
-                m.name for name in missed for m in merged_groups[name]
+                m.original_expr or m.name
+                for name in missed
+                for m in merged_groups[name]
             )
             raise ValueError(
                 f"Filter on '{filter_src}' can't be applied to {unfiltered}, "
@@ -1265,13 +1328,6 @@ class QueryPlanner:
             f"Chasm trap: {len(merged_groups)} independent measure sources ({', '.join(merged_groups.keys())})",
             locality_descs,
         )
-
-    def _referenced_sources(self, expressions: list[str]) -> set[str]:
-        return {
-            source
-            for expression in expressions
-            for source in self.parser.extract_source_refs(expression)
-        }
 
     def _joins_without_repeats(self, source_name: str, other: str) -> bool:
         """Whether joining `other` keeps one row per row of `source_name`."""
@@ -1317,21 +1373,23 @@ class QueryPlanner:
             for sources in self._repeatable_aggregates(m):
                 for ref, joined_by in joined:
                     if all(self._repeats_rows(source, ref) for source in sources):
+                        name = m.original_expr or m.name
+                        joined_name = joined_by.original_expr or joined_by.name
                         repeated = ", ".join(sorted(sources))
                         cause = (
                             f"it joins '{ref}'"
                             if joined_by is m
-                            else f"'{joined_by.name}' joins '{ref}'"
+                            else f"'{joined_name}' joins '{ref}'"
                         )
                         advice = (
                             f"Use count(distinct ...) to count rows, or move the "
                             f"condition on '{ref}' into a column of a `sql:` source "
                             f"with one row per row of '{repeated}'."
                             if joined_by is m
-                            else f"Query '{m.name}' and '{joined_by.name}' separately."
+                            else f"Query '{name}' and '{joined_name}' separately."
                         )
                         raise ValueError(
-                            f"Measure '{m.name}' would be wrong: {cause}, which repeats "
+                            f"Measure '{name}' would be wrong: {cause}, which repeats "
                             f"rows of '{repeated}' (fanout). {advice}"
                         )
 
