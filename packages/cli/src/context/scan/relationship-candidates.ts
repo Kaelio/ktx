@@ -256,10 +256,15 @@ function parentTableNameAliases(table: KtxEnrichedTable): Set<string> {
   return aliases;
 }
 
+/** One column of a multi-column primary key can repeat and can reference another table. */
+export function isWholePrimaryKey(table: KtxEnrichedTable, column: KtxEnrichedColumn): boolean {
+  return column.primaryKey && table.columns.every((other) => other === column || !other.primaryKey);
+}
+
 function targetKeyScore(table: KtxEnrichedTable, column: KtxEnrichedColumn): number {
   const columnName = normalizedColumnName(column).normalized;
   const tableKeyBases = parentTableNameAliases(table);
-  if (column.primaryKey) {
+  if (isWholePrimaryKey(table, column)) {
     return 1;
   }
   if (columnName === 'id') {
@@ -555,7 +560,7 @@ function generateKtxEmbeddingRelationshipCandidates(
 
   for (const fromTable of tables) {
     for (const fromColumn of fromTable.columns) {
-      if (fromColumn.primaryKey || !hasUsableEmbedding(fromColumn)) {
+      if (isWholePrimaryKey(fromTable, fromColumn) || !hasUsableEmbedding(fromColumn)) {
         continue;
       }
 
@@ -630,7 +635,7 @@ export function generateKtxRelationshipDiscoveryCandidates(
 
   for (const fromTable of tables) {
     for (const fromColumn of fromTable.columns) {
-      if (fromColumn.primaryKey) {
+      if (isWholePrimaryKey(fromTable, fromColumn)) {
         continue;
       }
       const sourceReference = sourceColumnReference(fromColumn);

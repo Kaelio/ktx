@@ -897,4 +897,22 @@ describe('relationship discovery candidates', () => {
       expect.arrayContaining(['foreign_key_suffix', 'normalized_table_name', 'target_key_like', 'llm_proposal']),
     );
   });
+
+  it('lets a column of a composite primary key reference another table, but not be referenced as a key', () => {
+    const orders = table('orders', 'orders', [column('orders', 'orders-id', 'id', { primaryKey: true })]);
+    const lines = table('order_lines', 'order_lines', [
+      column('order_lines', 'lines-order-id', 'order_id', { primaryKey: true }),
+      column('order_lines', 'lines-line', 'line', { primaryKey: true }),
+    ]);
+    const refunds = table('refunds', 'refunds', [
+      column('refunds', 'refunds-id', 'id', { primaryKey: true }),
+      column('refunds', 'refunds-order-id', 'order_id'),
+    ]);
+
+    const joins = generateKtxRelationshipDiscoveryCandidates(schema([orders, lines, refunds])).map(
+      ({ from, to }) => `${from.table.name}.${from.columns} -> ${to.table.name}.${to.columns}`,
+    );
+
+    expect(joins).toEqual(['order_lines.order_id -> orders.id', 'refunds.order_id -> orders.id']);
+  });
 });
