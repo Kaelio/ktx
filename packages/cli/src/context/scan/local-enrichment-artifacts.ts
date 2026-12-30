@@ -6,6 +6,7 @@ import type { KtxScanRelationshipConfig } from '../project/config.js';
 import type { KtxLocalProject } from '../../context/project/project.js';
 import { isSlYamlPath } from '../../context/sl/source-files.js';
 import { deriveFederatedConnection } from '../connections/federation.js';
+import { groupForeignKeyColumns } from './foreign-keys.js';
 import { tableRefKey } from './table-ref.js';
 import type { KtxLocalScanEnrichmentResult } from './local-enrichment.js';
 import {
@@ -141,12 +142,12 @@ function snapshotTablesToManifestData(
 function formalJoins(snapshot: KtxSchemaSnapshot): LiveDatabaseManifestJoinData[] {
   const joins: LiveDatabaseManifestJoinData[] = [];
   for (const table of snapshot.tables) {
-    for (const foreignKey of table.foreignKeys) {
+    for (const foreignKey of groupForeignKeyColumns(table.foreignKeys)) {
       joins.push({
         fromTable: table.name,
-        fromColumns: [foreignKey.fromColumn],
+        fromColumns: foreignKey.fromColumns,
         toTable: foreignKey.toTable,
-        toColumns: [foreignKey.toColumn],
+        toColumns: foreignKey.toColumns,
         relationship: 'many_to_one',
         source: 'formal',
       });

@@ -782,6 +782,67 @@ describe('production relationship discovery', () => {
     executor.close();
   });
 
+  it('joins on every column of a declared multi-column key, not on parts of it', async () => {
+    const executor = new InMemorySqliteExecutor();
+    // One revision per shipment, so shipment_id alone also looks like a key.
+    executor.db.exec(`
+      CREATE TABLE shipments (shipment_id INTEGER, revision INTEGER, PRIMARY KEY (shipment_id, revision));
+      CREATE TABLE scans (id INTEGER PRIMARY KEY, shipment_id INTEGER, revision INTEGER);
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50)
+        INSERT INTO shipments SELECT i, i % 7 FROM n;
+      INSERT INTO scans SELECT rowid, shipment_id, revision FROM shipments;
+      INSERT INTO scans SELECT rowid + 50, shipment_id, revision FROM shipments;
+    `);
+    const column = (name: string, primaryKey: boolean) => ({
+      name,
+      nativeType: 'INTEGER',
+      normalizedType: 'integer',
+      dimensionType: 'number' as const,
+      nullable: false,
+      primaryKey,
+      comment: null,
+    });
+    const table = { catalog: null, db: null, kind: 'table' as const, comment: null };
+    const foreignKey = { toCatalog: null, toDb: null, toTable: 'shipments', constraintName: 'scans_shipment_fkey' };
+    const result = await discoverKtxRelationships({
+      connectionId: 'warehouse',
+      dialect: getSqlDialectForDriver('sqlite'),
+      connector: connector(executor),
+      schema: snapshotToKtxEnrichedSchema({
+        ...snapshot(),
+        tables: [
+          {
+            ...table,
+            name: 'shipments',
+            estimatedRows: 50,
+            columns: [column('shipment_id', true), column('revision', true)],
+            foreignKeys: [],
+          },
+          {
+            ...table,
+            name: 'scans',
+            estimatedRows: 100,
+            columns: [column('id', true), column('shipment_id', false), column('revision', false)],
+            foreignKeys: [
+              { ...foreignKey, fromColumn: 'revision', toColumn: 'revision' },
+              { ...foreignKey, fromColumn: 'shipment_id', toColumn: 'shipment_id' },
+            ],
+          },
+        ],
+      }),
+      context: { runId: 'declared-composite' },
+      settings: relationshipSettings(),
+    });
+    executor.close();
+
+    const betweenTables = result.relationshipUpdate.accepted.filter(
+      ({ from, to }) => from.table.name === 'scans' && to.table.name === 'shipments',
+    );
+    expect(betweenTables.map(({ source, from, to }) => [source, from.columns, to.columns])).toEqual([
+      ['formal', ['revision', 'shipment_id'], ['revision', 'shipment_id']],
+    ]);
+  });
+
   it('accepts SQL-validated composite relationships in production relationship-discovery detection', async () => {
     const fixtureRoot = new URL(
       '../../fixtures/relationship-benchmarks/composite_keys_no_declared_constraints',

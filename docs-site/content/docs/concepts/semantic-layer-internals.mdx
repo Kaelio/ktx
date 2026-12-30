@@ -167,7 +167,7 @@ inference. Each input contributes a different kind of authority.
 | Evidence | What it contributes |
 |----------|---------------------|
 | Declared primary keys | Initial row grain |
-| Declared foreign keys | Formal join candidates |
+| Declared foreign keys | Formal join candidates, one per key, comparing all of its columns |
 | Inferred relationships | Edges when the warehouse lacks constraints, including keys whose formatting differs between tables |
 | dbt, MetricFlow, and LookML imports | Existing metrics, dimensions, explores, and joins |
 | Query history | Real join and filter patterns from analyst SQL |

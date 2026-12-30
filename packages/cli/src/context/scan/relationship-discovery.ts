@@ -102,15 +102,6 @@ function relationshipId(input: Pick<KtxEnrichedRelationship, 'from' | 'to'>): st
   return `${input.from.tableId}:(${input.from.columnIds.join(',')})->${input.to.tableId}:(${input.to.columnIds.join(',')})`;
 }
 
-function nonFormalAcceptedRelationships(input: {
-  formalIds: ReadonlySet<string>;
-  resolvedRelationships: readonly KtxResolvedRelationshipDiscoveryCandidate[];
-}): KtxEnrichedRelationship[] {
-  return input.resolvedRelationships
-    .filter((candidate) => candidate.status === 'accepted' && !input.formalIds.has(candidate.id))
-    .map(relationshipFromResolved);
-}
-
 function relationshipSummary(
   resolvedRelationships: readonly KtxResolvedRelationshipDiscoveryCandidate[],
 ): KtxScanRelationshipSummary {
@@ -290,7 +281,7 @@ export async function discoverKtxRelationships(
   const candidates = mergeKtxRelationshipDiscoveryCandidates([
     ...deterministicCandidates,
     ...llmProposalResult.candidates,
-  ]).filter((candidate) => !formalMetadata.acceptedIds.has(candidate.id));
+  ]).filter((candidate) => !formalMetadata.isDeclared(candidate));
   warnings.push(...llmProposalResult.warnings);
   const validated = await validateKtxRelationshipDiscoveryCandidates({
     connectionId: input.connectionId,
@@ -320,7 +311,7 @@ export async function discoverKtxRelationships(
       validationRequiredForManifest: input.settings.validationRequiredForManifest,
     },
   });
-  const compositeRelationships = await detectCompositeRelationships({
+  const detectedComposites = await detectCompositeRelationships({
     connectionId: input.connectionId,
     dialect: input.dialect,
     schema: input.schema,
@@ -331,6 +322,7 @@ export async function discoverKtxRelationships(
     budget,
     ...(input.progress ? { progress: input.progress } : {}),
   });
+  const compositeRelationships = detectedComposites.filter((candidate) => !formalMetadata.isDeclared(candidate));
   const joinStopReason = budget.stopReason();
   if (executor && input.dialect) {
     // Last, so that a scan short on time finds joins first.
@@ -346,10 +338,9 @@ export async function discoverKtxRelationships(
     });
     warnings.push(...valueWarnings);
   }
-  const inferredAccepted = nonFormalAcceptedRelationships({
-    formalIds: formalMetadata.acceptedIds,
-    resolvedRelationships: graph.relationships,
-  });
+  const inferredAccepted = graph.relationships
+    .filter((candidate) => candidate.status === 'accepted')
+    .map(relationshipFromResolved);
   const compositeAccepted = compositeRelationships
     .filter((candidate) => candidate.status === 'accepted')
     .map(relationshipFromComposite);

@@ -177,15 +177,24 @@ export function buildTableRef(name: string, catalog: string | null, db: string |
   return parts.join('.');
 }
 
+const COLUMN_EQUALITY = /^[\w."`]+\s*=\s*[\w."`]+$/u;
+
+/** The columns a join compares. Order only stops mattering when all conditions are column equalities joined by AND. */
+function comparedColumns(on: string): string {
+  const columns = joinConditionColumns(on);
+  const terms = columns.split(/\s+AND\s+/iu);
+  return terms.every((term) => COLUMN_EQUALITY.test(term)) ? terms.sort().join(' AND ') : columns;
+}
+
 function addJoinOnce(
   joinsByTable: Map<string, LiveDatabaseManifestJoinEntry[]>,
   tableName: string,
   join: LiveDatabaseManifestJoinEntry,
 ): void {
   const joins = joinsByTable.get(tableName) ?? [];
-  const columns = joinConditionColumns(join.on);
+  const columns = comparedColumns(join.on);
   const existing = joins.findIndex(
-    (candidate) => candidate.to === join.to && joinConditionColumns(candidate.on) === columns,
+    (candidate) => candidate.to === join.to && comparedColumns(candidate.on) === columns,
   );
   if (existing === -1) {
     joins.push(join);

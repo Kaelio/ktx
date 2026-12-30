@@ -179,6 +179,44 @@ describe('KtxSqliteScanConnector', () => {
     ]);
   });
 
+  it('names multi-column foreign keys and resolves keys declared without parent columns', async () => {
+    const keysDbPath = join(tempDir, 'keys.db');
+    const keysDb = new Database(keysDbPath);
+    keysDb.exec(`
+      CREATE TABLE lines (line_no INTEGER, shipment_id INTEGER, PRIMARY KEY (shipment_id, line_no));
+      CREATE TABLE scans (
+        id INTEGER PRIMARY KEY,
+        s INTEGER,
+        l INTEGER,
+        previous INTEGER REFERENCES scans,
+        missing INTEGER REFERENCES nowhere,
+        FOREIGN KEY (s, l) REFERENCES lines
+      );
+    `);
+    keysDb.close();
+    const connector = new KtxSqliteScanConnector({
+      connectionId: 'warehouse',
+      connection: { driver: 'sqlite', path: keysDbPath },
+    });
+
+    const snapshot = await connector.introspect({ connectionId: 'warehouse', driver: 'sqlite' }, { runId: 'scan-run-1' });
+
+    const foreignKeys = snapshot.tables.find((table) => table.name === 'scans')?.foreignKeys ?? [];
+    const key = (fromColumn: string, toTable: string, toColumn: string, constraintName: string | null) => ({
+      fromColumn,
+      toCatalog: null,
+      toDb: null,
+      toTable,
+      toColumn,
+      constraintName,
+    });
+    expect(foreignKeys).toEqual([
+      key('s', 'lines', 'shipment_id', 'foreign_key_0'),
+      key('l', 'lines', 'line_no', 'foreign_key_0'),
+      key('previous', 'scans', 'id', null),
+    ]);
+  });
+
   it('skips an object that fails introspection and ingests the rest with one recoverable warning', async () => {
     const brokenDbPath = join(tempDir, 'broken.db');
     const brokenDb = new Database(brokenDbPath);
