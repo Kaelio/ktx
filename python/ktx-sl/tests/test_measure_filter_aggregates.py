@@ -117,3 +117,16 @@ def test_filtered_distinct_aggregate_runs(expr, expected):
     )
     [(value,)] = db.execute(_paid_sql(expr, "sqlite"))
     assert value == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("expr", "expected"),
+    [
+        ("count()", "count(CASE WHEN orders.status = 'paid' THEN 1 END)"),
+        ("uniqExact(item)", f"uniqExact({PAID.format('item')})"),
+        ("sumIf(amount, id > 5)", f"sumIf({PAID.format('amount')}, orders.id > 5)"),
+        ("topK(3)(item)", f"topK(3)({PAID.format('item')})"),
+    ],
+)
+def test_filter_reaches_the_values_of_clickhouse_aggregates(expr, expected):
+    assert f"{expected} AS paid" in _paid_sql(expr, "clickhouse")
