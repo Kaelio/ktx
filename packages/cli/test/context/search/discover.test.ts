@@ -88,6 +88,7 @@ describe('createKtxDiscoverDataService', () => {
   async function seedScan(input: {
     connectionId?: string;
     syncId: string;
+    runId?: string;
     tableName?: string;
     comment?: string;
   }): Promise<void> {
@@ -156,7 +157,7 @@ describe('createKtxDiscoverDataService', () => {
           connectionId,
           driver: 'postgres',
           syncId: input.syncId,
-          runId: `scan-${input.syncId}`,
+          runId: input.runId ?? `scan-${input.syncId}`,
           trigger: 'mcp',
           mode: 'enriched',
           dryRun: false,
@@ -583,10 +584,17 @@ describe('createKtxDiscoverDataService', () => {
       computeEmbeddingsBulk: async (texts: string[]) => texts.map(() => [0, 1]),
     };
 
-    async function seedColumnEmbeddings(syncId: string, vectors: Record<string, number[]>): Promise<void> {
+    async function seedColumnEmbeddings(
+      syncId: string,
+      vectors: Record<string, number[]>,
+      model: typeof embeddings | null = embeddings,
+    ): Promise<void> {
       await project.fileStore.writeFile(
         `raw-sources/warehouse/live-database/${syncId}/enrichment/embeddings.json`,
-        JSON.stringify(Object.entries(vectors).map(([columnId, embedding]) => ({ columnId, text: columnId, embedding }))),
+        JSON.stringify({
+          model,
+          columns: Object.entries(vectors).map(([columnId, embedding]) => ({ columnId, text: columnId, embedding })),
+        }),
         'ktx',
         'ktx@example.com',
         'seed column embeddings',
@@ -604,7 +612,6 @@ describe('createKtxDiscoverDataService', () => {
 
     beforeEach(async () => {
       project.config.ingest.embeddings = embeddings;
-      project.config.scan.enrichment = { mode: 'llm', embeddings };
       await seedSchema();
       await seedScan({ syncId: 'sync-1' });
       await seedColumnEmbeddings('sync-1', { 'public.orders.id': [0, 3], 'public.orders.status': [2, 0] });
@@ -622,8 +629,17 @@ describe('createKtxDiscoverDataService', () => {
       expect((await search('how far along is it'))[0]).toBe('orders.id');
     });
 
+    it('follows a later run that rewrites the same scan', async () => {
+      await search('how far along is it');
+      await seedScan({ syncId: 'sync-1', runId: 'rerun' });
+      await seedColumnEmbeddings('sync-1', { 'public.orders.id': [1, 0], 'public.orders.status': [0, 1] });
+
+      expect((await search('how far along is it'))[0]).toBe('orders.id');
+    });
+
     it('ignores vectors of another model', async () => {
-      project.config.scan.enrichment = { mode: 'llm', embeddings: { ...embeddings, model: 'other' } };
+      await seedScan({ syncId: 'sync-1', runId: 'rerun' });
+      await seedColumnEmbeddings('sync-1', { 'public.orders.status': [1, 0] }, { ...embeddings, model: 'other' });
 
       await expect(search('how far along is it')).resolves.toEqual([]);
     });

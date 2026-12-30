@@ -59,7 +59,7 @@ interface Item {
   /** Set when the item stands for a scanned table or column; equal across the semantic layer and the raw schema. */
   physicalKey?: string;
   fields: TextField[];
-  /** Embedding similarity to the query. A table, column or measure takes that of its source; see `mergePhysical` for scanned columns. */
+  /** Embedding similarity to the query. A table, a measure or a column without its own takes that of its source. */
   similarity?: number;
   /** The similarity is the item's own, so it can bring the item in without a word in common. */
   ownSimilarity?: boolean;
@@ -78,8 +78,11 @@ interface LatestScan {
 
 const PROSE: ReadonlySet<KtxDiscoverDataMatchedOn> = new Set(['description', 'comment', 'expr', 'body']);
 
-// A page has far more text for a question to match than a table or column has.
-const PAGE_WEIGHT = 0.85;
+// A page has far more words for a question to match than a table or column has.
+const PAGE_WORDS_WEIGHT = 0.8;
+
+// Questions often use other words than the schema does, so meaning counts twice as much as shared words.
+const SIMILARITY_WEIGHT = 2 / 3;
 
 const ALL_KINDS: KtxDiscoverDataKind[] = ['wiki', 'sl_source', 'sl_measure', 'sl_dimension', 'table', 'column'];
 
@@ -448,6 +451,7 @@ async function rawItems(
     const similarities = queryEmbedding
       ? await scannedColumnSimilarities(project, {
           connectionId,
+          runId: scan.report.runId,
           artifactPath: scan.embeddingsPath!,
           queryEmbedding,
         })
@@ -514,11 +518,6 @@ async function rawItems(
   return items;
 }
 
-/** A column counts half for itself and half for its table. */
-function blended(source: number | undefined, column: number | undefined): number | undefined {
-  return source === undefined || column === undefined ? (column ?? source) : (source + column) / 2;
-}
-
 /** Lists each table and column once: where the semantic layer covers a raw item, its item takes over the raw text and names. */
 function mergePhysical(semanticLayer: readonly Item[], rawSchema: readonly Item[]): Item[] {
   const rawByKey = new Map(rawSchema.map((item) => [item.physicalKey, item]));
@@ -533,7 +532,7 @@ function mergePhysical(semanticLayer: readonly Item[], rawSchema: readonly Item[
       ...item,
       names: [...item.names, ...raw.names],
       fields: [...item.fields, ...raw.fields],
-      similarity: blended(item.similarity, raw.similarity),
+      similarity: raw.similarity ?? item.similarity,
       ownSimilarity: raw.ownSimilarity,
       physical: raw.physical,
     };
@@ -579,12 +578,14 @@ function rankItems(query: string, terms: readonly string[], items: readonly Item
       if (!match) {
         return [];
       }
-      const words = (relevance.get(item) ?? 0) / topRelevance;
+      const words = ((relevance.get(item) ?? 0) / topRelevance) * (item.kind === 'wiki' ? PAGE_WORDS_WEIGHT : 1);
       const relevant =
-        item.similarity === undefined ? words : (words + Math.max(0, item.similarity) / topSimilarity) / 2;
+        item.similarity === undefined
+          ? words
+          : words * (1 - SIMILARITY_WEIGHT) + (Math.max(0, item.similarity) / topSimilarity) * SIMILARITY_WEIGHT;
       const share = shares.get(item) ?? 0;
       // A name that makes up half the query goes first; one mentioned in a longer question only settles ties.
-      const score = share >= 0.5 ? 1 + share : relevant * (item.kind === 'wiki' ? PAGE_WEIGHT : 1);
+      const score = share >= 0.5 ? 1 + share : relevant;
       return [{ ref: { kind: item.kind, ...item.ref(match), matchedOn: match.matchedOn, ...item.physical }, share, score }];
     })
     .sort(

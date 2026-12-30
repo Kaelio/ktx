@@ -1,19 +1,27 @@
 import Database from 'better-sqlite3';
+import type { KtxProjectEmbeddingConfig, KtxScanEnrichmentConfig } from '../project/config.js';
 import { ktxLocalStateDbPath } from '../project/local-state-db.js';
 import type { KtxLocalProject } from '../project/project.js';
 import type { KtxEmbeddingUpdate } from './enrichment-types.js';
 
-/** Vectors compare only when the scan embedded its columns with the model that embeds queries. */
-function sameEmbeddingModel(project: KtxLocalProject): boolean {
-  const { mode, embeddings: scan } = project.config.scan.enrichment;
-  const query = project.config.ingest.embeddings;
-  return (
-    mode === 'llm' &&
-    scan !== undefined &&
-    scan.backend === query.backend &&
-    scan.model === query.model &&
-    scan.dimensions === query.dimensions
-  );
+type EmbeddingModel = Pick<KtxProjectEmbeddingConfig, 'backend' | 'model' | 'dimensions'>;
+
+/** Content of a scan's `embeddings.json`. The model is null for vectors that no configured model made. */
+export interface KtxColumnEmbeddingsArtifact {
+  model: EmbeddingModel | null;
+  columns: KtxEmbeddingUpdate[];
+}
+
+export function columnEmbeddingsArtifact(
+  config: KtxScanEnrichmentConfig,
+  columns: KtxEmbeddingUpdate[],
+): KtxColumnEmbeddingsArtifact {
+  const { mode, embeddings } = config;
+  return { model: mode === 'llm' && embeddings ? embeddingModel(embeddings) : null, columns };
+}
+
+function embeddingModel({ backend, model, dimensions }: EmbeddingModel): EmbeddingModel {
+  return { backend, model, dimensions };
 }
 
 function normalized(vector: readonly number[]): Float32Array {
@@ -21,51 +29,70 @@ function normalized(vector: readonly number[]): Float32Array {
   return Float32Array.from(vector, (value) => value / norm);
 }
 
-/** Copies a scan's column vectors into the local index, once per scan: the file is far too large to parse per search. */
+/**
+ * Copies a scan run's column vectors into the local index and returns the model that made them.
+ * The file is far too large to parse per search, and a later run can rewrite it in place.
+ */
 async function indexColumnEmbeddings(
   db: Database.Database,
   project: KtxLocalProject,
-  connectionId: string,
-  artifactPath: string,
-): Promise<void> {
+  scan: { connectionId: string; runId: string; artifactPath: string },
+): Promise<string> {
   db.exec(`
+    CREATE TABLE IF NOT EXISTS local_column_embedding_scans (
+      connection_id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL,
+      model TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS local_column_embeddings (
       connection_id TEXT NOT NULL,
-      artifact_path TEXT NOT NULL,
       column_id TEXT NOT NULL,
       embedding BLOB NOT NULL,
       PRIMARY KEY (connection_id, column_id)
-    )
+    );
   `);
   const indexed = db
-    .prepare('SELECT artifact_path FROM local_column_embeddings WHERE connection_id = ? LIMIT 1')
-    .pluck()
-    .get(connectionId);
-  if (indexed === artifactPath) {
-    return;
+    .prepare('SELECT run_id, model FROM local_column_embedding_scans WHERE connection_id = ?')
+    .get(scan.connectionId) as { run_id: string; model: string } | undefined;
+  if (indexed?.run_id === scan.runId) {
+    return indexed.model;
   }
-  const updates = JSON.parse((await project.fileStore.readFile(artifactPath)).content) as KtxEmbeddingUpdate[];
-  const insert = db.prepare('INSERT OR REPLACE INTO local_column_embeddings VALUES (?, ?, ?, ?)');
+  const artifact = JSON.parse((await project.fileStore.readFile(scan.artifactPath)).content) as
+    | KtxColumnEmbeddingsArtifact
+    | KtxEmbeddingUpdate[];
+  // Scans before the model was recorded wrote a bare list; their vectors can't be trusted to match the query's.
+  const { model, columns } = Array.isArray(artifact) ? { model: null, columns: [] } : artifact;
+  const modelKey = JSON.stringify(model);
+  const insert = db.prepare('INSERT OR REPLACE INTO local_column_embeddings VALUES (?, ?, ?)');
   db.transaction(() => {
-    db.prepare('DELETE FROM local_column_embeddings WHERE connection_id = ?').run(connectionId);
-    for (const { columnId, embedding } of updates) {
-      insert.run(connectionId, artifactPath, columnId, Buffer.from(normalized(embedding).buffer));
+    db.prepare('DELETE FROM local_column_embeddings WHERE connection_id = ?').run(scan.connectionId);
+    for (const { columnId, embedding } of columns) {
+      insert.run(scan.connectionId, columnId, Buffer.from(normalized(embedding).buffer));
     }
+    db.prepare('INSERT OR REPLACE INTO local_column_embedding_scans VALUES (?, ?, ?)').run(
+      scan.connectionId,
+      scan.runId,
+      modelKey,
+    );
   })();
+  return modelKey;
 }
 
-/** Cosine similarity of each scanned column to the query, by the column id of the scan's `embeddings.json`. */
+/** Cosine similarity of each scanned column to the query by column id, when the same model embeds both. */
 export async function scannedColumnSimilarities(
   project: KtxLocalProject,
-  input: { connectionId: string; artifactPath: string; queryEmbedding: readonly number[] },
+  input: { connectionId: string; runId: string; artifactPath: string; queryEmbedding: readonly number[] },
 ): Promise<Map<string, number>> {
-  if (project.config.storage.search !== 'sqlite-fts5' || !sameEmbeddingModel(project)) {
+  if (project.config.storage.search !== 'sqlite-fts5') {
     return new Map();
   }
   const db = new Database(ktxLocalStateDbPath(project));
   try {
     db.pragma('journal_mode = WAL');
-    await indexColumnEmbeddings(db, project, input.connectionId, input.artifactPath);
+    const model = await indexColumnEmbeddings(db, project, input);
+    if (model !== JSON.stringify(embeddingModel(project.config.ingest.embeddings))) {
+      return new Map();
+    }
     const query = normalized(input.queryEmbedding);
     const similarities = new Map<string, number>();
     const rows = db
