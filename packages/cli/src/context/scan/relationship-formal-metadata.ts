@@ -1,21 +1,35 @@
-import type { KtxEnrichedRelationship, KtxEnrichedSchema, KtxSkippedRelationship } from './enrichment-types.js';
+import type {
+  KtxEnrichedRelationship,
+  KtxEnrichedSchema,
+  KtxEnrichedTable,
+  KtxRelationshipEndpoint,
+  KtxSkippedRelationship,
+} from './enrichment-types.js';
 
 export interface KtxFormalMetadataRelationshipCollection {
   accepted: KtxEnrichedRelationship[];
   skipped: KtxSkippedRelationship[];
-  acceptedIds: Set<string>;
+  /** True for a join on some or all of the columns that a declared key already pairs up. */
+  isDeclared(join: Pick<KtxEnrichedRelationship, 'from' | 'to'>): boolean;
+}
+
+function columnPairs({ from, to }: Pick<KtxEnrichedRelationship, 'from' | 'to'>): string[] {
+  return from.columnIds.map((columnId, index) => JSON.stringify([columnId, to.columnIds[index]].sort()));
+}
+
+function endpointColumnsExist(table: KtxEnrichedTable | undefined, endpoint: KtxRelationshipEndpoint): boolean {
+  return (
+    table !== undefined &&
+    endpoint.columnIds.every((id, index) =>
+      table.columns.some((column) => column.id === id && column.name === endpoint.columns[index]),
+    )
+  );
 }
 
 function relationshipEndpointExists(schema: KtxEnrichedSchema, relationship: KtxEnrichedRelationship): boolean {
   const fromTable = schema.tables.find((table) => table.id === relationship.from.tableId && table.enabled);
   const toTable = schema.tables.find((table) => table.id === relationship.to.tableId && table.enabled);
-  const fromColumn = fromTable?.columns.some(
-    (column) => relationship.from.columnIds.includes(column.id) && relationship.from.columns.includes(column.name),
-  );
-  const toColumn = toTable?.columns.some(
-    (column) => relationship.to.columnIds.includes(column.id) && relationship.to.columns.includes(column.name),
-  );
-  return Boolean(fromTable && toTable && fromColumn && toColumn);
+  return endpointColumnsExist(fromTable, relationship.from) && endpointColumnsExist(toTable, relationship.to);
 }
 
 export function collectKtxFormalMetadataRelationships(
@@ -53,9 +67,13 @@ export function collectKtxFormalMetadataRelationships(
     });
   }
 
+  const declaredPairs = accepted.map((relationship) => new Set(columnPairs(relationship)));
   return {
     accepted: accepted.sort((left, right) => left.id.localeCompare(right.id)),
     skipped,
-    acceptedIds,
+    isDeclared: (join) => {
+      const pairs = columnPairs(join);
+      return declaredPairs.some((declared) => pairs.every((pair) => declared.has(pair)));
+    },
   };
 }

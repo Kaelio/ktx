@@ -88,7 +88,7 @@ interface SqliteForeignKeyRow {
   seq: number;
   table: string;
   from: string;
-  to: string;
+  to: string | null;
 }
 
 function stringConfigValue(
@@ -442,7 +442,7 @@ export class KtxSqliteScanConnector implements KtxScanConnector {
         primaryKey: column.pk > 0,
         comment: null,
       })),
-      foreignKeys: this.mapForeignKeys(foreignKeys),
+      foreignKeys: this.mapForeignKeys(database, foreignKeys),
     };
   }
 
@@ -459,17 +459,36 @@ export class KtxSqliteScanConnector implements KtxScanConnector {
     }
   }
 
-  private mapForeignKeys(rows: SqliteForeignKeyRow[]): KtxSchemaForeignKey[] {
+  private mapForeignKeys(database: Database.Database, rows: SqliteForeignKeyRow[]): KtxSchemaForeignKey[] {
+    const multiColumnIds = new Set(rows.filter((row) => row.seq > 0).map((row) => row.id));
     return rows
       .sort((a, b) => a.id - b.id || a.seq - b.seq)
-      .map((row) => ({
-        fromColumn: row.from,
-        toCatalog: null,
-        toDb: null,
-        toTable: row.table,
-        toColumn: row.to,
-        constraintName: null,
-      }));
+      .flatMap((row) => {
+        // `REFERENCES parent` without columns has no target column and means the parent's primary key.
+        const toColumn = row.to ?? this.primaryKeyColumns(database, row.table)[row.seq];
+        if (toColumn === undefined) {
+          return [];
+        }
+        return {
+          fromColumn: row.from,
+          toCatalog: null,
+          toDb: null,
+          toTable: row.table,
+          toColumn,
+          // SQLite does not report constraint names, so a key with several columns gets one from its id.
+          constraintName: multiColumnIds.has(row.id) ? `foreign_key_${row.id}` : null,
+        };
+      });
+  }
+
+  private primaryKeyColumns(database: Database.Database, table: string): string[] {
+    const columns = database
+      .prepare(`PRAGMA table_info(${this.dialect.quoteIdentifier(table)})`)
+      .all() as SqliteTableInfoRow[];
+    return columns
+      .filter((column) => column.pk > 0)
+      .sort((a, b) => a.pk - b.pk)
+      .map((column) => column.name);
   }
 
   private assertConnection(connectionId: string): void {

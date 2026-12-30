@@ -177,15 +177,23 @@ export function buildTableRef(name: string, catalog: string | null, db: string |
   return parts.join('.');
 }
 
+/** The columns a join compares, whichever order its conditions are written in. */
+function comparedColumns(on: string): string {
+  return joinConditionColumns(on)
+    .split(/\s+AND\s+/iu)
+    .sort()
+    .join(' AND ');
+}
+
 function addJoinOnce(
   joinsByTable: Map<string, LiveDatabaseManifestJoinEntry[]>,
   tableName: string,
   join: LiveDatabaseManifestJoinEntry,
 ): void {
   const joins = joinsByTable.get(tableName) ?? [];
-  const columns = joinConditionColumns(join.on);
+  const columns = comparedColumns(join.on);
   const existing = joins.findIndex(
-    (candidate) => candidate.to === join.to && joinConditionColumns(candidate.on) === columns,
+    (candidate) => candidate.to === join.to && comparedColumns(candidate.on) === columns,
   );
   if (existing === -1) {
     joins.push(join);

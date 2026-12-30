@@ -19,6 +19,7 @@ import {
 } from './enrichment-state.js';
 import { skippedKtxScanEnrichmentSummary } from './enrichment-summary.js';
 import type { KtxScanDescriptionResumeStore } from './local-enrichment-artifacts.js';
+import { groupForeignKeyColumns, type KtxForeignKeyConstraint } from './foreign-keys.js';
 import { tableRefKey } from './table-ref.js';
 import type {
   KtxEmbeddingUpdate,
@@ -46,7 +47,6 @@ import type {
   KtxScanRelationshipSummary,
   KtxScanWarning,
   KtxSchemaColumn,
-  KtxSchemaForeignKey,
   KtxSchemaSnapshot,
   KtxSchemaTable,
   KtxTableRef,
@@ -145,12 +145,16 @@ function tableRef(table: KtxSchemaTable): KtxTableRef {
   };
 }
 
-function endpoint(table: KtxEnrichedTable, column: KtxEnrichedColumn): KtxRelationshipEndpoint {
+function endpoint(table: KtxEnrichedTable, columnNames: readonly string[]): KtxRelationshipEndpoint | null {
+  const columns = columnNames.flatMap((name) => table.columns.find((column) => column.name === name) ?? []);
+  if (columns.length !== columnNames.length) {
+    return null;
+  }
   return {
     tableId: table.id,
-    columnIds: [column.id],
+    columnIds: columns.map((column) => column.id),
     table: table.ref,
-    columns: [column.name],
+    columns: columns.map((column) => column.name),
   };
 }
 
@@ -158,7 +162,7 @@ function relationshipId(from: KtxRelationshipEndpoint, to: KtxRelationshipEndpoi
   return `${from.tableId}:(${from.columnIds.join(',')})->${to.tableId}:(${to.columnIds.join(',')})`;
 }
 
-function targetMatchesForeignKey(table: KtxEnrichedTable, foreignKey: KtxSchemaForeignKey): boolean {
+function targetMatchesForeignKey(table: KtxEnrichedTable, foreignKey: KtxForeignKeyConstraint): boolean {
   return (
     table.ref.name === foreignKey.toTable &&
     (foreignKey.toCatalog === null || table.ref.catalog === foreignKey.toCatalog) &&
@@ -191,16 +195,14 @@ function formalRelationshipsFromSnapshot(
       continue;
     }
 
-    for (const foreignKey of sourceTableSnapshot.foreignKeys) {
-      const sourceColumn = sourceTable.columns.find((column) => column.name === foreignKey.fromColumn);
+    for (const foreignKey of groupForeignKeyColumns(sourceTableSnapshot.foreignKeys)) {
       const targetTable = tables.find((table) => targetMatchesForeignKey(table, foreignKey));
-      const targetColumn = targetTable?.columns.find((column) => column.name === foreignKey.toColumn);
-      if (!sourceColumn || !targetTable || !targetColumn) {
+      const from = endpoint(sourceTable, foreignKey.fromColumns);
+      const to = targetTable ? endpoint(targetTable, foreignKey.toColumns) : null;
+      if (!from || !to) {
         continue;
       }
 
-      const from = endpoint(sourceTable, sourceColumn);
-      const to = endpoint(targetTable, targetColumn);
       relationships.push({
         id: relationshipId(from, to),
         source: 'formal',

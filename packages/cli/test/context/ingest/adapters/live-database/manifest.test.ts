@@ -306,6 +306,52 @@ describe('buildLiveDatabaseManifestShards', () => {
     });
   });
 
+  it('keeps one join when an earlier ingest wrote the same conditions in another order', () => {
+    const table = (name: string) => ({
+      name,
+      catalog: null,
+      db: 'public',
+      columns: ['shipment_id', 'line_no'].map((column) => ({ name: column, type: 'integer' })),
+    });
+    const { shards } = buildLiveDatabaseManifestShards({
+      connectionType: 'POSTGRESQL',
+      mapColumnType: (nativeType) => nativeType,
+      tables: [table('scans'), table('lines')],
+      joins: [
+        {
+          fromTable: 'scans',
+          fromColumns: ['line_no', 'shipment_id'],
+          toTable: 'lines',
+          toColumns: ['line_no', 'shipment_id'],
+          relationship: 'many_to_one',
+          source: 'formal',
+        },
+      ],
+      existingPreservedJoins: new Map([
+        [
+          'scans',
+          [
+            {
+              to: 'lines',
+              on: 'scans.shipment_id = lines.shipment_id AND scans.line_no = lines.line_no',
+              relationship: 'many_to_one',
+              source: 'inferred',
+            },
+          ],
+        ],
+      ]),
+    });
+
+    expect(shards.get('public')?.tables.scans?.joins).toEqual([
+      {
+        to: 'lines',
+        on: 'scans.line_no = lines.line_no AND scans.shipment_id = lines.shipment_id',
+        relationship: 'many_to_one',
+        source: 'formal',
+      },
+    ]);
+  });
+
   describe('joins on keys that are formatted differently', () => {
     const table = (name: string, columns: string[]) => ({
       name,
