@@ -903,6 +903,52 @@ describe('createKtxMcpServer', () => {
     });
   });
 
+  it('points an empty wiki_search at discover_data and leaves a match alone', async () => {
+    const match = { key: 'revenue', path: 'wiki/global/revenue.md', scope: 'GLOBAL' as const, summary: 'Revenue', score: 1 };
+    const knowledge: KtxKnowledgeMcpPort = {
+      search: vi
+        .fn<KtxKnowledgeMcpPort['search']>()
+        .mockResolvedValueOnce({ results: [], totalFound: 0 })
+        .mockResolvedValueOnce({ results: [match], totalFound: 1 }),
+      read: vi.fn(),
+    };
+    const server = createDefaultKtxMcpServer({
+      version: '0.0.0-test',
+      userContext: { userId: 'local-user' },
+      contextTools: { knowledge, discover: { search: vi.fn() } },
+    });
+    const client = new Client({ name: 'test-agent', version: '0.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const call = () => client.callTool({ name: 'wiki_search', arguments: { query: 'revenue' } });
+      expect((await call()).structuredContent).toEqual({
+        results: [],
+        totalFound: 0,
+        hint: expect.stringContaining('discover_data'),
+      });
+      expect((await call()).structuredContent).toEqual({ results: [match], totalFound: 1 });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('tells connecting clients to start with discover_data', async () => {
+    const server = createDefaultKtxMcpServer({ version: '0.0.0-test', userContext: { userId: 'local-user' } });
+    const client = new Client({ name: 'test-agent', version: '0.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      expect(client.getInstructions()).toContain('call discover_data first');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it('wires sql_execution progress to MCP notifications when a progress token is present', async () => {
     const fake = makeFakeServer();
     const notifications: unknown[] = [];

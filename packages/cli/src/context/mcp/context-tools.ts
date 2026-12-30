@@ -61,9 +61,9 @@ const toolDescriptions = {
   connection_list:
     'List configured read-only data connections available to this ktx project. Use this before connection-scoped tools when the project may have multiple warehouses. A "_ktx_federated" entry (when present) queries all its member databases together; use its id for cross-database joins.',
   discover_data:
-    'Search across ktx wiki pages, semantic-layer sources, measures, dimensions, raw tables, and columns. Example: discover_data({ query: "monthly orders by customer", connectionId: "warehouse", kinds: ["sl_source", "table"] }).',
+    'Start here for any question about the data: one search across ktx wiki pages, semantic-layer sources, measures, dimensions, raw tables, and columns. Example: discover_data({ query: "monthly orders by customer", connectionId: "warehouse", kinds: ["sl_source", "table"] }).',
   wiki_search:
-    'Search ktx wiki pages for reusable business context. Pass connectionId to scope results to one warehouse (unscoped pages plus pages tagged with that connection) when a concept name collides across databases. Example: wiki_search({ query: "revenue recognition", connectionId: "warehouse", limit: 5 }).',
+    'Search only the wiki pages of a ktx project for reusable business context. Many projects have few or no wiki pages; tables, columns, and semantic-layer sources are found with discover_data, which also covers the wiki. Pass connectionId to scope results to one warehouse (unscoped pages plus pages tagged with that connection) when a concept name collides across databases. Example: wiki_search({ query: "revenue recognition", connectionId: "warehouse", limit: 5 }).',
   wiki_read: 'Read a ktx wiki page by key returned from wiki_search. Example: wiki_read({ key: "global/revenue" }).',
   entity_details:
     'Read table and column metadata from the latest live-database scan snapshot. Example: entity_details({ connectionId: "warehouse", entities: [{ table: { catalog: null, db: "public", name: "orders" }, columns: ["id"] }] }).',
@@ -82,6 +82,9 @@ const toolDescriptions = {
   memory_ingest_status:
     'Read the current or final status for a memory ingest run. Example: memory_ingest_status({ runId: "memory-run-1" }).',
 } satisfies Record<string, string>;
+
+const EMPTY_WIKI_SEARCH_HINT =
+  'No wiki page matched. This says nothing about the rest of the project context: call discover_data with the same query to search table and column descriptions and semantic-layer sources.';
 
 const connectionListSchema = z.object({});
 
@@ -273,6 +276,7 @@ const wikiSearchOutputSchema = z.object({
     }),
   ),
   totalFound: z.number(),
+  hint: z.string().optional(),
 });
 
 const wikiReadOutputSchema = z.object({
@@ -800,15 +804,18 @@ export function registerKtxContextTools(deps: RegisterKtxContextToolsDeps): void
         annotations: toolAnnotations.wiki_search,
       },
       knowledgeSearchSchema,
-      async (input) =>
-        jsonToolResult(
-          await knowledge.search({
-            userId: userContext.userId,
-            query: input.query,
-            limit: input.limit,
-            ...(input.connectionId !== undefined ? { connectionId: input.connectionId } : {}),
-          }),
-        ),
+      async (input) => {
+        const response = await knowledge.search({
+          userId: userContext.userId,
+          query: input.query,
+          limit: input.limit,
+          ...(input.connectionId !== undefined ? { connectionId: input.connectionId } : {}),
+        });
+        return jsonToolResult({
+          ...response,
+          ...(response.results.length === 0 && ports.discover ? { hint: EMPTY_WIKI_SEARCH_HINT } : {}),
+        });
+      },
       toolTelemetry,
     );
 
