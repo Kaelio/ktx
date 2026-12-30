@@ -395,6 +395,40 @@ describe('canonical local ingest', () => {
     });
   });
 
+  it('processes a source file once while it stays the same, and notices when it is deleted', async () => {
+    const sourceDir = join(tempDir, 'source');
+    await mkdir(join(sourceDir, 'orders'), { recursive: true });
+    await writeFile(join(sourceDir, 'orders', 'orders.json'), '{"name":"orders"}\n', 'utf-8');
+    await writeFile(join(sourceDir, 'orders', 'refunds.json'), '{"name":"refunds"}\n', 'utf-8');
+    const agentRunner = new WikiWritingWithRawPathAgentRunner();
+    const sync = async (jobId: string) => {
+      const { report } = await runLocalIngest({
+        project,
+        adapters: [new FakeSourceAdapter()],
+        adapter: 'fake',
+        connectionId: 'warehouse',
+        sourceDir,
+        jobId,
+        agentRunner,
+      });
+      return report.body.diffSummary;
+    };
+
+    await expect(sync('sync-1')).resolves.toEqual({ added: 2, modified: 0, deleted: 0, unchanged: 0 });
+    const callsForFirstSync = agentRunner.runLoop.mock.calls.length;
+
+    await expect(sync('sync-2')).resolves.toEqual({ added: 0, modified: 0, deleted: 0, unchanged: 2 });
+    await expect(sync('sync-3')).resolves.toEqual({ added: 0, modified: 0, deleted: 0, unchanged: 2 });
+    expect(agentRunner.runLoop).toHaveBeenCalledTimes(callsForFirstSync);
+
+    await rm(join(sourceDir, 'orders', 'orders.json'));
+    await expect(sync('sync-4')).resolves.toEqual({ added: 0, modified: 0, deleted: 1, unchanged: 1 });
+    const evictionList = agentRunner.runLoop.mock.calls.at(-1)?.[0].toolSet.eviction_list;
+    await expect(evictionList?.execute?.({})).resolves.toMatchObject({
+      markdown: expect.stringContaining('kind: wiki key: orders_context'),
+    });
+  });
+
   it('indexes wiki pages written by local ingest into the SQLite knowledge tables', async () => {
     const sourceDir = join(tempDir, 'source');
     await mkdir(join(sourceDir, 'orders'), { recursive: true });
