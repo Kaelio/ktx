@@ -13,6 +13,7 @@ type SnowflakeTableNameRef = Pick<KtxTableRef, 'name'> & Partial<Pick<KtxTableRe
 /** @internal */
 export class KtxSnowflakeDialect implements KtxSqlDialect {
   readonly type = 'snowflake' as const;
+  readonly unquotedNameCase = 'upper';
 
   private readonly typeMappings: Record<string, KtxSchemaDimensionType> = {
     TIMESTAMP_NTZ: 'time',

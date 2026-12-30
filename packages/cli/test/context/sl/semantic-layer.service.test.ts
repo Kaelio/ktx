@@ -629,7 +629,7 @@ describe('projectManifestEntry', () => {
       {
         table: 'analytics.sales',
         columns: [
-          { name: 'id', type: 'string', pk: true },
+          { name: 'ID', type: 'string', pk: true },
           { name: '注文.金額', type: 'number' },
           { name: 'net.amount', type: 'number' },
         ],
@@ -637,26 +637,26 @@ describe('projectManifestEntry', () => {
       quoteIdentifier,
     );
 
-    expect(source.columns.map((c) => c.name)).toEqual(['id', '注文_金額', 'net_amount']);
+    expect(source.columns.map((c) => c.name)).toEqual(['ID', '注文_金額', 'net_amount']);
     expect(source.columns[1]?.expr).toBe('"注文.金額"');
     expect(source.columns[2]?.expr).toBe('"net.amount"');
     expect(source.columns[0]?.expr).toBeUndefined();
-    expect(source.grain).toEqual(['id']);
+    expect(source.grain).toEqual(['ID']);
     // The projected source must satisfy the very contract that #337 tripped.
     expect(() => toResolvedWire(source)).not.toThrow();
   });
 
   it('quotes the physical reference with the connection dialect identifier character', () => {
     const mysqlQuoter = manifestIdentifierQuoterForConnectionType('MYSQL');
-    expect(mysqlQuoter?.('net.amount')).toBe('`net.amount`');
+    expect(mysqlQuoter?.quote('net.amount')).toBe('`net.amount`');
     const postgresQuoter = manifestIdentifierQuoterForConnectionType('POSTGRESQL');
-    expect(postgresQuoter?.('net.amount')).toBe('"net.amount"');
+    expect(postgresQuoter?.quote('net.amount')).toBe('"net.amount"');
     // Driver-form input (local project config) resolves the same quoter.
-    expect(manifestIdentifierQuoterForConnectionType('postgres')?.('net.amount')).toBe('"net.amount"');
+    expect(manifestIdentifierQuoterForConnectionType('postgres')?.quote('net.amount')).toBe('"net.amount"');
     // BigQuery has no dotted column names; the dots are STRUCT field access.
     const bigQueryQuoter = manifestIdentifierQuoterForConnectionType('BIGQUERY');
-    expect(bigQueryQuoter?.('address.city')).toBe('`address`.`city`');
-    expect(bigQueryQuoter?.('hits.page.path')).toBe('`hits`.`page`.`path`');
+    expect(bigQueryQuoter?.quote('address.city')).toBe('`address`.`city`');
+    expect(bigQueryQuoter?.quote('hits.page.path')).toBe('`hits`.`page`.`path`');
     // Non-SQL connections have no dialect to quote for.
     expect(manifestIdentifierQuoterForConnectionType('mongodb')).toBeNull();
     expect(manifestIdentifierQuoterForConnectionType(undefined)).toBeNull();
@@ -678,6 +678,49 @@ describe('projectManifestEntry', () => {
     expect(source.columns.map((c) => c.name)).toEqual(['A_B', 'a_b_2']);
     expect(source.grain).toEqual(['a_b_2']);
     expect(() => toResolvedWire(source)).not.toThrow();
+  });
+
+  it.each([
+    {
+      connectionType: 'POSTGRESQL',
+      table: 'Shop.orders',
+      expectedTable: '"Shop"."orders"',
+      expectedExprs: ['"Id"', undefined, '"NOTE"'],
+    },
+    {
+      connectionType: 'SNOWFLAKE',
+      table: 'DB.Shop.orders',
+      expectedTable: '"DB"."Shop"."orders"',
+      expectedExprs: ['"Id"', '"total"', undefined],
+    },
+    {
+      connectionType: 'MYSQL',
+      table: 'Shop.orders',
+      expectedTable: 'Shop.orders',
+      expectedExprs: [undefined, undefined, undefined],
+    },
+  ])(
+    'quotes scanned names that $connectionType would change without quotes',
+    ({ connectionType, table, expectedTable, expectedExprs }) => {
+      const source = projectManifestEntry(
+        'orders',
+        { table, columns: ['Id', 'total', 'NOTE'].map((name) => ({ name, type: 'string' })) },
+        manifestIdentifierQuoterForConnectionType(connectionType),
+      );
+
+      expect(source.table).toBe(expectedTable);
+      expect(source.columns.map((column) => column.name)).toEqual(['Id', 'total', 'NOTE']);
+      expect(source.columns.map((column) => column.expr)).toEqual(expectedExprs);
+    },
+  );
+
+  it('quotes a dotted table name as one name, and keeps a table that already has quotes', () => {
+    const quoter = manifestIdentifierQuoterForConnectionType('POSTGRESQL');
+    const tableOf = (name: string, table: string) => projectManifestEntry(name, { table, columns: [] }, quoter).table;
+
+    expect(tableOf('Orders.2024', 'shop.Orders.2024')).toBe('"shop"."Orders.2024"');
+    expect(tableOf('Orders', 'shop."Orders"')).toBe('shop."Orders"');
+    expect(tableOf('orders', 'shop.orders')).toBe('shop.orders');
   });
 
   it('leaves out joins on a dotted column of either table', () => {
@@ -762,6 +805,11 @@ describe('findManifestEntryByTableRef', () => {
 
   it('matches case-insensitively on table path', async () => {
     const entry = await service.findManifestEntryByTableRef('conn-1', 'analytics.marts.consignments');
+    expect(entry?.name).toBe('CONSIGNMENTS');
+  });
+
+  it('matches a table path written with quotes', async () => {
+    const entry = await service.findManifestEntryByTableRef('conn-1', '"ANALYTICS"."MARTS"."CONSIGNMENTS"');
     expect(entry?.name).toBe('CONSIGNMENTS');
   });
 
@@ -1319,6 +1367,38 @@ describe('validateWithProposedSource', () => {
       ],
       joins: [],
       measures: [{ name: 'net_revenue', expr: 'sum(net_revenue_cents)' }],
+    });
+
+    expect(result.errors).toEqual([]);
+  });
+
+  it('accepts mixed-case physical columns without an expr', async () => {
+    const schemaPath = 'semantic-layer/conn-1/_schema/shop.yaml';
+    configService.listFiles.mockImplementation((dir: string) =>
+      Promise.resolve({ files: 'semantic-layer/conn-1/_schema'.startsWith(dir) ? [schemaPath] : [] }),
+    );
+    configService.readFile.mockResolvedValue({
+      content: [
+        'tables:',
+        '  Orders:',
+        '    table: Shop.Orders',
+        '    columns:',
+        '      - { name: Id, type: number, pk: true }',
+        '      - { name: Amount, type: number }',
+      ].join('\n'),
+    });
+    pythonPort.validateSources.mockResolvedValue({ data: { errors: [], warnings: [] } });
+
+    const result = await service.validateWithProposedSource('conn-1', {
+      name: 'orders_checked',
+      table: '"Shop"."Orders"',
+      grain: ['Id'],
+      columns: [
+        { name: 'Id', type: 'number' },
+        { name: 'doubled', type: 'number', expr: '"Amount" * 2' },
+      ],
+      joins: [],
+      measures: [],
     });
 
     expect(result.errors).toEqual([]);

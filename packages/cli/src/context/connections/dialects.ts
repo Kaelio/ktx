@@ -33,6 +33,8 @@ export interface KtxDialect {
  * `readOnlySql` capability, so these methods are unreachable for a non-SQL source.
  */
 export interface KtxSqlDialect extends KtxDialect {
+  /** The case that the warehouse gives to a name without quotes, or null if it still finds a name in any case. */
+  readonly unquotedNameCase: 'lower' | 'upper' | null;
   quoteIdentifier(identifier: string): string;
   formatTableName(table: KtxDialectTableRef): string;
   getLimitOffsetClause(limit: number, offset?: number): string;
