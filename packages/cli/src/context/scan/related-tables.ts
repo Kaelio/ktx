@@ -8,6 +8,8 @@ export interface KtxRelatedTables {
   related: Array<{ name: string; columns: string[] }>;
   /** Names of further tables, which show the subject of the database. */
   others: string[];
+  /** What each column with a declared key points to, as table.column. */
+  keyTargets: Map<string, string>;
 }
 
 const MAX_RELATED_TABLES = 5;
@@ -114,6 +116,9 @@ export function relatedTablesFinder(snapshot: KtxSchemaSnapshot): (table: KtxSch
         others.add(other.name);
       }
     }
-    return { related, others: [...others] };
+    const keyTargets = new Map(
+      table.foreignKeys.map((key) => [key.fromColumn.toLowerCase(), `${key.toTable}.${key.toColumn}`]),
+    );
+    return { related, others: [...others], keyTargets };
   };
 }

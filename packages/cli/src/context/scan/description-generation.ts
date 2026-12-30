@@ -350,14 +350,16 @@ function batchedPrompt(input: {
   tableMaxWords: number;
   columnMaxWords: number;
 }): KtxDescriptionPrompt {
+  const { related, others, keyTargets } = input.relatedTables;
   const columnLines = input.table.columns.map((column) => {
+    const target = keyTargets.get(column.name.toLowerCase());
+    const keyPart = target ? `, key to ${target}` : '';
     const typePart = column.type ? ` (${column.type})` : '';
     const commentPart = column.rawDescriptions?.db ? ` - ${column.rawDescriptions.db}` : '';
     const values = promptValues(input.sampleValues.get(column.name) ?? []);
-    return `- ${column.name}${typePart}${commentPart}${values ? `: ${values}` : ''}`;
+    return `- ${column.name}${typePart}${keyPart}${commentPart}${values ? `: ${values}` : ''}`;
   });
   const tableComment = input.table.rawDescriptions?.db;
-  const { related, others } = input.relatedTables;
   return {
     system: [
       'Analyze one database table and return structured JSON matching the supplied schema.',

@@ -409,7 +409,7 @@ describe('KtxDescriptionGenerator', () => {
       context: { runId: 'run-1' },
       dataSourceType: 'POSTGRESQL',
       supportsNestedAnalysis: false,
-      relatedTables: { related: [], others: [] },
+      relatedTables: { related: [], others: [], keyTargets: new Map() },
       table: {
         catalog: null,
         db: 'public',
@@ -462,7 +462,11 @@ describe('KtxDescriptionGenerator', () => {
       context: { runId: 'run-1' },
       dataSourceType: 'POSTGRESQL',
       supportsNestedAnalysis: false,
-      relatedTables: { related: [{ name: 'rsv', columns: ['cnf', 'arr'] }], others: ['rms', 'trc'] },
+      relatedTables: {
+        related: [{ name: 'rsv', columns: ['cnf', 'arr'] }],
+        others: ['rms', 'trc'],
+        keyTargets: new Map([['st', 'states.code']]),
+      },
       table: {
         catalog: null,
         db: 'public',
@@ -482,7 +486,7 @@ describe('KtxDescriptionGenerator', () => {
           'Table: fol - Folio lines',
           'Data source type: POSTGRESQL',
           'Columns with sample values:',
-          '- st (text) - State: OP, CL',
+          '- st (text), key to states.code - State: OP, CL',
           `- note (text): ${'x'.repeat(240)}...`,
           '- tags (jsonb): {"stays":"3"}',
           'Related tables:',
@@ -511,7 +515,7 @@ describe('KtxDescriptionGenerator', () => {
       context: { runId: 'run-1' },
       dataSourceType: 'POSTGRESQL',
       supportsNestedAnalysis: false,
-      relatedTables: { related: [], others: [] },
+      relatedTables: { related: [], others: [], keyTargets: new Map() },
       table: {
         catalog: null,
         db: 'public',
@@ -550,7 +554,7 @@ describe('KtxDescriptionGenerator', () => {
       context: { runId: 'run-1' },
       dataSourceType: 'POSTGRESQL',
       supportsNestedAnalysis: false,
-      relatedTables: { related: [], others: [] },
+      relatedTables: { related: [], others: [], keyTargets: new Map() },
       table: {
         catalog: null,
         db: 'public',
@@ -776,7 +780,7 @@ describe('KtxDescriptionGenerator resilience', () => {
         context: { runId: 'run-1', signal: controller.signal },
         dataSourceType: 'POSTGRESQL',
         supportsNestedAnalysis: false,
-      relatedTables: { related: [], others: [] },
+      relatedTables: { related: [], others: [], keyTargets: new Map() },
         table: {
           catalog: null,
           db: 'public',
@@ -931,7 +935,7 @@ describe('KtxDescriptionGenerator subprocess kill boundary', () => {
       context: { runId: 'run-1' },
       dataSourceType: 'POSTGRESQL',
       supportsNestedAnalysis: false,
-      relatedTables: { related: [], others: [] },
+      relatedTables: { related: [], others: [], keyTargets: new Map() },
       table: { catalog: null, db: 'public', name: 'orders', columns: [{ name: 'status', type: 'text' }] },
     });
 
@@ -967,7 +971,7 @@ describe('KtxDescriptionGenerator subprocess kill boundary', () => {
       context: { runId: 'run-1' },
       dataSourceType: 'POSTGRESQL',
       supportsNestedAnalysis: false,
-      relatedTables: { related: [], others: [] },
+      relatedTables: { related: [], others: [], keyTargets: new Map() },
       table: { catalog: null, db: 'public', name: 'orders', columns: [{ name: 'status', type: 'text' }] },
     });
 

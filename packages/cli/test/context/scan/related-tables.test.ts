@@ -32,8 +32,8 @@ function neighbors(tables: KtxSchemaTable[], of: KtxSchemaTable) {
     tables,
     metadata: {},
   };
-  const { related, others } = relatedTablesFinder(snapshot)(of);
-  return { related: related.map(({ name }) => name), others };
+  const { related, others, keyTargets } = relatedTablesFinder(snapshot)(of);
+  return { related: related.map(({ name }) => name), others, keyTargets: Object.fromEntries(keyTargets) };
 }
 
 describe('relatedTablesFinder', () => {
@@ -41,7 +41,7 @@ describe('relatedTablesFinder', () => {
     const lines = table('fol', ['fid', 'cnf']);
     const tables = [lines, table('msg', ['mid', 'cnf']), table('rsv', ['cnf', 'arr']), table('rms', ['rno'])];
 
-    expect(neighbors(tables, lines)).toEqual({ related: ['rsv', 'msg'], others: ['rms'] });
+    expect(neighbors(tables, lines)).toMatchObject({ related: ['rsv', 'msg'], others: ['rms'] });
   });
 
   it('finds a table that a key column is named after', () => {
@@ -59,7 +59,7 @@ describe('relatedTablesFinder', () => {
     ]);
 
     expect(neighbors([parent, child], parent).related).toEqual(['c']);
-    expect(neighbors([parent, child], child).related).toEqual(['p']);
+    expect(neighbors([parent, child], child)).toMatchObject({ related: ['p'], keyTargets: { b: 'p.a' } });
   });
 
   it('ignores columns that most tables have', () => {
@@ -77,6 +77,6 @@ describe('relatedTablesFinder', () => {
       table('clients', ['cust'], 'tenant_b'),
     ];
 
-    expect(neighbors(tables, orders)).toEqual({ related: ['clients'], others: [] });
+    expect(neighbors(tables, orders)).toMatchObject({ related: ['clients'], others: [] });
   });
 });
