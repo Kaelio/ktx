@@ -368,7 +368,7 @@ class DefaultSnowflakeDriverFactory implements KtxSnowflakeDriverFactory {
 
 class SnowflakeSdkDriver implements KtxSnowflakeDriver {
   private closeSdkOptions: Array<() => Promise<void>> = [];
-  private pool: ReturnType<typeof snowflake.createPool> | null = null;
+  private pool: Promise<ReturnType<typeof snowflake.createPool>> | null = null;
 
   constructor(
     private readonly resolved: KtxSnowflakeResolvedConnectionConfig,
@@ -498,8 +498,9 @@ class SnowflakeSdkDriver implements KtxSnowflakeDriver {
   }
 
   async cleanup(): Promise<void> {
-    const pool = this.pool;
+    const pendingPool = this.pool;
     this.pool = null;
+    const pool = await pendingPool;
     if (pool) {
       // Drain before clear so in-flight Snowflake statements finish before idle
       // sessions are closed.
@@ -520,10 +521,15 @@ class SnowflakeSdkDriver implements KtxSnowflakeDriver {
     }
   }
 
-  private async getPool(): Promise<ReturnType<typeof snowflake.createPool>> {
-    if (!this.pool) {
-      this.pool = snowflake.createPool(await this.resolveConnectionOptions(), this.poolPolicy());
-    }
+  /** Queries run in parallel, so they share the pending pool. A failed attempt is retried by the next query. */
+  private getPool(): Promise<ReturnType<typeof snowflake.createPool>> {
+    this.pool ??= this.resolveConnectionOptions().then(
+      (options) => snowflake.createPool(options, this.poolPolicy()),
+      (error: unknown) => {
+        this.pool = null;
+        throw error;
+      },
+    );
     return this.pool;
   }
 

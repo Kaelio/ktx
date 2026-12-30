@@ -409,8 +409,9 @@ describe('KtxSnowflakeScanConnector', () => {
 
     expect(createPool).not.toHaveBeenCalled();
 
-    await connector.executeReadOnly({ connectionId: 'warehouse', sql: 'select 1', maxRows: 1 }, { runId: 'run-1' });
-    await connector.executeReadOnly({ connectionId: 'warehouse', sql: 'select 1', maxRows: 1 }, { runId: 'run-1' });
+    const query = () =>
+      connector.executeReadOnly({ connectionId: 'warehouse', sql: 'select 1', maxRows: 1 }, { runId: 'run-1' });
+    await Promise.all([query(), query()]);
 
     expect(createPool).toHaveBeenCalledTimes(1);
     expect(createPool).toHaveBeenCalledWith(

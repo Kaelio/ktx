@@ -143,8 +143,7 @@ export class KtxDuckDbScanConnector implements KtxScanConnector {
   private readonly dbPath: string;
   private readonly now: () => Date;
   private readonly dialect = getSqlDialectForDriver('duckdb');
-  private instance: DuckDBInstance | null = null;
-  private connection: DuckDBConnection | null = null;
+  private opened: Promise<{ instance: DuckDBInstance; connection: DuckDBConnection }> | null = null;
 
   constructor(options: KtxDuckDbScanConnectorOptions) {
     this.connectionId = options.connectionId;
@@ -275,25 +274,32 @@ export class KtxDuckDbScanConnector implements KtxScanConnector {
   }
 
   async cleanup(): Promise<void> {
-    this.connection?.closeSync();
-    this.instance?.closeSync();
-    this.connection = null;
-    this.instance = null;
+    const pending = this.opened;
+    this.opened = null;
+    const opened = await pending;
+    opened?.connection.closeSync();
+    opened?.instance.closeSync();
   }
 
+  /** Queries run in parallel, so they share the pending connection. A failed attempt is retried by the next query. */
   private async db(): Promise<DuckDBConnection> {
-    if (!this.connection) {
-      // DuckDBInstance.create() creates the file if missing, so this pre-check
-      // enforces the never-create rule. Do not remove it.
-      if (!existsSync(this.dbPath) || !statSync(this.dbPath).isFile()) {
-        throw new Error(`File not found: ${this.dbPath}`);
-      }
-      this.instance = await DuckDBInstance.create(this.dbPath, { access_mode: 'read_only' });
-      const connection = await this.instance.connect();
-      await lockDuckDbQuerySettings(connection);
-      this.connection = connection;
+    this.opened ??= this.open().catch((error: unknown) => {
+      this.opened = null;
+      throw error;
+    });
+    return (await this.opened).connection;
+  }
+
+  private async open(): Promise<{ instance: DuckDBInstance; connection: DuckDBConnection }> {
+    // DuckDBInstance.create() creates the file if missing, so this pre-check
+    // enforces the never-create rule. Do not remove it.
+    if (!existsSync(this.dbPath) || !statSync(this.dbPath).isFile()) {
+      throw new Error(`File not found: ${this.dbPath}`);
     }
-    return this.connection;
+    const instance = await DuckDBInstance.create(this.dbPath, { access_mode: 'read_only' });
+    const connection = await instance.connect();
+    await lockDuckDbQuerySettings(connection);
+    return { instance, connection };
   }
 
   private async query(sql: string): Promise<Omit<KtxQueryResult, 'rowCount'>> {
