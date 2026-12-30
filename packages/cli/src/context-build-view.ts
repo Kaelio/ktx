@@ -919,7 +919,7 @@ export async function runContextBuild(
   const viewOpts = {
     styled: true,
     projectDir: args.projectDir,
-    notices: plan.notices ?? [],
+    notices: [...(plan.notices ?? [])],
     warnings: plan.warnings,
   };
   const paint = (hint: boolean) =>
@@ -1126,6 +1126,7 @@ export async function runContextBuild(
         });
       }
       if (failed) hasFailure = true;
+      viewOpts.notices.push(...(result?.notices ?? []));
 
       paint(true);
       publishSourceProgress(true);

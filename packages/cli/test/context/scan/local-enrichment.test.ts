@@ -1,3 +1,4 @@
+import { KTX_DESCRIPTION_PROMPT_VERSION } from '../../../src/context/scan/description-generation.js';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1551,6 +1552,7 @@ describe('local scan enrichment', () => {
           table: { catalog: null, db: 'public', name: 'customers' },
           tableDescription: 'Recovered customers description',
           columnDescriptions: { id: 'Recovered id' },
+          promptVersion: KTX_DESCRIPTION_PROMPT_VERSION,
         },
       ]),
       flush: vi.fn(async () => {}),
