@@ -376,6 +376,29 @@ describe('createKtxDiscoverDataService', () => {
       await expect(search('when is a copy written off after a loan')).resolves.toBe('write-off-policy');
     });
 
+    it('ranks a source by the words of its physical table', async () => {
+      for (const [name, table, description] of [
+        ['activity', 'public.activity', 'Monthly activity'],
+        ['z_fact', 'public.monthly_customer_orders', 'Main fact'],
+      ]) {
+        await project.fileStore.writeFile(
+          `semantic-layer/warehouse/${name}.yaml`,
+          `name: ${name}\ndescriptions:\n  user: ${description}\ntable: ${table}\ngrain: [id]\ncolumns:\n  - name: id\n    type: number\n`,
+          'ktx',
+          'ktx@example.com',
+          'seed source',
+        );
+      }
+
+      const results = await createKtxDiscoverDataService(project).search({
+        query: 'monthly customer orders',
+        connectionId: 'warehouse',
+        kinds: ['sl_source'],
+      });
+
+      expect(results.map((result) => result.id)).toEqual(['z_fact', 'activity']);
+    });
+
     it('uses the similarity of pages and sources when embeddings are available', async () => {
       await seedLibrary();
       const loanLike = /overdue|lent/i;

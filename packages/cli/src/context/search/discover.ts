@@ -161,15 +161,17 @@ function wordRelevance(queryWords: ReadonlySet<string>, items: readonly Item[]):
   const b = 0.75;
   const documents = items.map((item) => {
     const names = new Set(item.names.flatMap(wordsOf));
-    const texts = new Set(item.fields.filter((field) => PROSE.has(field.matchedOn)).map((field) => field.text));
-    const prose = [...texts].flatMap(wordsOf);
+    const texts = new Map(item.fields.map((field) => [field.text, field.matchedOn]));
+    const rest = [...texts].flatMap(([text, matchedOn]) =>
+      wordsOf(text).filter((word) => PROSE.has(matchedOn) || !names.has(word)),
+    );
     const counts = new Map<string, number>();
-    for (const word of [...names, ...names, ...prose]) {
+    for (const word of [...names, ...names, ...rest]) {
       if (queryWords.has(word)) {
         counts.set(word, (counts.get(word) ?? 0) + 1);
       }
     }
-    return { item, counts, length: names.size * 2 + prose.length };
+    return { item, counts, length: names.size * 2 + rest.length };
   });
   const averageLength = documents.reduce((sum, { length }) => sum + length, 0) / Math.max(1, documents.length);
   const rarity = new Map(
