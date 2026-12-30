@@ -7,6 +7,7 @@ import {
 import type { KtxEnrichedSchema } from './enrichment-types.js';
 import { type KtxRelationshipDetectionBudget, mapWithBudget } from './relationship-detection-budget.js';
 import {
+  chunkColumns,
   columnProfile,
   type KtxRelationshipColumnProfile,
   type KtxRelationshipProfileArtifact,
@@ -52,10 +53,14 @@ function listableTables(input: ListKtxDistinctValuesInput): ListableTable[] {
 }
 
 /** Reads the whole table: the profile sees only its first rows, which miss values when a table is sorted. */
-async function listTableValues(input: ListKtxDistinctValuesInput, table: ListableTable): Promise<void> {
-  const tableSql = input.dialect.formatTableName(table.ref);
+async function listColumnValues(
+  input: ListKtxDistinctValuesInput,
+  ref: KtxTableRef,
+  columns: readonly KtxRelationshipColumnProfile[],
+): Promise<void> {
+  const tableSql = input.dialect.formatTableName(ref);
   const limit = KTX_DATA_DICTIONARY_MAX_DISTINCT_VALUES + 1;
-  const sql = table.columns
+  const sql = columns
     .map((column, index) => {
       const columnSql = input.dialect.quoteIdentifier(column.column);
       const valuesSql = input.dialect.generateDistinctValuesQuery(tableSql, columnSql, limit, column.nativeType);
@@ -63,15 +68,15 @@ async function listTableValues(input: ListKtxDistinctValuesInput, table: Listabl
     })
     .join(' UNION ALL ');
   const result = await input.executor.executeReadOnly(
-    { connectionId: input.profile.connectionId, sql, maxRows: table.columns.length * limit },
+    { connectionId: input.profile.connectionId, sql, maxRows: columns.length * limit },
     input.ctx,
   );
 
-  const values = table.columns.map((): string[] => []);
+  const values = columns.map((): string[] => []);
   for (const [index, value] of result.rows) {
     values[Number(index)]?.push(String(value));
   }
-  table.columns.forEach((column, index) => {
+  columns.forEach((column, index) => {
     const listed = values[index] ?? [];
     if (
       listed.length <= KTX_DATA_DICTIONARY_MAX_DISTINCT_VALUES &&
@@ -97,7 +102,9 @@ export async function listKtxDistinctValues(input: ListKtxDistinctValuesInput): 
     },
     mapOne: async (table) => {
       try {
-        await listTableValues(input, table);
+        for (const columns of chunkColumns(table.columns)) {
+          await listColumnValues(input, table.ref, columns);
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         // A profile warning makes the next scan retry instead of reusing this result.
