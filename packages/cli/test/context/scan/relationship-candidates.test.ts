@@ -824,6 +824,25 @@ describe('relationship discovery candidates', () => {
     expect(generateKtxRelationshipDiscoveryCandidates(schema([accounts, invoices]))).toEqual([]);
   });
 
+  it.each([
+    ['Nullable(Int32)', 'Int32', true],
+    ['Int64', 'UInt32', true],
+    ['LowCardinality(Nullable(String))', 'String', true],
+    ['Nullable(UUID)', 'UUID', true],
+    ['Nullable(String)', 'Nullable(Int32)', false],
+    ['UINTEGER', 'BIGINT', true],
+    ['nvarchar', 'varchar', true],
+    ['interval', 'integer', false],
+  ])('pairs a %s column with a %s key: %s', (sourceType, targetType, expected) => {
+    const accounts = table('accounts-id', 'accounts', [
+      column('accounts-id', 'accounts-id-col', 'id', { nativeType: targetType, normalizedType: targetType }),
+    ]);
+    const orders = table('orders-id', 'orders', [
+      column('orders-id', 'orders-account-id-col', 'account_id', { nativeType: sourceType, normalizedType: sourceType }),
+    ]);
+    expect(generateKtxRelationshipDiscoveryCandidates(schema([accounts, orders]))).toHaveLength(expected ? 1 : 0);
+  });
+
   it('normalizes layer prefixes, punctuation, plural forms, and non-plural trailing s words', () => {
     expect(normalizeKtxRelationshipName('mart__Sales_Accounts')).toMatchObject({
       normalized: 'sales_accounts',

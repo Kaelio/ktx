@@ -194,9 +194,14 @@ describe('composite relationship discovery detector', () => {
     expect(warnings).toEqual(['composite_key_probe_failed:alerts:statement timeout']);
   });
 
-  it.each([['BYTES', 1], ['STRING', 0]] as const)(
-    'compares a BigQuery composite BYTES(16) key with a %s child component',
-    async (childType, expectedRelationships) => {
+  it.each([
+    ['bigquery', 'BYTES(16)', 'BYTES', 'string', 1],
+    ['bigquery', 'BYTES(16)', 'STRING', 'string', 0],
+    ['clickhouse', 'Date', 'Nullable(Date)', 'time', 1],
+    ['clickhouse', 'Date', 'Nullable(DateTime)', 'time', 0],
+  ] as const)(
+    'compares a %s composite %s key with a %s child component',
+    async (driver, lineType, otherType, dimensionType, expectedRelationships) => {
       const fixtureRoot = new URL('../../fixtures/relationship-benchmarks', import.meta.url);
       const fixture = await loadKtxRelationshipBenchmarkFixture(join(fixtureRoot.pathname, 'composite_keys_no_declared_constraints'));
       const snapshot = maskKtxRelationshipBenchmarkSnapshot(fixture.snapshot, 'declared_pks_and_declared_fks_removed');
@@ -209,12 +214,12 @@ describe('composite relationship discovery detector', () => {
         });
         for (const table of schema.tables) {
           const key = table.columns.find((item) => item.name === 'order_id')!;
-          key.nativeType = table.ref.name === 'order_lines' ? 'BYTES(16)' : childType;
-          key.normalizedType = getSqlDialectForDriver('bigquery').mapDataType(key.nativeType);
-          key.dimensionType = 'string';
+          key.nativeType = table.ref.name === 'order_lines' ? lineType : otherType;
+          key.normalizedType = getSqlDialectForDriver(driver).mapDataType(key.nativeType);
+          key.dimensionType = dimensionType;
         }
         const result = await discoverKtxCompositeRelationships({
-          connectionId: snapshot.connectionId, dialect: getSqlDialectForDriver('bigquery'), schema, profiles, executor, ctx,
+          connectionId: snapshot.connectionId, dialect: getSqlDialectForDriver(driver), schema, profiles, executor, ctx,
         });
         expect(result.relationships).toHaveLength(expectedRelationships);
       } finally {

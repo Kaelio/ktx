@@ -1,3 +1,4 @@
+import { ClickHouseError } from '@clickhouse/client';
 import { describe, expect, it, vi } from 'vitest';
 import { KtxQueryError } from '../../../src/errors.js';
 import { clickHouseClientConfigFromConfig, isKtxClickHouseConnectionConfig, KtxClickHouseScanConnector, prepareClickHouseReadOnlyQuery, type KtxClickHouseClientFactory } from '../../../src/connectors/clickhouse/connector.js';
@@ -421,6 +422,31 @@ describe('KtxClickHouseScanConnector', () => {
     await expect(execution).rejects.toThrow('query exceeded 5s');
     expect(capturedConfig?.clickhouse_settings?.max_execution_time).toBe(5);
     expect(capturedConfig?.request_timeout).toBe(10_000);
+  });
+
+  it('tells a query the server rejected from a lost connection', async () => {
+    const failWith = (error: Error) =>
+      new KtxClickHouseScanConnector({
+        connectionId: 'warehouse',
+        connection: { driver: 'clickhouse', host: 'ch.example.test', username: 'reader' },
+        clientFactory: {
+          createClient: () => ({
+            query: async () => {
+              throw error;
+            },
+            close: async () => undefined,
+          }),
+        },
+      }).executeReadOnly({ connectionId: 'warehouse', sql: 'select 1' }, { runId: 'scan-run-1' });
+
+    const rejected = new ClickHouseError({
+      message: 'There is no supertype for types UInt64, Int64',
+      code: '386',
+      type: 'NO_COMMON_TYPE',
+    });
+    await expect(failWith(rejected)).rejects.toThrow(new KtxQueryError(rejected.message));
+    await expect(failWith(rejected)).rejects.toBeInstanceOf(KtxQueryError);
+    await expect(failWith(new Error('socket hang up'))).rejects.not.toBeInstanceOf(KtxQueryError);
   });
 
   it('explains how to fix a user whose readonly = 1 refuses query settings', async () => {

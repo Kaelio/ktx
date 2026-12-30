@@ -1,4 +1,4 @@
-import { createClient } from '@clickhouse/client';
+import { ClickHouseError, createClient } from '@clickhouse/client';
 import { getSqlDialectForDriver } from '../../context/connections/dialects.js';
 import { resolveQueryDeadlineMs, queryDeadlineExceededError } from '../../context/connections/query-deadline.js';
 import { assertReadOnlySql, limitSqlForExecution } from '../../context/connections/read-only-sql.js';
@@ -668,6 +668,10 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
             'Set readonly = 2 for this user: it still blocks writes, but allows settings.',
           { cause: error },
         );
+      }
+      // The server returned this error; a dropped connection is a plain Error.
+      if (error instanceof ClickHouseError) {
+        throw new KtxQueryError(error.message, { cause: error });
       }
       throw error;
     }
