@@ -8,7 +8,6 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
 
-from semantic_layer.graph import RELATIONSHIP_INVERSE
 from semantic_layer.models import (
     MeasureGroup,
     Provenance,
@@ -112,11 +111,14 @@ class SqlGenerator:
         return quote_name(name, self.dialect)
 
     def generate(self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]) -> str:
-        native_source_ctes = self._build_source_ctes(plan, sources)
         if plan.has_fan_out and plan.measure_groups:
             outer_sql = self._generate_with_locality(plan, sources)
         else:
             outer_sql = self._generate_simple(plan, sources)
+        native_source_ctes = self._build_source_ctes(plan, sources)
+
+        if self._needs_join_nulls(plan):
+            outer_sql += "\nSETTINGS join_use_nulls = 1"
 
         outer_transpiled = self._transpile(outer_sql)
 
@@ -155,9 +157,9 @@ class SqlGenerator:
             parts.append(f"FROM {from_ref}")
 
         # JOINs
+        required = self._required_joins(plan, plan.joins)
         for join in plan.joins:
-            join_sql = self._build_join(join, sources, plan)
-            parts.append(join_sql)
+            parts.append(self._build_join(join, sources, join.to_source in required))
 
         # WHERE
         if plan.where_filters:
@@ -191,20 +193,40 @@ class SqlGenerator:
         if plan.limit is not None:
             parts.append(f"LIMIT {plan.limit}")
 
-        if self._needs_join_nulls(plan):
-            parts.append("SETTINGS join_use_nulls = 1")
-
         return "\n".join(parts)
 
     def _needs_join_nulls(self, plan: ResolvedPlan) -> bool:
         """ClickHouse fills the row a LEFT JOIN adds with 0 and '' unless told not to."""
-        locality = plan.has_fan_out and plan.measure_groups
-        return (
-            self.dialect == "clickhouse"
-            and plan.include_empty
-            and bool(plan.joins)
-            and not locality
+        if self.dialect != "clickhouse":
+            return False
+        if plan.has_fan_out and plan.measure_groups:
+            joined = [self._group_joins(group, plan) for group in plan.measure_groups]
+        else:
+            joined = [plan.joins]
+        return any(
+            join.to_source not in self._required_joins(plan, joins)
+            for joins in joined
+            for join in joins
         )
+
+    def _required_joins(
+        self, plan: ResolvedPlan, joins: list[ResolvedJoin]
+    ) -> set[str]:
+        """The joined sources that drop a row without a match.
+
+        Those that only measures or filters read must not: another measure still
+        counts the row.
+        """
+        if plan.include_empty and not (plan.has_fan_out and plan.measure_groups):
+            return set()
+        parents = {join.to_source: join.from_source for join in joins}
+        required: set[str] = set()
+        for dim in plan.dimensions:
+            for source in self._parser.extract_source_refs(dim.field):
+                while source in parents and source not in required:
+                    required.add(source)
+                    source = parents[source]
+        return required
 
     # ── Path B: Aggregate locality ─────────────────────────────────────
 
@@ -222,19 +244,12 @@ class SqlGenerator:
         # Compute per-CTE reachable dimensions
         per_cte_dims: dict[str, list[dict]] = {}
         for group in plan.measure_groups:
-            safe_adj = self._build_safe_adjacency(group)
             reachable = []
             for dk in all_dim_keys:
                 dim_sources = self._parser.extract_source_refs(dk["expr"])
-                can_reach = True
-                for ds in dim_sources:
-                    if ds == group.source_name:
-                        continue
-                    path = self._find_join_path_steps(group.source_name, ds, safe_adj)
-                    if not path and ds != group.source_name:
-                        can_reach = False
-                        break
-                if can_reach:
+                if all(
+                    self._safe_path(group, source) is not None for source in dim_sources
+                ):
                     reachable.append(dk)
             per_cte_dims[group.source_name] = reachable
 
@@ -280,7 +295,7 @@ class SqlGenerator:
                         }
                         missing_from_other = non_shared - other_aliases
                         if missing_from_other:
-                            shared = self._sources_every_group_joins(plan, safe_adj)
+                            shared = self._sources_every_group_joins(plan)
                             advice = (
                                 f"Group by columns of {' or '.join(shared)} instead, or query"
                                 if shared
@@ -381,16 +396,12 @@ class SqlGenerator:
         from_ref = self._source_ref(group.source_name, sources)
         parts.append(f"  FROM {from_ref}")
 
-        joined_sources = {group.source_name}
-        target_sources = self._collect_cte_target_sources(group, plan, dim_keys)
-        join_steps = self._build_group_join_steps(group, target_sources)
-        for join, next_source in join_steps:
-            if next_source in joined_sources:
-                continue
-            join_ref = self._source_ref(next_source, sources)
-            on = self._expand_computed_columns(join.on, sources)
-            parts.append(f"  JOIN {join_ref} ON {on}")
-            joined_sources.add(next_source)
+        joins = self._group_joins(group, plan)
+        required = self._required_joins(plan, joins)
+        for join in joins:
+            parts.append(
+                "  " + self._build_join(join, sources, join.to_source in required)
+            )
 
         if plan.where_filters:
             where_clauses = [
@@ -1011,9 +1022,9 @@ class SqlGenerator:
         self,
         join: ResolvedJoin,
         sources: dict[str, SourceDefinition],
-        plan: ResolvedPlan,
+        required: bool,
     ) -> str:
-        join_type = "LEFT JOIN" if plan.include_empty else "JOIN"
+        join_type = "JOIN" if required else "LEFT JOIN"
         # If to_source is an alias, resolve the actual source for the table ref
         actual_source = self._alias_map.get(join.to_source, join.to_source)
         if actual_source != join.to_source:
@@ -1200,80 +1211,38 @@ class SqlGenerator:
             f"ORDER BY field '{field}' is not a recognized measure or dimension in this query"
         )
 
-    def _collect_cte_target_sources(
-        self,
-        group: MeasureGroup,
-        plan: ResolvedPlan,
-        dim_keys: list[dict] | None = None,
-    ) -> set[str]:
-        """Collect sources needed for this CTE — only safely reachable ones."""
-        safe_adj = self._build_safe_adjacency(group)
-        target_sources: set[str] = set()
-
-        # Only include dimension sources reachable via safe edges
-        dims_to_check = (
-            dim_keys
-            if dim_keys is not None
-            else [{"expr": dim.field} for dim in plan.dimensions]
-        )
-        for dk in dims_to_check:
-            dim_sources = self._parser.extract_source_refs(dk["expr"])
-            for ds in dim_sources:
-                if ds == group.source_name:
-                    target_sources.add(ds)
-                    continue
-                path = self._find_join_path_steps(group.source_name, ds, safe_adj)
-                if path is not None:
-                    target_sources.add(ds)
-
-        for filter_expr in plan.where_filters:
-            target_sources |= self._parser.extract_source_refs(filter_expr)
-
-        known_sources = target_sources | {group.source_name}
-
-        # Include sources from measure-level filters
+    def _group_joins(
+        self, group: MeasureGroup, plan: ResolvedPlan
+    ) -> list[ResolvedJoin]:
+        """The joins that one pre-aggregation reads, without repeating its rows."""
+        exprs = [dim.field for dim in plan.dimensions] + plan.where_filters
         for m in group.measures:
-            if m.filter:
-                filter_sources = self._parser.extract_source_refs(m.filter)
-                for fs in filter_sources:
-                    if fs == group.source_name:
-                        target_sources.add(fs)
-                        continue
-                    path = self._find_join_path_steps(group.source_name, fs, safe_adj)
-                    if path is not None:
-                        target_sources.add(fs)
-                        known_sources.add(fs)
+            exprs += [m.expr, m.filter or ""]
+        targets = set().union(*map(self._parser.extract_source_refs, exprs))
 
-        # Include sources from measure expressions themselves
-        for m in group.measures:
-            measure_sources = self._parser.extract_source_refs(m.expr)
-            for ms in measure_sources:
-                if ms == group.source_name or ms in known_sources:
-                    target_sources.add(ms)
-                    continue
-                path = self._find_join_path_steps(group.source_name, ms, safe_adj)
-                if path is not None:
-                    target_sources.add(ms)
-                    known_sources.add(ms)
-
-        return target_sources
+        joins: list[ResolvedJoin] = []
+        for target in sorted(targets):
+            path = self._safe_path(group, target)
+            if path is None:
+                raise ValueError(
+                    f"Aggregate locality cannot safely reach '{target}' from "
+                    f"'{group.source_name}' without traversing one_to_many edges"
+                )
+            joins += [join for join in path if join not in joins]
+        return joins
 
     @staticmethod
-    def _build_safe_adjacency(
-        group: MeasureGroup,
-    ) -> dict[str, list[tuple[str, ResolvedJoin]]]:
-        """Build adjacency graph using only many_to_one and one_to_one edges."""
-        adjacency: dict[str, list[tuple[str, ResolvedJoin]]] = {}
-        for join in group.joins:
-            if join.relationship in ("many_to_one", "one_to_one"):
-                adjacency.setdefault(join.from_source, []).append(
-                    (join.to_source, join)
-                )
-            if RELATIONSHIP_INVERSE[join.relationship] in ("many_to_one", "one_to_one"):
-                adjacency.setdefault(join.to_source, []).append(
-                    (join.from_source, join)
-                )
-        return adjacency
+    def _safe_path(group: MeasureGroup, target: str) -> list[ResolvedJoin] | None:
+        """The joins from the group's source to `target`, if none repeats rows."""
+        by_target = {join.to_source: join for join in group.joins}
+        path: list[ResolvedJoin] = []
+        while target != group.source_name:
+            join = by_target.get(target)
+            if join is None or join.relationship == "one_to_many":
+                return None
+            path.insert(0, join)
+            target = join.from_source
+        return path
 
     def _resolve_having_for_locality(
         self,
@@ -1316,86 +1285,16 @@ class SqlGenerator:
                 zero = exp.Literal.number(0)
                 node.set("expression", exp.Nullif(this=divisor, expression=zero))
 
-    def _sources_every_group_joins(
-        self, plan: ResolvedPlan, safe_adj: dict[str, list[tuple[str, ResolvedJoin]]]
-    ) -> list[str]:
+    def _sources_every_group_joins(self, plan: ResolvedPlan) -> list[str]:
         """Sources whose columns can split the measures of every group."""
         return [
             source
             for source in sorted(plan.sources_used)
             if all(
-                group.source_name == source
-                or self._find_join_path_steps(group.source_name, source, safe_adj)
+                self._safe_path(group, source) is not None
                 for group in plan.measure_groups
             )
         ]
-
-    def _build_group_join_steps(
-        self, group: MeasureGroup, target_sources: set[str]
-    ) -> list[tuple[ResolvedJoin, str]]:
-        if not target_sources:
-            return []
-        source_name = group.source_name
-
-        adjacency = self._build_safe_adjacency(group)
-        steps: list[tuple[ResolvedJoin, str]] = []
-        seen_edges: set[tuple[str, str, str]] = set()
-
-        for target in sorted(target_sources - {source_name}):
-            path_steps = self._find_join_path_steps(source_name, target, adjacency)
-            if not path_steps:
-                raise ValueError(
-                    f"Aggregate locality cannot safely reach '{target}' from "
-                    f"'{source_name}' without traversing one_to_many edges"
-                )
-            for join, next_source in path_steps:
-                edge_key = (join.from_source, join.to_source, join.on)
-                if edge_key in seen_edges:
-                    continue
-                seen_edges.add(edge_key)
-                steps.append((join, next_source))
-
-        return steps
-
-    def _find_join_path_steps(
-        self,
-        start: str,
-        target: str,
-        adjacency: dict[str, list[tuple[str, ResolvedJoin]]],
-    ) -> list[tuple[ResolvedJoin, str]]:
-        if start == target:
-            return []
-
-        queue = [start]
-        parents: dict[str, tuple[str | None, ResolvedJoin | None]] = {
-            start: (None, None)
-        }
-
-        while queue:
-            current = queue.pop(0)
-            if current == target:
-                break
-
-            for next_source, join in adjacency.get(current, []):
-                if next_source in parents:
-                    continue
-                parents[next_source] = (current, join)
-                queue.append(next_source)
-
-        if target not in parents:
-            return []
-
-        steps: list[tuple[ResolvedJoin, str]] = []
-        current = target
-        while current != start:
-            parent, join = parents[current]
-            if parent is None or join is None:
-                break
-            steps.append((join, current))
-            current = parent
-
-        steps.reverse()
-        return steps
 
     def _source_ref(self, name: str, sources: dict[str, SourceDefinition]) -> str:
         """Get the FROM reference for a source (table or CTE name)."""
