@@ -568,9 +568,8 @@ describe('createKtxMcpServer', () => {
           {
             connectionId: 'warehouse',
             coverage: {
-              sampledRows: null,
-              valuesPerColumn: null,
               profiledColumns: 1,
+              fullyListedColumns: 0,
               syncId: 'sync-1',
               profiledAt: null,
             },
@@ -589,6 +588,7 @@ describe('createKtxMcpServer', () => {
                 cardinality: 3,
               },
             ],
+            matchCount: 1,
             misses: [],
           },
         ],

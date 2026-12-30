@@ -2,7 +2,9 @@ import type { KtxLocalProject } from '../../context/project/project.js';
 import { loadLatestSlDictionaryEntries, type SlDictionaryEntry } from './sl-dictionary-profile.js';
 
 type KtxDictionarySearchStatus = 'ready' | 'no_profile_artifact' | 'no_candidate_columns';
-type KtxDictionarySearchMissReason = 'no_profile_artifact' | 'no_candidate_columns' | 'value_not_in_sample';
+type KtxDictionarySearchMissReason = 'no_profile_artifact' | 'no_candidate_columns' | 'value_not_found';
+
+const MAX_MATCHES_PER_VALUE = 50;
 
 export interface KtxDictionarySearchInput {
   values: string[];
@@ -10,9 +12,8 @@ export interface KtxDictionarySearchInput {
 }
 
 interface KtxDictionarySearchCoverage {
-  sampledRows: number | null;
-  valuesPerColumn: number | null;
   profiledColumns: number;
+  fullyListedColumns: number;
   syncId: string | null;
   profiledAt: string | null;
 }
@@ -39,6 +40,8 @@ interface KtxDictionarySearchMiss {
 interface KtxDictionarySearchValueResult {
   value: string;
   matches: KtxDictionarySearchMatch[];
+  /** Matches found, including those left out of `matches`. */
+  matchCount: number;
   misses: KtxDictionarySearchMiss[];
 }
 
@@ -49,8 +52,6 @@ export interface KtxDictionarySearchResponse {
 
 interface RelationshipProfileArtifact {
   connectionId?: string;
-  profileSampleRows?: unknown;
-  sampleValuesPerColumn?: unknown;
   profiledAt?: unknown;
   extractedAt?: unknown;
 }
@@ -64,10 +65,6 @@ function uniqueSorted(values: Iterable<string>): string[] {
 function latestProfileSyncId(path: string): string | null {
   const parts = path.split('/');
   return parts.at(-3) ?? null;
-}
-
-function optionalNumber(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 function optionalString(value: unknown): string | null {
@@ -113,9 +110,8 @@ async function searchedConnection(
     return {
       connectionId,
       coverage: {
-        sampledRows: null,
-        valuesPerColumn: null,
         profiledColumns: 0,
+        fullyListedColumns: 0,
         syncId: null,
         profiledAt: null,
       },
@@ -128,9 +124,8 @@ async function searchedConnection(
   return {
     connectionId,
     coverage: {
-      sampledRows: optionalNumber(profile.profileSampleRows),
-      valuesPerColumn: optionalNumber(profile.sampleValuesPerColumn),
       profiledColumns: count,
+      fullyListedColumns: profiledColumnCount(entries.filter((entry) => entry.complete)),
       syncId: latestProfileSyncId(path),
       profiledAt: optionalString(profile.profiledAt) ?? optionalString(profile.extractedAt),
     },
@@ -152,9 +147,11 @@ function toMatch(entry: SlDictionaryEntry): KtxDictionarySearchMatch {
   };
 }
 
-function sortMatches(matches: KtxDictionarySearchMatch[]): KtxDictionarySearchMatch[] {
+function rankMatches(matches: KtxDictionarySearchMatch[], value: string): KtxDictionarySearchMatch[] {
+  const isPartial = (match: KtxDictionarySearchMatch) => match.matchedValue.toLowerCase() !== value.toLowerCase();
   return matches.sort(
     (left, right) =>
+      Number(isPartial(left)) - Number(isPartial(right)) ||
       left.connectionId.localeCompare(right.connectionId) ||
       left.sourceName.localeCompare(right.sourceName) ||
       left.columnName.localeCompare(right.columnName) ||
@@ -163,7 +160,7 @@ function sortMatches(matches: KtxDictionarySearchMatch[]): KtxDictionarySearchMa
 }
 
 function missReason(status: KtxDictionarySearchStatus): KtxDictionarySearchMissReason {
-  return status === 'ready' ? 'value_not_in_sample' : status;
+  return status === 'ready' ? 'value_not_found' : status;
 }
 
 export function createKtxDictionarySearchService(project: KtxLocalProject): {
@@ -195,11 +192,15 @@ export function createKtxDictionarySearchService(project: KtxLocalProject): {
       return {
         searched,
         results: input.values.map((value) => {
-          const matches = sortMatches(entries.filter((entry) => entryMatchesValue(entry, value)).map(toMatch));
+          const matches = rankMatches(
+            entries.filter((entry) => entryMatchesValue(entry, value)).map(toMatch),
+            value,
+          );
           const matchedConnections = new Set(matches.map((match) => match.connectionId));
           return {
             value,
-            matches,
+            matches: matches.slice(0, MAX_MATCHES_PER_VALUE),
+            matchCount: matches.length,
             misses: searched
               .filter((connection) => !matchedConnections.has(connection.connectionId))
               .map((connection) => ({

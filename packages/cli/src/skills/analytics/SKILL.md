@@ -30,7 +30,7 @@ You have access to ktx MCP tools for data discovery, semantic-layer analysis, ra
 - Prefer the semantic layer over raw SQL when both can answer the question; measures are the source of truth.
 - Read entity details before writing SQL against an unfamiliar table. Do not assume column names.
 - Treat `sql_execution` as read-only. Writes are rejected by the server.
-- Validate value mentions with `dictionary_search` instead of guessing case or spelling. Treat a `dictionary_search` miss as non-authoritative. The index is built from profile-sampled values, so a missing value may simply have been outside the sample. Follow up with `sql_execution` against the most plausible columns before concluding the value is absent.
+- Validate value mentions with `dictionary_search` instead of guessing case or spelling. It covers text columns with up to 200 distinct values, as of the last scan. After a miss, use `sql_execution` to check plausible columns it doesn't cover, such as names, IDs, and free text, before concluding the value is absent. If `fullyListedColumns` is lower than `profiledColumns`, check the plausible low-cardinality columns too.
 - `connectionId` scoping when `connection_list` shows multiple connections:
   - Always pass it: `entity_details`, `sl_read_source`, `sql_execution`.
   - Pass it when intent pins a warehouse, otherwise omit for unscoped discovery: `sl_query`, `discover_data`, `dictionary_search`.
