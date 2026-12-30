@@ -1,25 +1,7 @@
 import { PGlite } from '@electric-sql/pglite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { KtxPostgresScanConnector, type KtxPostgresPoolFactory } from '../../../src/connectors/postgres/connector.js';
-
-function pglitePoolFactory(db: PGlite): KtxPostgresPoolFactory {
-  return {
-    createPool() {
-      return {
-        async connect() {
-          return {
-            async query(sql: string, params?: unknown[]) {
-              const result = await db.query<Record<string, unknown>>(sql, params);
-              return { rows: result.rows, fields: result.fields };
-            },
-            release() {},
-          };
-        },
-        async end() {},
-      };
-    },
-  };
-}
+import { KtxPostgresScanConnector } from '../../../src/connectors/postgres/connector.js';
+import { pglitePoolFactory } from './pglite-pool.js';
 
 function connectorFor(db: PGlite): KtxPostgresScanConnector {
   return new KtxPostgresScanConnector({
