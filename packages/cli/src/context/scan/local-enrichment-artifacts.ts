@@ -1,6 +1,6 @@
 import YAML from 'yaml';
 import { joinConditionColumns } from '../../context/sl/join-key-format.js';
-import { assignSourceNames, buildJoinsBySource, buildLiveDatabaseManifestShards, buildTableRef, type LiveDatabaseManifestExistingDescriptions, type LiveDatabaseManifestJoinData, type LiveDatabaseManifestJoinEntry, type LiveDatabaseManifestShard, type LiveDatabaseManifestTableData } from '../../context/ingest/adapters/live-database/manifest.js';
+import { assignSourceNames, buildJoinsBySource, buildLiveDatabaseManifestShards, buildTableRef, joinIdentity, type LiveDatabaseManifestExistingDescriptions, type LiveDatabaseManifestJoinData, type LiveDatabaseManifestJoinEntry, type LiveDatabaseManifestShard, type LiveDatabaseManifestTableData } from '../../context/ingest/adapters/live-database/manifest.js';
 import type { TableUsageOutput } from '../../context/ingest/adapters/historic-sql/skill-schemas.js';
 import type { KtxScanRelationshipConfig } from '../project/config.js';
 import type { KtxLocalProject } from '../../context/project/project.js';
@@ -67,6 +67,7 @@ interface ExistingManifestState {
   descriptions: Map<string, LiveDatabaseManifestExistingDescriptions>;
   /** Keyed by source name; descriptions and usage are keyed by table ref. */
   preservedJoins: Map<string, LiveDatabaseManifestJoinEntry[]>;
+  unmatchedRowShares: Map<string, number>;
   usage: Map<string, TableUsageOutput>;
 }
 
@@ -178,6 +179,7 @@ function acceptedRelationshipJoins(
     relationship: relationship.relationshipType,
     source: relationship.source,
     ...(relationship.keyFormat ? { keyFormat: relationship.keyFormat } : {}),
+    ...(relationship.unmatchedRowShare ? { unmatchedRowShare: relationship.unmatchedRowShare } : {}),
   }));
 }
 
@@ -311,6 +313,7 @@ async function loadExistingManifestState(
 ): Promise<ExistingManifestState> {
   const descriptions = new Map<string, LiveDatabaseManifestExistingDescriptions>();
   const preservedJoins = new Map<string, LiveDatabaseManifestJoinEntry[]>();
+  const unmatchedRowShares = new Map<string, number>();
   const usage = new Map<string, TableUsageOutput>();
   const entries: Array<[string, LiveDatabaseManifestShard['tables'][string]]> = [];
   const listed = await project.fileStore.listFiles(schemaDir(connectionId)).catch(() => ({ files: [] }));
@@ -356,29 +359,33 @@ async function loadExistingManifestState(
     if (sourceName === undefined || !columnsBySource.has(sourceName)) {
       continue;
     }
-    const joins = (entry.joins ?? [])
-      .map((join) =>
-        sourceName === name
-          ? join
-          : { ...join, to: join.to === name ? sourceName : join.to, on: renameQualifier(join.on, name, sourceName) },
-      )
-      .filter(
-        (join) =>
-          (join.source === 'manual' ||
-            // An inferred join on a shared name may have been found for the other table.
-            (join.source === 'inferred' &&
-              !sharedNames.has(name) &&
-              !sharedNames.has(join.to) &&
-              !refusedKeys.has(joinKey(sourceName, join)))) &&
-          (columnsBySource.has(join.to) || siblingTargets.has(join.to)) &&
-          joinReferencesExistingColumns(join, columnsBySource),
-      );
+    const namedJoins = (entry.joins ?? []).map((join) =>
+      sourceName === name
+        ? join
+        : { ...join, to: join.to === name ? sourceName : join.to, on: renameQualifier(join.on, name, sourceName) },
+    );
+    for (const join of namedJoins) {
+      if (join.unmatched_row_share !== undefined && !sharedNames.has(name) && !sharedNames.has(join.to)) {
+        unmatchedRowShares.set(joinIdentity(sourceName, join), join.unmatched_row_share);
+      }
+    }
+    const joins = namedJoins.filter(
+      (join) =>
+        (join.source === 'manual' ||
+          // An inferred join on a shared name may have been found for the other table.
+          (join.source === 'inferred' &&
+            !sharedNames.has(name) &&
+            !sharedNames.has(join.to) &&
+            !refusedKeys.has(joinKey(sourceName, join)))) &&
+        (columnsBySource.has(join.to) || siblingTargets.has(join.to)) &&
+        joinReferencesExistingColumns(join, columnsBySource),
+    );
     if (joins.length > 0) {
       preservedJoins.set(sourceName, joins);
     }
   }
 
-  return { sourceNames, descriptions, preservedJoins, usage };
+  return { sourceNames, descriptions, preservedJoins, unmatchedRowShares, usage };
 }
 
 /**
@@ -523,6 +530,7 @@ export async function writeLocalScanManifestShards(
     joins: relationshipJoins(input.snapshot, input.relationshipUpdate),
     existingDescriptions: existing.descriptions,
     existingPreservedJoins: existing.preservedJoins,
+    existingUnmatchedRowShares: existing.unmatchedRowShares,
     existingUsage: existing.usage,
     federatedSiblingTargets: siblingTargets,
     mapColumnType: (dimensionType) => dimensionType,

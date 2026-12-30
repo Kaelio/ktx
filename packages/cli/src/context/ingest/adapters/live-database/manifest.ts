@@ -36,6 +36,8 @@ export interface LiveDatabaseManifestJoinEntry {
   on: string;
   relationship: string;
   source: string;
+  /** Share of this table's rows that match no row in `to`, as of the scan. */
+  unmatched_row_share?: number;
 }
 
 interface LiveDatabaseManifestTableEntry {
@@ -74,6 +76,7 @@ export interface LiveDatabaseManifestJoinData {
   relationship: string;
   source: 'formal' | 'inferred' | 'manual';
   keyFormat?: JoinKeyFormat;
+  unmatchedRowShare?: { from?: number; to?: number };
 }
 
 export interface LiveDatabaseManifestExistingDescriptions {
@@ -89,6 +92,8 @@ export interface BuildLiveDatabaseManifestShardsInput {
   sourceNames: ReadonlyMap<string, string>;
   mapColumnType: (nativeType: string) => string;
   existingPreservedJoins?: Map<string, LiveDatabaseManifestJoinEntry[]>;
+  /** Keyed by `joinIdentity`. Used for joins that this scan did not measure. */
+  existingUnmatchedRowShares?: ReadonlyMap<string, number>;
   existingDescriptions?: Map<string, LiveDatabaseManifestExistingDescriptions>;
   existingUsage?: Map<string, TableUsageOutput>;
   // Table refs owned by other federated members; declared cross-DB joins to
@@ -245,6 +250,15 @@ function comparedColumns(on: string): string {
   return terms.every((term) => COLUMN_EQUALITY.test(term)) ? terms.sort().join(' AND ') : columns;
 }
 
+/** A join as written, including any rewrite of its keys, because that changes which rows match. */
+export function joinIdentity(sourceName: string, join: LiveDatabaseManifestJoinEntry): string {
+  return JSON.stringify([sourceName, join.to, join.on]);
+}
+
+function rowShareField(share: number | undefined): Pick<LiveDatabaseManifestJoinEntry, 'unmatched_row_share'> {
+  return share === undefined ? {} : { unmatched_row_share: share };
+}
+
 function addJoinOnce(
   joinsBySource: Map<string, LiveDatabaseManifestJoinEntry[]>,
   sourceName: string,
@@ -252,13 +266,19 @@ function addJoinOnce(
 ): void {
   const joins = joinsBySource.get(sourceName) ?? [];
   const columns = comparedColumns(join.on);
-  const existing = joins.findIndex(
+  const index = joins.findIndex(
     (candidate) => candidate.to === join.to && comparedColumns(candidate.on) === columns,
   );
-  if (existing === -1) {
+  const existing = joins[index];
+  if (!existing) {
     joins.push(join);
-  } else if (join.source === 'manual' && joins[existing]?.source === 'inferred') {
-    joins[existing] = join;
+  } else {
+    const [kept, dropped] =
+      join.source === 'manual' && existing.source === 'inferred' ? [join, existing] : [existing, join];
+    joins[index] = {
+      ...kept,
+      ...rowShareField(kept.unmatched_row_share ?? (kept.on === dropped.on ? dropped.unmatched_row_share : undefined)),
+    };
   }
   joinsBySource.set(sourceName, joins);
 }
@@ -309,6 +329,7 @@ export function buildJoinsBySource(
       on: joinCondition(from, join.fromColumns, to, join.toColumns, join.keyFormat),
       relationship,
       source: join.source,
+      ...rowShareField(join.unmatchedRowShare?.from),
     });
 
     // Reverse direction only when the target is a local table in THIS snapshot;
@@ -320,6 +341,7 @@ export function buildJoinsBySource(
         on: joinCondition(localTo, join.toColumns, from, join.fromColumns, join.keyFormat),
         relationship: reverseRelationship,
         source: join.source,
+        ...rowShareField(join.unmatchedRowShare?.to),
       });
     }
   }
@@ -399,7 +421,12 @@ export function buildLiveDatabaseManifestShards(
 
     const tableJoins = joinsBySource.get(sourceName);
     if (tableJoins && tableJoins.length > 0) {
-      entry.joins = tableJoins;
+      entry.joins = tableJoins.map((join) => ({
+        ...join,
+        ...rowShareField(
+          join.unmatched_row_share ?? input.existingUnmatchedRowShares?.get(joinIdentity(sourceName, join)),
+        ),
+      }));
     }
 
     shard.tables[sourceName] = entry;

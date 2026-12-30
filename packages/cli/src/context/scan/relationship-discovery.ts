@@ -30,6 +30,7 @@ import {
   profileKtxRelationshipSchema,
 } from './relationship-profiling.js';
 import { validateKtxRelationshipDiscoveryCandidates } from './relationship-validation.js';
+import { measureKtxUnmatchedJoinRows } from './unmatched-join-rows.js';
 import type {
   KtxProgressPort,
   KtxScanConnector,
@@ -346,9 +347,23 @@ export async function discoverKtxRelationships(
     .map(relationshipFromComposite);
   const relationshipsForAcceptance = formalMetadata.accepted.concat(inferredAccepted, compositeAccepted);
   const acceptedById = new Map(relationshipsForAcceptance.map((relationship) => [relationship.id, relationship]));
-  const accepted = Array.from(acceptedById.values()).sort((left, right) =>
+  let accepted = Array.from(acceptedById.values()).sort((left, right) =>
     relationshipId(left).localeCompare(relationshipId(right)),
   );
+  if (executor && input.dialect) {
+    const measured = await measureKtxUnmatchedJoinRows({
+      connectionId: input.connectionId,
+      dialect: input.dialect,
+      relationships: accepted,
+      executor,
+      ctx: input.context,
+      concurrency: input.settings.validationConcurrency,
+      budget,
+      ...(input.progress ? { progress: input.progress } : {}),
+    });
+    accepted = measured.relationships;
+    warnings.push(...measured.warnings);
+  }
   const rejected = graph.relationships
     .filter((candidate) => candidate.status === 'rejected')
     .map(relationshipFromResolved);

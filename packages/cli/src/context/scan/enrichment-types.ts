@@ -49,6 +49,8 @@ export interface KtxEnrichedRelationship {
   isPrimaryKeyReference: boolean;
   /** Set when the two columns only match after this rewrite of their values. */
   keyFormat?: JoinKeyFormat;
+  /** Share of each side's rows that match no row on the other side. Unset when not measured or the table is empty. */
+  unmatchedRowShare?: { from?: number; to?: number };
 }
 
 export interface KtxEnrichedSchema {
