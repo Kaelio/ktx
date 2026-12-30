@@ -865,6 +865,41 @@ describe('writeLocalScanEnrichmentArtifacts', () => {
     ]);
   });
 
+  it.each([
+    { name: 'removes an earlier inferred join that this run checked and refused', reason: 'repeated_target_keys', source: 'inferred', kept: false },
+    { name: 'keeps an earlier inferred join whose check failed', reason: 'validation_query_failed', source: 'inferred', kept: true },
+    { name: 'keeps a manual join that this run refused', reason: 'repeated_target_keys', source: 'manual', kept: true },
+  ])('$name', async ({ reason, source, kept }) => {
+    const path = 'semantic-layer/warehouse/_schema/public.yaml';
+    const forward = { to: 'customers', on: 'orders.customer_id = customers.id', relationship: 'many_to_one', source };
+    const reverse = { to: 'orders', on: 'customers.id = orders.customer_id', relationship: 'one_to_many', source };
+    const stored = {
+      tables: {
+        customers: { table: 'public.customers', columns: [{ name: 'id', type: 'number' }], joins: [reverse] },
+        orders: { table: 'public.orders', columns: [{ name: 'customer_id', type: 'number' }], joins: [forward] },
+      },
+    };
+    await project.fileStore.writeFile(path, YAML.stringify(stored), 'ktx', 'ktx@example.com', 'Seed joins');
+    const run = enrichment();
+    run.snapshot = { ...run.snapshot, tables: run.snapshot.tables.map((table) => ({ ...table, foreignKeys: [] })) };
+    run.relationshipUpdate = { connectionId: 'warehouse', accepted: [], rejected: [], skipped: [] };
+    run.resolvedRelationships = run.resolvedRelationships!.map((candidate) => ({
+      ...candidate,
+      status: 'review',
+      validation: { ...candidate.validation, reasons: [reason] },
+    }));
+
+    await writeLocalScanEnrichmentArtifacts({
+      project, connectionId: 'warehouse', driver: 'postgres', syncId: 'sync-refused', enrichment: run, dryRun: false,
+    });
+
+    const { tables } = YAML.parse((await project.fileStore.readFile(path)).content) as {
+      tables: Record<string, { joins?: unknown[] }>;
+    };
+    expect(tables.orders?.joins).toEqual(kept ? [forward] : undefined);
+    expect(tables.customers?.joins).toEqual(kept ? [reverse] : undefined);
+  });
+
   it('writes structural manifest shards without enrichment artifacts', async () => {
     await project.fileStore.writeFile(
       'semantic-layer/warehouse/_schema/public.yaml',

@@ -142,7 +142,7 @@ describe('relationship profiling', () => {
     }));
     const sql = coverageQueries.mock.calls[0]?.[0].sql;
     expect(sql).toContain('SELECT DISTINCT `account_id` AS value');
-    expect(sql).toContain('SELECT DISTINCT `id` AS value');
+    expect(sql).toContain('SELECT `id` AS value');
   });
 
   it('keeps profiling on the batched table path', async () => {

@@ -221,12 +221,14 @@ function buildCompositeCoverageSql(input: {
     `SELECT DISTINCT${top ? ` ${top}` : ''} ${aliasedTupleSelect(input.dialect, input.childColumns)} FROM ${childTableSql}`,
     `WHERE ${nonNullPredicate(input.dialect, input.childColumns)}${limit}`,
     '), parent_values AS (',
-    `SELECT DISTINCT ${aliasedTupleSelect(input.dialect, input.parentColumns)}, 1 AS matched FROM ${parentTableSql}`,
+    `SELECT ${aliasedTupleSelect(input.dialect, input.parentColumns)}, 1 AS matched, COUNT(*) AS key_rows FROM ${parentTableSql}`,
     `WHERE ${nonNullPredicate(input.dialect, input.parentColumns)}`,
+    `GROUP BY ${input.parentColumns.map((column) => input.dialect.quoteIdentifier(column)).join(', ')}`,
     ')',
     'SELECT',
     '(SELECT COUNT(*) FROM child_values) AS child_distinct,',
     '(SELECT COUNT(*) FROM parent_values) AS parent_distinct,',
+    '(SELECT SUM(key_rows) FROM parent_values) AS parent_rows,',
     ...input.parentColumns.map((_, index) => `(SELECT COUNT(DISTINCT c${index}) FROM parent_values) AS parent_c${index}_distinct,`),
     // ClickHouse fills unmatched rows with defaults instead of NULL, so a marker tells them apart.
     'SUM(CASE WHEN parent_values.matched = 1 THEN 1 ELSE 0 END) AS overlap,',
@@ -437,6 +439,7 @@ function columnsByName(table: KtxEnrichedTable): Map<string, KtxEnrichedColumn> 
 interface TupleCoverage {
   childDistinct: number;
   parentDistinct: number;
+  parentRows: number;
   overlap: number;
   violationCount: number;
   parentColumnDistincts: number[];
@@ -477,6 +480,7 @@ async function queryTupleCoverage(input: {
   return {
     childDistinct: numberAt(result, 'child_distinct'),
     parentDistinct: numberAt(result, 'parent_distinct'),
+    parentRows: numberAt(result, 'parent_rows'),
     overlap: numberAt(result, 'overlap'),
     violationCount: numberAt(result, 'violation_count'),
     parentColumnDistincts: input.columns.map((_, index) => numberAt(result, `parent_c${index}_distinct`)),
@@ -661,6 +665,9 @@ export async function discoverKtxCompositeRelationships(
             }
             if (await isCoarserThanSource({ sourceTable, target: table, key, shared: columns })) {
               doubts.push('source_has_finer_shared_key');
+            }
+            if (coverage.parentRows > coverage.parentDistinct) {
+              doubts.push('repeated_target_keys');
             }
           }
           const relationship = compositeRelationship({ sourceTable, targetKey, coverage, doubts });

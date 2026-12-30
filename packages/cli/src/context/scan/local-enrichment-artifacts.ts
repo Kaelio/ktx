@@ -1,6 +1,6 @@
 import YAML from 'yaml';
 import { joinConditionColumns } from '../../context/sl/join-key-format.js';
-import { buildLiveDatabaseManifestShards, buildTableRef, type LiveDatabaseManifestExistingDescriptions, type LiveDatabaseManifestJoinData, type LiveDatabaseManifestJoinEntry, type LiveDatabaseManifestShard, type LiveDatabaseManifestTableData } from '../../context/ingest/adapters/live-database/manifest.js';
+import { buildJoinsByTable, buildLiveDatabaseManifestShards, buildTableRef, type LiveDatabaseManifestExistingDescriptions, type LiveDatabaseManifestJoinData, type LiveDatabaseManifestJoinEntry, type LiveDatabaseManifestShard, type LiveDatabaseManifestTableData } from '../../context/ingest/adapters/live-database/manifest.js';
 import type { TableUsageOutput } from '../../context/ingest/adapters/historic-sql/skill-schemas.js';
 import type { KtxScanRelationshipConfig } from '../project/config.js';
 import type { KtxLocalProject } from '../../context/project/project.js';
@@ -13,6 +13,7 @@ import {
   buildKtxRelationshipDiagnostics,
   emptyKtxRelationshipProfileArtifact,
 } from './relationship-diagnostics.js';
+import { wasKtxRelationshipChecked } from './relationship-validation.js';
 import type { KtxConnectionDriver, KtxSchemaColumn, KtxSchemaSnapshot, KtxSchemaTable } from './types.js';
 
 const LIVE_DATABASE_ADAPTER = 'live-database';
@@ -30,6 +31,8 @@ export interface WriteLocalScanManifestShardsInput {
   dryRun: boolean;
   descriptionUpdates?: KtxLocalScanEnrichmentResult['descriptionUpdates'];
   relationshipUpdate?: KtxLocalScanEnrichmentResult['relationshipUpdate'];
+  /** Joins that this run checked and did not accept. Earlier inferred copies of them are removed. */
+  refusedJoins?: readonly LiveDatabaseManifestJoinData[];
   /**
    * When set, write only the shards that contain one of these tables. All shards
    * are still built (so merging preserves prior content); the unlisted shards are
@@ -166,6 +169,23 @@ function acceptedRelationshipJoins(
   }));
 }
 
+function refusedJoins(enrichment: KtxLocalScanEnrichmentResult): LiveDatabaseManifestJoinData[] {
+  return [...(enrichment.resolvedRelationships ?? []), ...(enrichment.compositeRelationships ?? [])]
+    .filter((candidate) => candidate.status !== 'accepted' && wasKtxRelationshipChecked(candidate))
+    .map((candidate) => ({
+      fromTable: candidate.from.table.name,
+      fromColumns: candidate.from.columns,
+      toTable: candidate.to.table.name,
+      toColumns: candidate.to.columns,
+      relationship: candidate.relationshipType,
+      source: 'inferred',
+    }));
+}
+
+function joinKey(tableName: string, join: LiveDatabaseManifestJoinEntry): string {
+  return JSON.stringify([tableName, join.to, join.relationship, joinConditionColumns(join.on)]);
+}
+
 function relationshipJoins(
   snapshot: KtxSchemaSnapshot,
   relationshipUpdate: KtxLocalScanEnrichmentResult['relationshipUpdate'] | undefined,
@@ -243,12 +263,20 @@ async function loadExistingManifestState(
   connectionId: string,
   snapshot: KtxSchemaSnapshot,
   siblingTargets: Set<string>,
+  refused: readonly LiveDatabaseManifestJoinData[] = [],
 ): Promise<ExistingManifestState> {
   const descriptions = new Map<string, LiveDatabaseManifestExistingDescriptions>();
   const preservedJoins = new Map<string, LiveDatabaseManifestJoinEntry[]>();
   const usage = new Map<string, TableUsageOutput>();
   const validTableNames = new Set(snapshot.tables.map((table) => table.name));
   const columnsByTable = validColumns(snapshot);
+  const refusedKeys = new Set(
+    refused.flatMap((join) =>
+      [...buildJoinsByTable(validTableNames, [join], new Map())].flatMap(([tableName, entries]) =>
+        entries.map((entry) => joinKey(tableName, entry)),
+      ),
+    ),
+  );
 
   let files: string[];
   try {
@@ -284,7 +312,8 @@ async function loadExistingManifestState(
         }
         const joins = (entry.joins ?? []).filter((join) => {
           return (
-            (join.source === 'manual' || join.source === 'inferred') &&
+            (join.source === 'manual' ||
+              (join.source === 'inferred' && !refusedKeys.has(joinKey(tableName, join)))) &&
             (validTableNames.has(join.to) || siblingTargets.has(join.to)) &&
             joinReferencesExistingColumns(join, columnsByTable)
           );
@@ -434,6 +463,7 @@ export async function writeLocalScanManifestShards(
     input.connectionId,
     input.snapshot,
     siblingTargets,
+    input.refusedJoins,
   );
   const { shards } = buildLiveDatabaseManifestShards({
     connectionType: input.driver.toUpperCase(),
@@ -630,6 +660,7 @@ export async function writeLocalScanEnrichmentArtifacts(
     snapshot: input.enrichment.snapshot,
     descriptionUpdates: input.enrichment.descriptionUpdates,
     relationshipUpdate: input.enrichment.relationshipUpdate,
+    refusedJoins: refusedJoins(input.enrichment),
     dryRun: false,
   });
 
