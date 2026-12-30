@@ -17,7 +17,6 @@ interface SimpleMeasureDefinition {
   label?: string;
   description?: string;
   filter?: string;
-  cumulative?: boolean;
 }
 
 type MeasureDefinition =
@@ -101,6 +100,7 @@ interface MetricFlowMetricInput {
   name: string;
   alias?: string;
   offset_window?: string;
+  offset_to_grain?: string;
   filter?: string | string[];
 }
 
@@ -451,18 +451,55 @@ class MetricflowDeepParser {
     return [];
   }
 
+  /**
+   * Leave out metrics without a ktx equivalent, and metrics that use them. Imported as plain
+   * measures they would return a number that is not the metric, such as all revenue for
+   * revenue to date.
+   */
+  private dropUnsupportedMetrics(metrics: MetricFlowMetric[], warnings: string[]): MetricFlowMetric[] {
+    const reasons = new Map<string, string>();
+    for (const metric of metrics) {
+      const shifted = this.getReferencedMetrics(metric).find((ref) => ref.offset_window || ref.offset_to_grain);
+      if (metric.type === 'conversion' || metric.type === 'cumulative') {
+        reasons.set(metric.name, `${metric.type} metrics are not yet supported`);
+      } else if (shifted) {
+        reasons.set(metric.name, `the time offset of '${shifted.name}' is not yet supported`);
+      }
+    }
+
+    // A metric can come before the metrics it uses, so repeat until nothing changes.
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const metric of metrics) {
+        const unsupported = this.getReferencedMetrics(metric).find((ref) => reasons.has(ref.name));
+        if (unsupported && !reasons.has(metric.name)) {
+          reasons.set(metric.name, `it uses '${unsupported.name}', which is not supported`);
+          changed = true;
+        }
+      }
+    }
+
+    for (const [name, reason] of reasons) {
+      this.logger.debug(`Skipping metric '${name}': ${reason}`);
+      warnings.push(`Metric '${name}': ${reason}, skipped`);
+    }
+    return metrics.filter((metric) => !reasons.has(metric.name));
+  }
+
   private resolveMetrics(
-    metrics: MetricFlowMetric[],
+    allMetrics: MetricFlowMetric[],
     measureToModel: Map<string, string>,
     models: ParsedSemanticModel[],
     warnings: string[],
   ): ParsedCrossModelMetric[] {
     const crossModelMetrics: ParsedCrossModelMetric[] = [];
+    const metrics = this.dropUnsupportedMetrics(allMetrics, warnings);
 
-    // Build metric→model index from simple/cumulative metrics (needed for derived-of-derived resolution)
+    // Build metric→model index from simple metrics (needed for derived-of-derived resolution)
     const metricToModel = new Map<string, string>();
     for (const metric of metrics) {
-      if (metric.type === 'simple' || metric.type === 'cumulative') {
+      if (metric.type === 'simple') {
         const measureName = this.extractMeasureName(metric.type_params.measure);
         if (measureName) {
           const owner = measureToModel.get(measureName);
@@ -477,7 +514,7 @@ class MetricflowDeepParser {
     // For filtered metrics, the new measure will use the metric's name
     const metricToMeasureName = new Map<string, string>();
     for (const metric of metrics) {
-      if (metric.type === 'simple' || metric.type === 'cumulative') {
+      if (metric.type === 'simple') {
         const measureName = this.extractMeasureName(metric.type_params.measure);
         if (measureName) {
           const filterClauses = this.normalizeFilter(metric.filter);
@@ -491,13 +528,7 @@ class MetricflowDeepParser {
     }
 
     for (const metric of metrics) {
-      if (metric.type === 'conversion') {
-        this.logger.debug(`Skipping conversion metric '${metric.name}' (not supported)`);
-        warnings.push(`Metric '${metric.name}': conversion metrics are not yet supported, skipped`);
-        continue;
-      }
-
-      if (metric.type === 'simple' || metric.type === 'cumulative') {
+      if (metric.type === 'simple') {
         const measureName = this.extractMeasureName(metric.type_params.measure);
         if (!measureName) {
           continue;
@@ -533,10 +564,6 @@ class MetricflowDeepParser {
             filter: translatedFilter,
           };
 
-          if (metric.type === 'cumulative') {
-            (newMeasure as { cumulative?: boolean }).cumulative = true;
-          }
-
           if (metric.name === baseMeasure.name) {
             // Same name as base measure: replace in-place to avoid duplicates
             const idx = model.measures.indexOf(baseMeasure);
@@ -552,9 +579,6 @@ class MetricflowDeepParser {
           }
           if (metric.description) {
             (baseMeasure as { description?: string }).description = metric.description;
-          }
-          if (metric.type === 'cumulative' && baseMeasure.type === 'simple') {
-            (baseMeasure as { cumulative?: boolean }).cumulative = true;
           }
         }
       } else if (metric.type === 'derived' || metric.type === 'ratio') {

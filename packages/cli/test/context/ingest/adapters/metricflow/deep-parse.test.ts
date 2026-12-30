@@ -615,28 +615,6 @@ metrics:
       expect(filteredMeasure.filter).toBe("status = 'completed'");
     });
 
-    it('marks cumulative metrics on the measure', () => {
-      const result = parseOne(yaml`
-semantic_models:
-  - name: orders
-    model: ref('orders')
-    dimensions: []
-    measures:
-      - name: total_revenue
-        agg: sum
-        expr: amount
-metrics:
-  - name: cumulative_revenue
-    type: cumulative
-    type_params:
-      measure: total_revenue
-`,
-      );
-
-      const measure = result.semanticModels[0].measures[0] as { cumulative?: boolean };
-      expect(measure.cumulative).toBe(true);
-    });
-
     it('creates derived measure for single-model derived metric', () => {
       const result = parseOne(yaml`
 semantic_models:
@@ -1139,6 +1117,108 @@ metrics:
       // all_orders resolves to order_count (unfiltered metric → base measure)
       expect(derived.dependsOn).toEqual(['large_orders', 'order_count']);
       expect(derived.expr).toBe('large_orders / order_count');
+    });
+  });
+
+  describe('parseFiles — metrics over time', () => {
+    const orders = yaml`
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    dimensions: []
+    measures:
+      - name: order_total
+        agg: sum
+        expr: amount
+        description: Revenue
+metrics:
+  - name: revenue
+    type: simple
+    type_params:
+      measure: order_total
+`;
+    const orderTotal = {
+      type: 'simple',
+      name: 'order_total',
+      column: 'amount',
+      aggregation: 'sum',
+      label: 'Order Total',
+      description: 'Revenue',
+    };
+
+    it.each([
+      ['', 'order_total'],
+      ['with a filter', '{ name: order_total }\n    filter: "status = \'paid\'"'],
+    ])('does not import a cumulative metric as a plain total %s', (_case, measure) => {
+      const result = parseOne(
+        orders +
+          yaml`
+  - name: revenue_to_date
+    label: Revenue to Date
+    description: Revenue so far this month
+    type: cumulative
+    type_params:
+      cumulative_type_params: { grain_to_date: month }
+      measure: ${measure}
+`,
+      );
+
+      expect(result.semanticModels[0].measures).toEqual([orderTotal]);
+      expect(result.warnings).toEqual(["Metric 'revenue_to_date': cumulative metrics are not yet supported, skipped"]);
+    });
+
+    it.each(['offset_window: 1 month', 'offset_to_grain: month'])('does not compare a period with itself for %s', (offset) => {
+      const result = parseOne(
+        orders +
+          yaml`
+  - name: revenue_growth
+    type: derived
+    type_params:
+      expr: (revenue - earlier) * 100.0 / earlier
+      metrics:
+        - { name: revenue }
+        - { name: revenue, alias: earlier, ${offset} }
+`,
+      );
+
+      expect(result.semanticModels[0].measures).toEqual([orderTotal]);
+      expect(result.warnings).toEqual([
+        "Metric 'revenue_growth': the time offset of 'revenue' is not yet supported, skipped",
+      ]);
+    });
+
+    it('skips every metric built on one, in any order, and keeps the others', () => {
+      const result = parseOne(
+        orders +
+          yaml`
+  - name: share_of_target
+    type: ratio
+    type_params:
+      numerator: { name: revenue_to_date_net }
+      denominator: { name: revenue }
+  - name: revenue_to_date_net
+    type: derived
+    type_params:
+      expr: revenue_to_date * 0.8
+      metrics: [{ name: revenue_to_date }]
+  - name: revenue_to_date
+    type: cumulative
+    type_params: { measure: order_total }
+  - name: revenue_net
+    type: derived
+    type_params:
+      expr: revenue * 0.8
+      metrics: [{ name: revenue }]
+`,
+      );
+
+      expect(result.semanticModels[0].measures.map((measure) => measure.name)).toEqual(['order_total', 'revenue_net']);
+      expect(result.crossModelMetrics).toEqual([]);
+      expect(result.warnings).toEqual([
+        "Metric 'revenue_to_date': cumulative metrics are not yet supported, skipped",
+        "Metric 'revenue_to_date_net': it uses 'revenue_to_date', which is not supported, skipped",
+        "Metric 'share_of_target': it uses 'revenue_to_date_net', which is not supported, skipped",
+      ]);
     });
   });
 
