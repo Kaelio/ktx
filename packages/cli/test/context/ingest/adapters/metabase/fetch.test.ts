@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FetchContext } from '../../../../../src/context/ingest/types.js';
+import { MetabaseSourceAdapter } from '../../../../../src/context/ingest/adapters/metabase/metabase.adapter.js';
 import { fetchMetabaseBundle } from '../../../../../src/context/ingest/adapters/metabase/fetch.js';
 
 const metabaseConnectionId = 'a1b2c3d4-e5f6-4789-9abc-def012345678';
@@ -351,6 +352,19 @@ describe('fetchMetabaseBundle', () => {
     expect(cardFiles).toEqual([]);
     const unresolved = JSON.parse(await readFile(join(stagedDir, 'unresolved-cards.json'), 'utf-8'));
     expect(unresolved).toEqual([expect.objectContaining({ cardId: 1, name: 'Card 1', reason: 'api_500' })]);
+  });
+
+  it.each([
+    { failure: 'the request failed', error: new Error('socket hang up'), deleted: false },
+    { failure: 'Metabase no longer has it', error: Object.assign(new Error('Not found'), { status: 404 }), deleted: true },
+  ])('treats a card without a staged file as deleted: $deleted, when $failure', async ({ error, deleted }) => {
+    clientFactory.__client.getCard.mockRejectedValue(error);
+    const adapter = new MetabaseSourceAdapter({ clientFactory, sourceStateReader });
+    await adapter.fetch({ metabaseConnectionId, metabaseDatabaseId: 42 }, stagedDir, makeFetchContext());
+
+    const scope = await adapter.describeScope(stagedDir);
+    expect(scope.isPathInScope('cards/1.json')).toBe(deleted);
+    expect(scope.isPathInScope('cards/99.json')).toBe(true);
   });
 
   it('records referenced cards via `{{#N}}` in resolvedSql', async () => {

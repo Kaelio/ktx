@@ -11,6 +11,7 @@ import type {
   TriageSignals,
   WorkUnit,
 } from '../../types.js';
+import { rawSourcesDirForSource } from '../../raw-sources-paths.js';
 import { chunkNotionStagedDir, describeNotionScope } from './chunk.js';
 import { clusterNotionWorkUnits } from './cluster.js';
 import { detectNotionStagedDir } from './detect.js';
@@ -30,6 +31,8 @@ interface NotionPullSucceededContext {
 }
 
 export interface NotionSourceAdapterDeps {
+  /** Where earlier snapshots are kept, to find the pages below one that can't be loaded. */
+  projectDir?: string;
   onPullSucceeded?: (ctx: NotionPullSucceededContext) => Promise<void>;
   logger?: NotionFetchLogger;
   targetConnectionIds?: string[];
@@ -52,12 +55,15 @@ export class NotionSourceAdapter implements SourceAdapter {
     return detectNotionStagedDir(stagedDir);
   }
 
-  async fetch(pullConfig: unknown, stagedDir: string, _ctx: FetchContext): Promise<void> {
+  async fetch(pullConfig: unknown, stagedDir: string, ctx: FetchContext): Promise<void> {
     const config = parseNotionPullConfig(pullConfig);
     await fetchNotionSnapshot({
       client: new NotionClient(config.authToken),
       config,
       stagedDir,
+      ...(this.deps.projectDir
+        ? { previousSnapshotsDir: join(this.deps.projectDir, rawSourcesDirForSource(ctx.connectionId, this.source)) }
+        : {}),
       ...(this.deps.logger ? { logger: this.deps.logger } : {}),
     });
   }

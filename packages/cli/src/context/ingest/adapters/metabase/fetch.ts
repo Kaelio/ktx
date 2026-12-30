@@ -170,7 +170,11 @@ export async function fetchMetabaseBundle(params: FetchMetabaseBundleParams): Pr
       try {
         fullCard = await client.getCard(cardId);
       } catch (e) {
-        logger.warn(`failed to load card ${cardId}: ${e instanceof Error ? e.message : String(e)}`);
+        const errorMessage = e instanceof Error ? e.message : String(e);
+        logger.warn(`failed to load card ${cardId}: ${errorMessage}`);
+        if ((e as { status?: unknown } | null)?.status !== 404) {
+          unresolvedCards.push({ cardId, reason: 'load_failed', errorMessage });
+        }
         continue;
       }
       if (fullCard.database_id !== pullConfig.metabaseDatabaseId) {

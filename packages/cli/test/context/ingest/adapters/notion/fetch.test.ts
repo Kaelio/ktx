@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { describeNotionScope } from '../../../../../src/context/ingest/adapters/notion/chunk.js';
 import { fetchNotionSnapshot } from '../../../../../src/context/ingest/adapters/notion/fetch.js';
 import type { NotionApi } from '../../../../../src/context/ingest/adapters/notion/notion-client.js';
 
@@ -111,6 +112,65 @@ describe('fetchNotionSnapshot', () => {
 
     expect(manifest.skipped).toEqual([{ externalId: 'page-1', reason: 'Notion API failed' }]);
     expect(logger.warn).toHaveBeenCalledWith('Skipping Notion page page-1: Notion API failed');
+  });
+
+  describe('when a page is missing from the snapshot', () => {
+    const notFound = Object.assign(new Error('Could not find page'), { code: 'object_not_found' });
+
+    async function isPageInScope() {
+      await fetchNotionSnapshot({
+        client,
+        stagedDir,
+        config: {
+          authToken: 'secret',
+          crawlMode: 'selected_roots',
+          rootPageIds: ['page-1', 'page-2'],
+          rootDatabaseIds: [],
+          rootDataSourceIds: [],
+          maxPagesPerRun: 10,
+          maxKnowledgeCreatesPerRun: 5,
+          maxKnowledgeUpdatesPerRun: 20,
+          lastSuccessfulCursor: null,
+        },
+      });
+      const scope = await describeNotionScope(stagedDir);
+      expect(scope.isPathInScope('pages/page-1/page.md')).toBe(true);
+      expect(scope.isPathInScope('pages/page-no-longer-linked/page.md')).toBe(true);
+      return scope.isPathInScope('pages/page-2/page.md');
+    }
+
+    it('counts it as deleted when Notion no longer has it', async () => {
+      const retrievePage = vi.mocked(client.retrievePage).getMockImplementation();
+      vi.mocked(client.retrievePage).mockImplementation(async (pageId) => {
+        if (pageId === 'page-2') {
+          throw notFound;
+        }
+        return retrievePage?.(pageId) ?? {};
+      });
+      await expect(isPageInScope()).resolves.toBe(true);
+    });
+
+    it('does not count it as deleted when the request failed', async () => {
+      const retrievePage = vi.mocked(client.retrievePage).getMockImplementation();
+      vi.mocked(client.retrievePage).mockImplementation(async (pageId) => {
+        if (pageId === 'page-2') {
+          throw new Error('Request to Notion API has timed out');
+        }
+        return retrievePage?.(pageId) ?? {};
+      });
+      await expect(isPageInScope()).resolves.toBe(false);
+    });
+
+    it('does not count it as deleted when the page exists but one of its blocks was not found', async () => {
+      const listBlockChildren = vi.mocked(client.listBlockChildren).getMockImplementation();
+      vi.mocked(client.listBlockChildren).mockImplementation(async (blockId, ...rest) => {
+        if (blockId === 'page-2') {
+          throw notFound;
+        }
+        return listBlockChildren?.(blockId, ...rest) ?? { results: [], hasMore: false, nextCursor: null };
+      });
+      await expect(isPageInScope()).resolves.toBe(false);
+    });
   });
 
   it('recursively fetches selected-root child pages and derives scoped links', async () => {

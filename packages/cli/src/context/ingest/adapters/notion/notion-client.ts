@@ -83,6 +83,22 @@ function errorStatus(error: unknown): number | undefined {
   return typeof status === 'number' ? status : undefined;
 }
 
+/** A failed Notion request. The message has no auth token in it, and `code` is Notion's own error code. */
+class NotionRequestError extends Error {
+  constructor(
+    message: string,
+    readonly code: string | undefined,
+  ) {
+    super(message);
+    this.name = 'NotionRequestError';
+  }
+}
+
+/** Notion answers this both for an object that was deleted and for one that is no longer shared with the integration. */
+export function isNotionObjectNotFound(error: unknown): boolean {
+  return errorCode(error) === 'object_not_found';
+}
+
 function shouldRetryNotionError(error: unknown): boolean {
   const code = errorCode(error);
   const status = errorStatus(error);
@@ -126,7 +142,7 @@ export async function retryNotionRequest<T>(operation: () => Promise<T>, options
         ? (lastError as { message: string }).message
         : String(lastError);
   const sanitized = options.authToken ? raw.split(options.authToken).join('***') : raw;
-  throw new Error(sanitized);
+  throw new NotionRequestError(sanitized, errorCode(lastError));
 }
 
 export class NotionClient implements NotionApi {

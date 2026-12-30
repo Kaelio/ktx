@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import type { ChunkResult, DiffSet, ScopeDescriptor, WorkUnit } from '../../types.js';
 import { notionManifestSchema, notionMetadataSchema } from './types.js';
 
@@ -133,12 +133,14 @@ export async function describeNotionScope(stagedDir: string): Promise<ScopeDescr
   const files = await walk(stagedDir);
   const presentPaths = new Set(files);
   const partialSnapshot = manifest.partialSnapshot || manifest.capped;
+  const unloadedPaths = new Set(manifest.unloadedPaths);
   const scopeKey = JSON.stringify({
     crawlMode: manifest.crawlMode,
     rootPageIds: [...manifest.rootPageIds].sort(),
     rootDatabaseIds: [...manifest.rootDatabaseIds].sort(),
     rootDataSourceIds: [...manifest.rootDataSourceIds].sort(),
     partialSnapshot,
+    unloadedPaths: manifest.unloadedPaths,
   });
   const fingerprint = createHash('sha256').update(scopeKey).digest('hex');
   return {
@@ -146,6 +148,9 @@ export async function describeNotionScope(stagedDir: string): Promise<ScopeDescr
     isPathInScope: (rawPath) => {
       if (partialSnapshot) {
         return presentPaths.has(rawPath);
+      }
+      if (unloadedPaths.has(dirname(rawPath))) {
+        return false;
       }
       return (
         rawPath === 'manifest.json' ||
