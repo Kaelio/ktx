@@ -164,6 +164,48 @@ describe('createManagedPythonSemanticLayerComputePort', () => {
     expect(io.stderr().match(/Installing ktx Python runtime/g)).toHaveLength(1);
   });
 
+  it('keeps the install spinner static on a TTY so it cannot leave stdin in raw mode', async () => {
+    // Regression test for #509. On a TTY the animated clack spinner takes stdin
+    // over and leaves it in raw mode, which stops Ctrl-C for the rest of the run.
+    // It never writes to io, so progress on io.stderr shows the static one ran.
+    const io = makeIo();
+    Object.assign(io.io.stdout, { isTTY: true });
+
+    await ensureManagedPythonCommandRuntime({
+      cliVersion: '0.2.0',
+      installPolicy: 'auto',
+      io: io.io,
+      feature: 'local-embeddings',
+      readStatus: vi.fn(async () => missingStatus()),
+      installRuntime: vi.fn(async () => installResult(['local-embeddings'])),
+    });
+
+    expect(io.stdout()).toBe('');
+    expect(io.stderr()).toContain('Installing ktx Python runtime (local-embeddings) with uv...');
+    expect(io.stderr()).toContain('ktx Python runtime ready: /runtime/0.2.0');
+  });
+
+  it('reports a failed install through the same static spinner on a TTY and rethrows', async () => {
+    const io = makeIo();
+    Object.assign(io.io.stdout, { isTTY: true });
+    const failure = new Error('uv exploded');
+
+    await expect(
+      ensureManagedPythonCommandRuntime({
+        cliVersion: '0.2.0',
+        installPolicy: 'auto',
+        io: io.io,
+        readStatus: vi.fn(async () => missingStatus()),
+        installRuntime: vi.fn(async () => {
+          throw failure;
+        }),
+      }),
+    ).rejects.toBe(failure);
+
+    expect(io.stdout()).toBe('');
+    expect(io.stderr()).toContain('ktx Python runtime install failed: uv exploded');
+  });
+
   it('shows runtime installation progress with the CLI spinner', async () => {
     const io = makeIo();
     const { events, spinner } = makeSpinnerEvents();
