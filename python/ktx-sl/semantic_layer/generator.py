@@ -220,9 +220,9 @@ class SqlGenerator:
         all_dim_keys = self._build_dim_key_exprs(plan, sources)
 
         # Compute per-CTE reachable dimensions
-        safe_adj = self._build_safe_adjacency(plan)
         per_cte_dims: dict[str, list[dict]] = {}
         for group in plan.measure_groups:
+            safe_adj = self._build_safe_adjacency(group)
             reachable = []
             for dk in all_dim_keys:
                 dim_sources = self._parser.extract_source_refs(dk["expr"])
@@ -383,9 +383,7 @@ class SqlGenerator:
 
         joined_sources = {group.source_name}
         target_sources = self._collect_cte_target_sources(group, plan, dim_keys)
-        join_steps = self._build_group_join_steps(
-            group.source_name, target_sources, plan
-        )
+        join_steps = self._build_group_join_steps(group, target_sources)
         for join, next_source in join_steps:
             if next_source in joined_sources:
                 continue
@@ -1203,7 +1201,7 @@ class SqlGenerator:
         dim_keys: list[dict] | None = None,
     ) -> set[str]:
         """Collect sources needed for this CTE — only safely reachable ones."""
-        safe_adj = self._build_safe_adjacency(plan)
+        safe_adj = self._build_safe_adjacency(group)
         target_sources: set[str] = set()
 
         # Only include dimension sources reachable via safe edges
@@ -1254,12 +1252,13 @@ class SqlGenerator:
 
         return target_sources
 
+    @staticmethod
     def _build_safe_adjacency(
-        self, plan: ResolvedPlan
+        group: MeasureGroup,
     ) -> dict[str, list[tuple[str, ResolvedJoin]]]:
         """Build adjacency graph using only many_to_one and one_to_one edges."""
         adjacency: dict[str, list[tuple[str, ResolvedJoin]]] = {}
-        for join in plan.joins:
+        for join in group.joins:
             if join.relationship in ("many_to_one", "one_to_one"):
                 adjacency.setdefault(join.from_source, []).append(
                     (join.to_source, join)
@@ -1326,25 +1325,13 @@ class SqlGenerator:
         ]
 
     def _build_group_join_steps(
-        self,
-        source_name: str,
-        target_sources: set[str],
-        plan: ResolvedPlan,
+        self, group: MeasureGroup, target_sources: set[str]
     ) -> list[tuple[ResolvedJoin, str]]:
         if not target_sources:
             return []
+        source_name = group.source_name
 
-        adjacency: dict[str, list[tuple[str, ResolvedJoin]]] = {}
-        for join in plan.joins:
-            if join.relationship in ("many_to_one", "one_to_one"):
-                adjacency.setdefault(join.from_source, []).append(
-                    (join.to_source, join)
-                )
-            if RELATIONSHIP_INVERSE[join.relationship] in ("many_to_one", "one_to_one"):
-                adjacency.setdefault(join.to_source, []).append(
-                    (join.from_source, join)
-                )
-
+        adjacency = self._build_safe_adjacency(group)
         steps: list[tuple[ResolvedJoin, str]] = []
         seen_edges: set[tuple[str, str, str]] = set()
 
