@@ -1,4 +1,5 @@
 import YAML from 'yaml';
+import { joinConditionColumns } from '../../context/sl/join-key-format.js';
 import { buildLiveDatabaseManifestShards, buildTableRef, type LiveDatabaseManifestExistingDescriptions, type LiveDatabaseManifestJoinData, type LiveDatabaseManifestJoinEntry, type LiveDatabaseManifestShard, type LiveDatabaseManifestTableData } from '../../context/ingest/adapters/live-database/manifest.js';
 import type { TableUsageOutput } from '../../context/ingest/adapters/historic-sql/skill-schemas.js';
 import type { KtxScanRelationshipConfig } from '../project/config.js';
@@ -161,6 +162,7 @@ function acceptedRelationshipJoins(
     toColumns: relationship.to.columns,
     relationship: relationship.relationshipType,
     source: relationship.source,
+    ...(relationship.keyFormat ? { keyFormat: relationship.keyFormat } : {}),
   }));
 }
 
@@ -182,7 +184,7 @@ function joinReferencesExistingColumns(
   join: LiveDatabaseManifestJoinEntry,
   columnsByTable: Map<string, Set<string>>,
 ): boolean {
-  const terms = join.on.split(/\s+AND\s+/iu);
+  const terms = joinConditionColumns(join.on).split(/\s+AND\s+/iu);
   for (const term of terms) {
     const match = term.match(/^(\w+)\.(\w+)\s*=\s*(\w+)\.(\w+)$/u);
     if (!match) {

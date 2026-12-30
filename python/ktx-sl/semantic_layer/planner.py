@@ -30,6 +30,7 @@ from semantic_layer.parser import (
     parse_predicate,
     quote_name,
     quote_reserved_identifiers,
+    source_identifier,
     to_alias,
 )
 
@@ -414,7 +415,7 @@ class QueryPlanner:
             if not column.table and column.name in column_names
         ]
         for column in columns:
-            column.set("table", exp.to_identifier(source_name))
+            column.set("table", source_identifier(source_name, self.dialect))
         return tree.sql(dialect=self.dialect) if columns else expr
 
     def _predefined_ref(self, column: exp.Expression) -> tuple[str, str] | None:
@@ -785,7 +786,7 @@ class QueryPlanner:
                 if isinstance(node, exp.Column) and not node.table:
                     return exp.Column(
                         this=node.this.copy(),
-                        table=exp.to_identifier(source_name),
+                        table=source_identifier(source_name, self.dialect),
                     )
                 return node
 
@@ -1063,7 +1064,8 @@ class QueryPlanner:
             ):
                 target_source = col_to_source[node.name]
                 return exp.Column(
-                    this=node.this.copy(), table=exp.to_identifier(target_source)
+                    this=node.this.copy(),
+                    table=source_identifier(target_source, self.dialect),
                 )
             return node
 

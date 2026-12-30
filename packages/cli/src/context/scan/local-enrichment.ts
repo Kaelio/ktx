@@ -1,4 +1,5 @@
 import pLimit from 'p-limit';
+import { getKtxCliPackageInfo } from '../../cli-runtime.js';
 import type { KtxLlmRuntimePort } from '../../context/llm/runtime-port.js';
 import { getSqlDialectForDriver } from '../connections/dialects.js';
 import { buildDefaultKtxProjectConfig, type KtxScanRelationshipConfig } from '../project/config.js';
@@ -691,7 +692,12 @@ export async function runLocalScanEnrichment(
     batchSize: null,
   };
   const descriptionsHash = computeKtxDescriptionsStageHash({ snapshot, llmIdentity });
-  const relationshipsHash = computeKtxRelationshipsStageHash({ snapshot, relationshipSettings, llmIdentity });
+  const relationshipsHash = computeKtxRelationshipsStageHash({
+    snapshot,
+    relationshipSettings,
+    llmIdentity,
+    cliVersion: getKtxCliPackageInfo().version,
+  });
   const warnings: KtxScanWarning[] = [];
   const selectedStages = input.stages;
   const runsStage = (stage: KtxScanEnrichmentStage): boolean =>

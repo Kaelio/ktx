@@ -260,3 +260,11 @@ def test_names_are_quoted_for_the_dialect(dialect: str) -> None:
 
 def test_validation_accepts_the_joins() -> None:
     assert _engine().validate().errors == []
+
+
+def test_granularity_on_a_column_with_a_space() -> None:
+    query = {
+        "measures": [],
+        "dimensions": [{"field": "order notes.order id", "granularity": "year"}],
+    }
+    assert 'AS "order id_year"' in _engine("postgres").query(query).sql

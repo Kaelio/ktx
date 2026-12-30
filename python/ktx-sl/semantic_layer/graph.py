@@ -11,8 +11,8 @@ from sqlglot import exp
 from semantic_layer.models import JoinDeclaration, SourceDefinition
 from semantic_layer.parser import (
     _SQL_RESERVED,
-    is_plain_name,
     quote_reserved_identifiers,
+    source_identifier,
 )
 
 # DIALECT CONVENTION:
@@ -311,7 +311,7 @@ class JoinGraph:
 
         for column, is_target in sides:
             node = (join.alias or join.to) if is_target else source_name
-            column.replace(_qualified(column, node))
+            column.replace(_qualified(column, node, self.dialect))
 
         condition = tree.args["joins"][0].args["on"]
         return JoinCondition(
@@ -385,10 +385,9 @@ def _unique(names: Iterable[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(names))
 
 
-def _qualified(column: exp.Column, source: str) -> exp.Column:
+def _qualified(column: exp.Column, source: str, dialect: str) -> exp.Column:
     name = column.this.copy()
     if isinstance(name, exp.Identifier) and name.name.lower() in _SQL_RESERVED:
         name.set("quoted", True)
-    needs_quotes = source.lower() in _SQL_RESERVED or not is_plain_name(source)
-    table = exp.to_identifier(source, quoted=needs_quotes)
+    table = source_identifier(source, dialect)
     return exp.Column(this=name, table=table)

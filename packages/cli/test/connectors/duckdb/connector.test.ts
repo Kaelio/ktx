@@ -1,5 +1,5 @@
 import { DuckDBInstance } from '@duckdb/node-api';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -9,6 +9,7 @@ import {
   duckDbDatabasePathFromConfig,
   isKtxDuckDbConnectionConfig,
 } from '../../../src/connectors/duckdb/connector.js';
+import { lockDuckDbQuerySettings } from '../../../src/connectors/duckdb/query-settings.js';
 import { tableRefSet } from '../../../src/context/scan/table-ref.js';
 
 let dir: string;
@@ -276,5 +277,40 @@ describe('KtxDuckDbScanConnector', () => {
     });
     expect(distinct).toEqual({ values: [], cardinality: 0 });
     await c.cleanup();
+  });
+
+  it.each([
+    ['a function', (file: string) => `SELECT * FROM read_text('${file}')`],
+    ['a file name in FROM', (file: string) => `SELECT * FROM '${file}'`],
+    ['a nested query', (file: string) => `SELECT * FROM query('SELECT * FROM read_csv(''${file}'')')`],
+    ['glob', (file: string) => `SELECT * FROM glob('${file}')`],
+  ])('refuses to read files outside the database through %s', async (_name, sql) => {
+    const file = join(dir, 'outside.csv');
+    await writeFile(file, 'a\n1\n');
+    const c = connector();
+    await expect(
+      c.executeReadOnly({ connectionId: 'warehouse', sql: sql(file) }, { runId: 't' }),
+    ).rejects.toThrow(/Cannot access file/);
+    await c.cleanup();
+  });
+
+  it('refuses to fetch a url', async () => {
+    const c = connector();
+    await expect(
+      c.executeReadOnly(
+        { connectionId: 'warehouse', sql: "SELECT * FROM read_text('http://127.0.0.1:9/x')" },
+        { runId: 't' },
+      ),
+    ).rejects.toThrow(/Cannot access file/);
+    await c.cleanup();
+  });
+
+  it('refuses to change its settings back', async () => {
+    const instance = await DuckDBInstance.create(':memory:');
+    const connection = await instance.connect();
+    await lockDuckDbQuerySettings(connection);
+    await expect(connection.run('RESET allowed_paths')).rejects.toThrow(/configuration has been locked/);
+    connection.closeSync();
+    instance.closeSync();
   });
 });

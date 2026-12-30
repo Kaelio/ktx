@@ -1,10 +1,14 @@
 import { KtxQueryError } from '../../errors.js';
 import type { KtxSqlDialect } from '../connections/dialects.js';
+import { type JoinKeyFormat, joinKeySql } from '../sl/join-key-format.js';
 import type { KtxRelationshipEndpoint } from './enrichment-types.js';
 import { applyKtxRelationshipValidationBudget, type KtxRelationshipValidationBudget } from './relationship-budget.js';
 import type { KtxRelationshipDiscoveryCandidate } from './relationship-candidates.js';
+import { MIN_KEY_EVIDENCE_NATS } from './relationship-composite-candidates.js';
 import { type KtxRelationshipDetectionBudget, mapWithBudget } from './relationship-detection-budget.js';
+import { broadestKeyFormat, keyFormatSteps, simplerKeyFormats } from './relationship-key-format.js';
 import {
+  type KtxRelationshipColumnProfile,
   type KtxRelationshipProfileArtifact,
   type KtxRelationshipReadOnlyExecutor,
 } from './relationship-profiling.js';
@@ -42,6 +46,7 @@ export interface KtxValidatedRelationshipDiscoveryCandidate
   status: KtxValidatedRelationshipStatus;
   score: number;
   validation: KtxRelationshipValidationEvidence;
+  keyFormat?: JoinKeyFormat;
 }
 
 export interface ValidateKtxRelationshipDiscoveryCandidatesInput {
@@ -66,6 +71,9 @@ const DEFAULT_SETTINGS: KtxRelationshipValidationSettings = {
   maxDistinctSourceValues: 10000,
   concurrency: 4,
 };
+
+// Enough to see any character that keeps more than maxViolationRatio of the keys from matching.
+const UNMATCHED_KEYS_PER_COLUMN = 1000;
 
 function mergeSettings(
   settings: Partial<KtxRelationshipValidationSettings> | undefined,
@@ -111,14 +119,19 @@ function sqlSuffix(fragment: string): string {
   return fragment ? ` ${fragment}` : '';
 }
 
-function buildCoverageSql(input: {
+interface KeyValuesSqlInput {
   dialect: KtxSqlDialect;
   childTable: KtxTableRef;
   childColumn: string;
+  childNativeType: string;
   parentTable: KtxTableRef;
   parentColumn: string;
   maxDistinctSourceValues: number;
-}): string {
+  keyFormat?: JoinKeyFormat;
+}
+
+/** The distinct keys of both columns, as `child_values` and `parent_values`. */
+function keyValuesSql(input: KeyValuesSqlInput): string {
   const childTable = input.dialect.formatTableName(input.childTable);
   const parentTable = input.dialect.formatTableName(input.parentTable);
   const childColumn = input.dialect.quoteIdentifier(input.childColumn);
@@ -128,19 +141,138 @@ function buildCoverageSql(input: {
 
   return [
     'WITH child_values AS (',
-    `SELECT DISTINCT${top ? ` ${top}` : ''} ${childColumn} AS value FROM ${childTable} WHERE ${childColumn} IS NOT NULL${limit}`,
+    `SELECT DISTINCT${top ? ` ${top}` : ''} ${joinKeySql(childColumn, input.keyFormat)} AS value FROM ${childTable} WHERE ${childColumn} IS NOT NULL${limit}`,
     '), parent_values AS (',
-    `SELECT DISTINCT ${parentColumn} AS value, 1 AS matched FROM ${parentTable} WHERE ${parentColumn} IS NOT NULL`,
+    `SELECT DISTINCT ${joinKeySql(parentColumn, input.keyFormat)} AS value, 1 AS matched FROM ${parentTable} WHERE ${parentColumn} IS NOT NULL`,
     ')',
+  ].join(' ');
+}
+
+function buildCoverageSql(input: KeyValuesSqlInput): string {
+  const keyLength = input.dialect.textLengthExpression('child_values.value', input.childNativeType);
+  return [
+    keyValuesSql(input),
     'SELECT',
     '(SELECT COUNT(*) FROM child_values) AS child_distinct,',
     '(SELECT COUNT(*) FROM parent_values) AS parent_distinct,',
+    ...(input.keyFormat ? [`MAX(CASE WHEN parent_values.matched = 1 THEN ${keyLength} END) AS matched_key_length,`] : []),
     // ClickHouse fills unmatched rows with defaults instead of NULL, so a marker tells them apart.
     'SUM(CASE WHEN parent_values.matched = 1 THEN 1 ELSE 0 END) AS overlap,',
     'SUM(CASE WHEN parent_values.matched = 1 THEN 0 ELSE 1 END) AS violation_count',
     'FROM child_values',
     'LEFT JOIN parent_values ON child_values.value = parent_values.value',
   ].join(' ');
+}
+
+/** Keys that match nothing on the other side, from both columns. */
+function buildUnmatchedKeysSql(input: KeyValuesSqlInput): string {
+  const top = input.dialect.getTopClause(UNMATCHED_KEYS_PER_COLUMN);
+  const limit = sqlSuffix(input.dialect.getLimitOffsetClause(UNMATCHED_KEYS_PER_COLUMN));
+  const unmatched = (from: string, other: string) =>
+    [
+      `SELECT value FROM (SELECT${top ? ` ${top}` : ''} ${from}.value AS value FROM ${from}`,
+      `LEFT JOIN (SELECT value, 1 AS matched FROM ${other}) AS other_values ON ${from}.value = other_values.value`,
+      // ClickHouse fills unmatched rows with defaults instead of NULL.
+      `WHERE COALESCE(other_values.matched, 0) = 0${limit}) AS unmatched_${from}`,
+    ].join(' ');
+  return [
+    keyValuesSql(input),
+    unmatched('child_values', 'parent_values'),
+    'UNION ALL',
+    unmatched('parent_values', 'child_values'),
+  ].join(' ');
+}
+
+interface KeyCoverage {
+  childDistinct: number;
+  parentDistinct: number;
+  overlap: number;
+  violationCount: number;
+  sourceCoverage: number;
+  violationRatio: number;
+  matchedKeyLength: number;
+}
+
+function keyCoverage(result: KtxQueryResult): KeyCoverage {
+  const childDistinct = numberAt(result, 'child_distinct');
+  const overlap = numberAt(result, 'overlap');
+  const violationCount = numberAt(result, 'violation_count');
+  return {
+    childDistinct,
+    parentDistinct: numberAt(result, 'parent_distinct'),
+    overlap,
+    violationCount,
+    sourceCoverage: childDistinct === 0 ? 0 : overlap / childDistinct,
+    violationRatio: childDistinct === 0 ? 1 : violationCount / childDistinct,
+    matchedKeyLength: numberAt(result, 'matched_key_length'),
+  };
+}
+
+function isCovered(coverage: KeyCoverage, settings: KtxRelationshipValidationSettings): boolean {
+  return (
+    coverage.sourceCoverage >= settings.minSourceCoverage && coverage.violationRatio <= settings.maxViolationRatio
+  );
+}
+
+// UUID types are excluded because the database already compares them by value.
+function holdsText(dialect: KtxSqlDialect, profile: KtxRelationshipColumnProfile): boolean {
+  return dialect.mapToDimensionType(profile.nativeType) === 'string' && !/uuid|uniqueidentifier/iu.test(profile.nativeType);
+}
+
+interface FormattedKeyMatch {
+  keyFormat: JoinKeyFormat;
+  coverage: KeyCoverage;
+  /** Short keys can match by chance once their formatting is gone. */
+  weakEvidence: boolean;
+}
+
+/**
+ * Looks for the smallest rewrite of both columns under which the child's keys are found in the parent.
+ * It may not merge two parent keys, because the join would then repeat child rows.
+ */
+async function findKeyFormat(input: {
+  query: (sql: string, maxRows: number) => Promise<KtxQueryResult>;
+  keys: KeyValuesSqlInput;
+  exactParentDistinct: number;
+  settings: KtxRelationshipValidationSettings;
+}): Promise<FormattedKeyMatch | null> {
+  const unmatched = await input.query(buildUnmatchedKeysSql(input.keys), 2 * UNMATCHED_KEYS_PER_COLUMN);
+  const broadest = broadestKeyFormat(unmatched.rows.map((row) => String(row[0])));
+  const matches: Array<Omit<FormattedKeyMatch, 'weakEvidence'>> = [];
+  const seen = new Set<string>();
+  const pending = broadest ? [broadest] : [];
+  for (let keyFormat = pending.shift(); keyFormat; keyFormat = pending.shift()) {
+    const coverage = keyCoverage(await input.query(buildCoverageSql({ ...input.keys, keyFormat }), 1));
+    if (!isCovered(coverage, input.settings)) {
+      // Leaving out more steps can only match fewer keys.
+      continue;
+    }
+    if (coverage.parentDistinct === input.exactParentDistinct) {
+      matches.push({ keyFormat, coverage });
+    }
+    for (const simpler of simplerKeyFormats(keyFormat)) {
+      const key = JSON.stringify(simpler);
+      if (!seen.has(key)) {
+        seen.add(key);
+        pending.push(simpler);
+      }
+    }
+  }
+
+  // Without merged parents, the overlap counts the parents reached. A rewrite that reaches fewer merged child keys.
+  const [best] = matches.sort(
+    (left, right) =>
+      right.coverage.overlap - left.coverage.overlap ||
+      left.coverage.violationRatio - right.coverage.violationRatio ||
+      keyFormatSteps(left.keyFormat) - keyFormatSteps(right.keyFormat),
+  );
+  if (!best) {
+    return null;
+  }
+  // Counts only digits, so a key with letters is stronger evidence than this says.
+  const { childDistinct, parentDistinct, matchedKeyLength } = best.coverage;
+  const evidenceNats = childDistinct * (matchedKeyLength * Math.LN10 - Math.log(parentDistinct));
+  return { ...best, weakEvidence: evidenceNats < MIN_KEY_EVIDENCE_NATS };
 }
 
 function score(input: {
@@ -173,12 +305,7 @@ function statusFor(input: {
   ) {
     return 'rejected';
   }
-  if (
-    input.score >= input.settings.acceptThreshold &&
-    !input.reasons.includes('low_target_uniqueness') &&
-    !input.reasons.includes('low_source_coverage') &&
-    !input.reasons.includes('excessive_violations')
-  ) {
+  if (input.score >= input.settings.acceptThreshold && !input.reasons.includes('weak_key_evidence')) {
     return 'accepted';
   }
   if (input.score >= input.settings.reviewThreshold) {
@@ -241,46 +368,66 @@ export async function validateKtxRelationshipDiscoveryCandidates(
       return reviewWithoutValidation(candidate, input.profiles, 'profile_unavailable');
     }
 
-    let result: KtxQueryResult;
-    try {
-      result = await executor.executeReadOnly(
-        {
-          connectionId: input.connectionId,
-          sql: buildCoverageSql({
-            dialect,
-            childTable: candidate.from.table,
-            childColumn: sourceColumn,
-            parentTable: candidate.to.table,
-            parentColumn: targetColumn,
-            maxDistinctSourceValues: settings.maxDistinctSourceValues,
-          }),
-          maxRows: 1,
-        },
-        input.ctx,
+    const query = (sql: string, maxRows: number) =>
+      executor.executeReadOnly({ connectionId: input.connectionId, sql, maxRows }, input.ctx);
+    const keys: KeyValuesSqlInput = {
+      dialect,
+      childTable: candidate.from.table,
+      childColumn: sourceColumn,
+      childNativeType: sourceProfile.nativeType,
+      parentTable: candidate.to.table,
+      parentColumn: targetColumn,
+      maxDistinctSourceValues: settings.maxDistinctSourceValues,
+    };
+    const skipOnQueryError = (error: unknown): void => {
+      if (!(error instanceof KtxQueryError)) {
+        throw error;
+      }
+      input.ctx.logger?.warn(
+        `relationship validation query skipped for ${candidate.from.table.name}.${sourceColumn} -> ${candidate.to.table.name}.${targetColumn}: ${error.message}`,
       );
+    };
+
+    let coverage: KeyCoverage;
+    try {
+      coverage = keyCoverage(await query(buildCoverageSql(keys), 1));
     } catch (error) {
       // A bounded-query timeout (or other query rejection) on this one coverage
       // probe is best-effort: skip the candidate to review rather than aborting
       // the whole validation pass.
-      if (error instanceof KtxQueryError) {
-        input.ctx.logger?.warn(
-          `relationship validation query skipped for ${candidate.from.table.name}.${sourceColumn} -> ${candidate.to.table.name}.${targetColumn}: ${error.message}`,
-        );
-        return reviewWithoutValidation(candidate, input.profiles, 'validation_query_failed');
-      }
-      throw error;
+      skipOnQueryError(error);
+      return reviewWithoutValidation(candidate, input.profiles, 'validation_query_failed');
     }
-    const childDistinct = numberAt(result, 'child_distinct');
-    const parentDistinct = numberAt(result, 'parent_distinct');
-    const overlap = numberAt(result, 'overlap');
-    const violationCount = numberAt(result, 'violation_count');
-    const sourceCoverage = childDistinct === 0 ? 0 : overlap / childDistinct;
-    const violationRatio = childDistinct === 0 ? 1 : violationCount / childDistinct;
+
     const targetUniqueness = targetProfile.uniquenessRatio;
     const reasons: string[] = [];
+    let match: FormattedKeyMatch | null = null;
+    if (
+      coverage.childDistinct > 0 &&
+      coverage.parentDistinct > 0 &&
+      !isCovered(coverage, settings) &&
+      targetUniqueness >= settings.minTargetUniqueness &&
+      holdsText(dialect, sourceProfile) &&
+      holdsText(dialect, targetProfile)
+    ) {
+      try {
+        match = await findKeyFormat({ query, keys, exactParentDistinct: coverage.parentDistinct, settings });
+      } catch (error) {
+        skipOnQueryError(error);
+        reasons.push('key_format_query_failed');
+      }
+    }
+    if (match) {
+      coverage = match.coverage;
+      reasons.push('matched_ignoring_key_format');
+    }
+    const { childDistinct, parentDistinct, overlap, violationCount, sourceCoverage, violationRatio } = coverage;
 
     if (targetUniqueness < settings.minTargetUniqueness) {
       reasons.push('low_target_uniqueness');
+    }
+    if (match?.weakEvidence) {
+      reasons.push('weak_key_evidence');
     }
     if (sourceCoverage < settings.minSourceCoverage) {
       reasons.push('low_source_coverage');
@@ -288,7 +435,7 @@ export async function validateKtxRelationshipDiscoveryCandidates(
     if (violationRatio > settings.maxViolationRatio) {
       reasons.push('excessive_violations');
     }
-    if (reasons.length === 0) {
+    if (targetUniqueness >= settings.minTargetUniqueness && isCovered(coverage, settings) && !match?.weakEvidence) {
       reasons.push('validation_passed');
     }
 
@@ -319,6 +466,7 @@ export async function validateKtxRelationshipDiscoveryCandidates(
         checkedValues: childDistinct,
         reasons,
       },
+      ...(match ? { keyFormat: match.keyFormat } : {}),
     };
   }
 
