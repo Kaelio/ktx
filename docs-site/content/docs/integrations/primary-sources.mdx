@@ -88,7 +88,7 @@ connections:
 | Feature | Supported | Notes |
 |---------|-----------|-------|
 | Tables & views | Yes | Via `pg_catalog` |
-| Primary keys | Yes | Via `information_schema.table_constraints` |
+| Primary keys | Yes | Via `pg_constraint` |
 | Foreign keys | Yes | Full constraint detection |
 | Row count estimates | Yes | Via `pg_class.reltuples` |
 | Column statistics | Yes | Requires `pg_read_all_stats` role |
