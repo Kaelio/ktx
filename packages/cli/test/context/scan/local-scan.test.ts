@@ -40,6 +40,17 @@ function relationshipSqlResult(
       rowCount: 1,
     };
   }
+  if (input.sql.includes(' AS matched_rows')) {
+    return {
+      headers: ['side', 'all_rows', 'matched_rows'],
+      rows: [
+        [0, 1000, 850],
+        [1, 100, 100],
+      ],
+      totalRows: 2,
+      rowCount: 2,
+    };
+  }
   if (input.sql.includes(' AS column_name')) {
     const tableRowCount = input.sql.includes('orders') || input.sql.includes('users') ? 1000 : 100;
     const columnNames = Array.from(input.sql.matchAll(/'([^']+)' AS column_name/g), (match) => match[1]);

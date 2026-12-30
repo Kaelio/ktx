@@ -70,7 +70,7 @@ const toolDescriptions = {
   dictionary_search:
     'Search warehouse column values to find which columns hold a business value. Covers text columns with up to 200 distinct values as of the last scan; ID, date, contact, and free-text columns are left out. When fullyListedColumns equals profiledColumns, a miss means that none of the covered columns holds the value. Example: dictionary_search({ values: ["Acme Corp"], connectionId: "warehouse" }).',
   sl_read_source:
-    'Read a semantic-layer YAML source by connection id and source name. Example: sl_read_source({ connectionId: "warehouse", sourceName: "orders" }).',
+    'Read a semantic-layer YAML source by connection id and source name. On a join, unmatched_row_share is the share of this source\'s rows that match no row in `to` as of the last scan: an inner join drops them. Example: sl_read_source({ connectionId: "warehouse", sourceName: "orders" }).',
   sl_query:
     'Execute a semantic-layer query and return headers, rows, and total row count, plus notes on how the totals were computed when relevant. Take the names of measures and columns from sl_read_source. The generated SQL and full query plan are omitted by default; request them with include: ["sql"] and/or include: ["plan"]. Example: sl_query({ connectionId: "warehouse", measures: ["your_source.your_measure"], dimensions: [{ field: "your_source.your_time_column", granularity: "month" }], include: ["sql"] }).',
   sql_execution:

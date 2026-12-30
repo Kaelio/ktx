@@ -566,7 +566,15 @@ describe('toResolvedWire', () => {
       inherits_columns_from: 'orders',
       grain: ['id'],
       columns: [{ name: 'id', type: 'string' }],
-      joins: [{ to: 'customers', on: 'orders.customer_id = customers.id', relationship: 'many_to_one', source: 'formal' }],
+      joins: [
+        {
+          to: 'customers',
+          on: 'orders.customer_id = customers.id',
+          relationship: 'many_to_one',
+          source: 'formal',
+          unmatched_row_share: 0.15,
+        },
+      ],
       measures: [],
       usage: {
         narrative: 'Frequently queried orders.',
@@ -589,6 +597,35 @@ describe('toResolvedWire', () => {
 });
 
 describe('projectManifestEntry', () => {
+  it('shows the unmatched row share of a join', () => {
+    const source = projectManifestEntry(
+      'orders',
+      {
+        table: 'public.orders',
+        columns: [{ name: 'customer_id', type: 'number' }],
+        joins: [
+          {
+            to: 'customers',
+            on: 'orders.customer_id = customers.id',
+            relationship: 'many_to_one',
+            source: 'formal',
+            unmatched_row_share: 0,
+          },
+        ],
+      },
+      null,
+    );
+
+    expect(source.joins).toEqual([
+      {
+        to: 'customers',
+        on: 'orders.customer_id = customers.id',
+        relationship: 'many_to_one',
+        unmatched_row_share: 0,
+      },
+    ]);
+  });
+
   it('projects manifest usage onto the semantic-layer source', () => {
     const source = projectManifestEntry(
       'orders',
