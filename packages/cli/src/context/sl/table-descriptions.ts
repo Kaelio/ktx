@@ -1,8 +1,8 @@
-import YAML from 'yaml';
 import type { KtxFileStorePort } from '../core/file-store.js';
 import { buildTableRef } from '../ingest/adapters/live-database/manifest.js';
 import type { KtxTableRef } from '../scan/types.js';
 import { DEFAULT_PRIORITY, resolveDescription } from './descriptions.js';
+import { parseStoredYaml } from './parsed-yaml.js';
 import { manifestColumnRenames } from './semantic-layer.service.js';
 import { isSlYamlPath, slSourceNameForFile } from './source-files.js';
 
@@ -56,7 +56,7 @@ export async function loadTableDescriptions(
     const { content } = await fileStore.readFile(path);
     let shard: DescribedYaml | null;
     try {
-      shard = YAML.parse(content) as DescribedYaml | null;
+      shard = parseStoredYaml(fileStore, path, content) as DescribedYaml | null;
     } catch (error) {
       throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -78,7 +78,7 @@ export async function loadTableDescriptions(
     const { content } = await fileStore.readFile(path);
     let overlay: DescribedYaml | null;
     try {
-      overlay = YAML.parse(content) as DescribedYaml | null;
+      overlay = parseStoredYaml(fileStore, path, content) as DescribedYaml | null;
     } catch {
       // A source file can be mid-edit; the scanned descriptions still apply.
       continue;
