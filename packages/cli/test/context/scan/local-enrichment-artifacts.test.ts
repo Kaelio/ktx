@@ -307,10 +307,10 @@ describe('writeLocalScanEnrichmentArtifacts', () => {
       await readFile(join(project.projectDir, 'semantic-layer/warehouse/_schema/staging.yaml'), 'utf-8'),
     ) as Shard;
 
-    expect(analyticsShard.tables.orders?.descriptions?.ai).toBe('Curated analytics orders');
-    expect(stagingShard.tables.orders?.descriptions?.ai).toBe('Raw staging orders');
-    expect(analyticsShard.tables.orders?.columns[0]?.descriptions?.ai).toBe('Analytics order id');
-    expect(stagingShard.tables.orders?.columns[0]?.descriptions?.ai).toBe('Staging order id');
+    expect(analyticsShard.tables.analytics_orders?.descriptions?.ai).toBe('Curated analytics orders');
+    expect(stagingShard.tables.staging_orders?.descriptions?.ai).toBe('Raw staging orders');
+    expect(analyticsShard.tables.analytics_orders?.columns[0]?.descriptions?.ai).toBe('Analytics order id');
+    expect(stagingShard.tables.staging_orders?.columns[0]?.descriptions?.ai).toBe('Staging order id');
 
     // The on-disk reconstruction (used by selective `--stages` runs that skip the
     // descriptions stage) must also resolve per identity, not collapse names.
@@ -321,6 +321,147 @@ describe('writeLocalScanEnrichmentArtifacts', () => {
     expect(staging?.tableDescription).toBe('Raw staging orders');
     expect(analytics?.columnDescriptions.id).toBe('Analytics order id');
     expect(staging?.columnDescriptions.id).toBe('Staging order id');
+  });
+
+  describe('tables with the same name in two schemas', () => {
+    const column = (name: string) => ({
+      name,
+      nativeType: 'integer',
+      normalizedType: 'integer',
+      dimensionType: 'number' as const,
+      nullable: false,
+      primaryKey: false,
+      comment: null,
+    });
+    const table = (db: string, name: string, columns: string[], foreignKey?: { column: string; toTable: string }) => ({
+      catalog: null,
+      db,
+      name,
+      kind: 'table' as const,
+      comment: null,
+      estimatedRows: 1,
+      foreignKeys: foreignKey
+        ? [
+            {
+              fromColumn: foreignKey.column,
+              toCatalog: null,
+              toDb: db,
+              toTable: foreignKey.toTable,
+              toColumn: foreignKey.column,
+              constraintName: `${name}_fk`,
+            },
+          ]
+        : [],
+      columns: columns.map(column),
+    });
+    const shopSnapshot: KtxSchemaSnapshot = {
+      connectionId: 'warehouse',
+      driver: 'postgres',
+      extractedAt: '2026-04-29T12:00:00.000Z',
+      scope: { schemas: ['crm', 'ops'] },
+      metadata: {},
+      tables: [
+        table('crm', 'accounts', ['account_id']),
+        table('crm', 'notes', ['account_id', 'author_id'], { column: 'account_id', toTable: 'accounts' }),
+        table('ops', 'orders', ['order_id', 'author_id']),
+        table('ops', 'notes', ['order_id', 'author_id'], { column: 'order_id', toTable: 'orders' }),
+      ],
+    };
+    const shardPath = (schema: string) => `semantic-layer/warehouse/_schema/${schema}.yaml`;
+    const writeYaml = (path: string, value: unknown) =>
+      project.fileStore.writeFile(path, YAML.stringify(value), 'ktx', 'ktx@example.com', 'Seed');
+    const scan = async () => {
+      await writeLocalScanManifestShards({
+        project,
+        connectionId: 'warehouse',
+        syncId: 'sync-1',
+        driver: 'postgres',
+        snapshot: shopSnapshot,
+        dryRun: false,
+      });
+      const joins: Record<string, string[]> = {};
+      for (const schema of ['crm', 'ops']) {
+        const shard = YAML.parse(await readFile(join(project.projectDir, shardPath(schema)), 'utf-8')) as {
+          tables: Record<string, { joins?: Array<{ to: string; on: string }> }>;
+        };
+        for (const [name, entry] of Object.entries(shard.tables)) {
+          joins[name] = (entry.joins ?? []).map((item) => `${item.to}: ${item.on}`);
+        }
+      }
+      return joins;
+    };
+
+    it('gives each table its own source and only its own joins', async () => {
+      await expect(scan()).resolves.toEqual({
+        accounts: ['crm_notes: accounts.account_id = crm_notes.account_id'],
+        crm_notes: ['accounts: crm_notes.account_id = accounts.account_id'],
+        orders: ['ops_notes: orders.order_id = ops_notes.order_id'],
+        ops_notes: ['orders: ops_notes.order_id = orders.order_id'],
+      });
+    });
+
+    it('leaves the name with the table that answered to it, and drops joins found for a mix of both', async () => {
+      const columns = (names: string[]) => names.map((name) => ({ name, type: 'number' }));
+      const authorJoin = (source: string) => ({
+        to: 'orders',
+        on: 'notes.author_id = orders.author_id',
+        relationship: 'many_to_one',
+        source,
+      });
+      await writeYaml(shardPath('crm'), {
+        tables: {
+          notes: { table: 'crm.notes', columns: columns(['account_id', 'author_id']), joins: [authorJoin('manual')] },
+        },
+      });
+      await writeYaml(shardPath('ops'), {
+        tables: {
+          notes: { table: 'ops.notes', columns: columns(['order_id', 'author_id']), joins: [authorJoin('inferred')] },
+        },
+      });
+
+      const first = await scan();
+      expect(first).toEqual({
+        accounts: ['crm_notes: accounts.account_id = crm_notes.account_id'],
+        crm_notes: [
+          'accounts: crm_notes.account_id = accounts.account_id',
+          'orders: crm_notes.author_id = orders.author_id',
+        ],
+        orders: ['notes: orders.order_id = notes.order_id'],
+        notes: ['orders: notes.order_id = orders.order_id'],
+      });
+      await expect(scan()).resolves.toEqual(first);
+    });
+
+    it('renames only the table in the condition of a manual join, not text that looks like it', async () => {
+      const table = (name: string, on: string) => ({
+        tables: {
+          notes: {
+            table: name,
+            columns: [{ name: 'author_id', type: 'number' }],
+            joins: [{ to: 'orders', on, relationship: 'many_to_one', source: 'manual' }],
+          },
+        },
+      });
+      await writeYaml(
+        shardPath('crm'),
+        table('crm.notes', `"notes"."author_id" = orders.author_id AND orders.kind = 'it''s notes.author_id' AND notes.kind = "a notes.b"`),
+      );
+      await writeYaml(shardPath('ops'), table('ops.notes', 'notes.author_id = orders.author_id'));
+
+      expect((await scan()).crm_notes).toContain(
+        `orders: "crm_notes"."author_id" = orders.author_id AND orders.kind = 'it''s notes.author_id' AND crm_notes.kind = "a notes.b"`,
+      );
+    });
+
+    it('does not hide a scanned table behind a source somebody wrote by hand', async () => {
+      await writeYaml('semantic-layer/warehouse/crm_notes.yaml', {
+        name: 'crm_notes',
+        sql: 'select 1 as id',
+        grain: ['id'],
+        columns: [{ name: 'id', type: 'number' }],
+      });
+      expect(Object.keys(await scan())).toEqual(expect.arrayContaining(['crm_notes_2', 'ops_notes']));
+    });
   });
 
   it('writes enrichment artifacts and manifest shards while preserving external descriptions', async () => {

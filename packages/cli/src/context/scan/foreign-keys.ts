@@ -1,4 +1,4 @@
-import type { KtxSchemaForeignKey } from './types.js';
+import type { KtxSchemaForeignKey, KtxTableRef } from './types.js';
 
 export interface KtxForeignKeyConstraint {
   toCatalog: string | null;
@@ -29,4 +29,19 @@ export function groupForeignKeyColumns(foreignKeys: readonly KtxSchemaForeignKey
     }
   }
   return constraints;
+}
+
+/** Connectors that leave the target's catalog or schema out read one schema, or cannot say which one it is. */
+export function foreignKeyTarget<T extends KtxTableRef>(
+  tables: readonly T[],
+  from: KtxTableRef,
+  { toCatalog, toDb, toTable }: KtxForeignKeyConstraint,
+): T | undefined {
+  const matches = tables.filter(
+    ({ catalog, db, name }) =>
+      name === toTable && (toCatalog === null || catalog === toCatalog) && (toDb === null || db === toDb),
+  );
+  return matches.length === 1
+    ? matches[0]
+    : matches.find(({ catalog, db }) => catalog === from.catalog && db === from.db);
 }

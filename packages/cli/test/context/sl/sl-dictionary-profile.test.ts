@@ -109,6 +109,33 @@ describe('loadLatestSlDictionaryEntries', () => {
     ]);
   });
 
+  it('lists values under the source name of the profiled table', async () => {
+    const write = (path: string, content: string) =>
+      project.fileStore.writeFile(path, content, 'ktx', 'ktx@example.com', 'Seed');
+    await write(
+      'semantic-layer/warehouse/_schema/crm.yaml',
+      'tables:\n  crm_orders:\n    table: crm.orders\n    columns:\n      - name: status\n        type: string\n',
+    );
+    await write(
+      'raw-sources/warehouse/live-database/sync-1/enrichment/relationship-profile.json',
+      JSON.stringify({
+        connectionId: 'warehouse',
+        columns: {
+          'orders.status': {
+            table: { catalog: null, db: 'crm', name: 'orders' },
+            column: 'status',
+            normalizedType: 'string',
+            distinctCount: 1,
+            sampleValues: ['open'],
+          },
+        },
+      }),
+    );
+    await expect(loadLatestSlDictionaryEntries(project, ['warehouse'])).resolves.toMatchObject([
+      { sourceName: 'crm_orders', columnName: 'status', value: 'open' },
+    ]);
+  });
+
   it('prefers the full value list and keeps values that differ only in case', async () => {
     await project.fileStore.writeFile(
       'raw-sources/warehouse/live-database/sync-1/enrichment/relationship-profile.json',
