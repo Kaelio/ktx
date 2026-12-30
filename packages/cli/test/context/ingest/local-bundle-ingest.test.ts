@@ -164,6 +164,44 @@ class EvictingAgentRunner implements AgentRunnerPort {
   });
 }
 
+/** Writes the given semantic-layer source and wiki page of the ingested connection. */
+class ConnectionContextAgentRunner implements AgentRunnerPort {
+  constructor(
+    private readonly context: { connectionId: string; source: string; slRefs: string[]; content: string },
+  ) {}
+
+  runLoop = vi.fn(async (params: RunLoopParams) => {
+    const call = async (name: string, input: Record<string, unknown>) => {
+      const result = await params.toolSet[name]?.execute?.(input);
+      if (!result || (result.structured as { success?: boolean } | undefined)?.success === false) {
+        throw new Error(result?.markdown ?? `${name} was not available`);
+      }
+    };
+    if (params.telemetryTags?.operationName === 'ingest-bundle-wu') {
+      const { connectionId, source, slRefs, content } = this.context;
+      const table = `public.${source}`;
+      await call('record_verification_ledger', {
+        summary: 'Fixture.',
+        verifiedIdentifiers: [table],
+        unverifiedIdentifiers: [],
+      });
+      await call('sl_write_source', {
+        connectionId,
+        sourceName: source,
+        source: {
+          name: source,
+          table,
+          grain: ['id'],
+          columns: [{ name: 'id', type: 'number' }],
+          measures: [{ name: 'row_count', expr: 'count(*)' }],
+        },
+      });
+      await call('wiki_write', { key: source, summary: source, content, sl_refs: slRefs });
+    }
+    return { stopReason: 'natural' as const };
+  });
+}
+
 class HistoricSqlEvidenceAgentRunner implements AgentRunnerPort {
   runLoop = vi.fn(async (params: RunLoopParams) => {
     if (
@@ -430,6 +468,51 @@ describe('canonical local ingest', () => {
     await expect(getLocalIngestStatus(project, 'full-local-1')).resolves.toMatchObject({
       id: result.report.id,
       jobId: 'full-local-1',
+    });
+  });
+
+  it('keeps the wiki references to one connection when another is ingested', async () => {
+    const configPath = join(project.projectDir, 'ktx.yaml');
+    const config = await readFile(configPath, 'utf-8');
+    await writeFile(configPath, config.replace('connections:\n', 'connections:\n  crm:\n    driver: postgres\n'), 'utf-8');
+    project = await loadKtxProject({ projectDir: project.projectDir });
+
+    const ingest = async (connectionId: string, source: string, slRefs: string[], content: string) => {
+      const sourceDir = join(tempDir, connectionId);
+      await mkdir(join(sourceDir, source), { recursive: true });
+      await writeFile(join(sourceDir, source, `${source}.json`), JSON.stringify({ name: source }), 'utf-8');
+      const { result } = await runLocalIngest({
+        project,
+        adapters: [new FakeSourceAdapter()],
+        adapter: 'fake',
+        connectionId,
+        sourceDir,
+        jobId: `${connectionId}-1`,
+        agentRunner: new ConnectionContextAgentRunner({ connectionId, source, slRefs, content }),
+      });
+      expect(result.failedWorkUnits).toEqual([]);
+    };
+    const readPage = async (key: string) => {
+      const [, frontmatter, content] = (
+        await readFile(join(project.projectDir, `wiki/global/${key}.md`), 'utf-8')
+      ).split('---\n');
+      return { slRefs: YAML.parse(frontmatter).sl_refs, content: content.trim() };
+    };
+
+    const customersPage = { slRefs: ['customers', 'customers.row_count'], content: 'Trial accounts do not count.' };
+    await ingest('crm', 'customers', customersPage.slRefs, customersPage.content);
+    await expect(readPage('customers')).resolves.toEqual(customersPage);
+
+    await ingest(
+      'warehouse',
+      'orders',
+      ['orders', 'customers.row_count', 'refunds'],
+      'Joined to `source:customers` by email.',
+    );
+    await expect(readPage('customers')).resolves.toEqual(customersPage);
+    await expect(readPage('orders')).resolves.toEqual({
+      slRefs: ['orders', 'customers.row_count'],
+      content: 'Joined to `source:customers` by email.',
     });
   });
 

@@ -81,14 +81,10 @@ async function validateWikiSlRefs(input: FinalArtifactGateInput): Promise<FinalA
     for (const ref of page.frontmatter.sl_refs ?? []) {
       const parsed = parseSlRef(ref);
       const candidateConnections = parsed.connectionId ? [parsed.connectionId] : input.connectionIds;
-      let source: Awaited<ReturnType<SemanticLayerService['loadAllSources']>>['sources'][number] | undefined;
-      for (const connectionId of candidateConnections) {
-        source = sourcesByConnection.get(connectionId)?.find((candidate) => candidate.name === parsed.sourceName);
-        if (source) {
-          break;
-        }
-      }
-      if (!source) {
+      const matches = candidateConnections.flatMap((connectionId) =>
+        (sourcesByConnection.get(connectionId) ?? []).filter((candidate) => candidate.name === parsed.sourceName),
+      );
+      if (matches.length === 0) {
         findings.push({
           kind: 'missing_wiki_sl_ref',
           pageKey,
@@ -99,7 +95,8 @@ async function validateWikiSlRefs(input: FinalArtifactGateInput): Promise<FinalA
         });
         continue;
       }
-      if (parsed.entityName && !slEntityNames(source).has(parsed.entityName)) {
+      const { entityName } = parsed;
+      if (entityName && !matches.some((source) => slEntityNames(source).has(entityName))) {
         findings.push({
           kind: 'missing_wiki_sl_ref',
           pageKey,

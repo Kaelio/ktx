@@ -137,6 +137,46 @@ describe('artifact gates', () => {
     });
   });
 
+  it('accepts a wiki reference when any connection with a source of that name has the entity', async () => {
+    const wikiService = wikiServiceWithPages({
+      refunds: {
+        slRefs: ['orders.refund_rate', 'orders.missing_measure'],
+        content: 'See `orders.refund_rate` and `orders.missing_measure`.',
+      },
+    });
+    const measureByConnection: Record<string, string> = { crm: 'order_count', warehouse: 'refund_rate' };
+    const semanticLayerService = {
+      loadAllSources: vi.fn(async (connectionId: string) => ({
+        sources: [
+          {
+            name: 'orders',
+            grain: ['id'],
+            columns: [{ name: 'id', type: 'string' }],
+            joins: [],
+            measures: [{ name: measureByConnection[connectionId], expr: 'count(*)' }],
+            table: 'orders',
+          },
+        ],
+        loadErrors: [],
+      })),
+    };
+
+    const result = await validateFinalIngestArtifacts({
+      connectionIds: ['crm', 'warehouse'],
+      changedWikiPageKeys: ['refunds'],
+      touchedSlSources: [],
+      wikiService: wikiService as never,
+      semanticLayerService: semanticLayerService as never,
+      validateTouchedSources: async () => ({ invalidSources: [], validSources: [] }),
+      tableExists: async () => true,
+    });
+
+    expect(result.findings).toEqual([
+      expect.objectContaining({ kind: 'missing_wiki_sl_ref', ref: 'orders.missing_measure' }),
+      expect.objectContaining({ kind: 'missing_wiki_body_sl_entity', rawToken: 'orders.missing_measure' }),
+    ]);
+  });
+
   it('passes touched sources to the shared validation path and surfaces its reasons', async () => {
     // Join-neighbor expansion lives inside validateTouchedSources (the same
     // path work units use); the gate hands over the raw touched set and must

@@ -77,6 +77,10 @@ async function loadSourcesFromRoot(root: string, connectionId = 'warehouse') {
   };
 }
 
+async function listConnectionIdsFromRoot(root: string): Promise<string[]> {
+  return (await readdir(join(root, 'semantic-layer')).catch(() => [])).sort();
+}
+
 // Mirrors the production contract: resolve the standalone/overlay file for a
 // source, null when absent. Fixtures keep filename == name, so a direct read
 // is a faithful shortcut.
@@ -192,6 +196,7 @@ function makeDeps(
   };
   const wikiService = makeWikiService(runtime.configDir);
   const semanticLayerService: any = {
+    listConnectionIds: vi.fn(async () => listConnectionIdsFromRoot(runtime.configDir)),
     loadAllSources: vi.fn(async (connectionId: string) => loadSourcesFromRoot(runtime.configDir, connectionId)),
     listFilesForConnection: vi.fn().mockResolvedValue(['mart_account_segments.yaml']),
     readSourceFile: vi.fn((connectionId: string, sourceName: string) =>
@@ -200,6 +205,7 @@ function makeDeps(
   };
   semanticLayerService.forWorktree = vi.fn((workdir: string) => ({
     ...semanticLayerService,
+    listConnectionIds: vi.fn(async () => listConnectionIdsFromRoot(workdir)),
     loadAllSources: vi.fn(async (connectionId: string) => loadSourcesFromRoot(workdir, connectionId)),
     listFilesForConnection: vi.fn().mockResolvedValue(['mart_account_segments.yaml']),
     readSourceFile: vi.fn((connectionId: string, sourceName: string) =>

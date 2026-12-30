@@ -2739,10 +2739,13 @@ export class IngestBundleRunner {
         await runTrace.event('debug', 'finalization', 'finalization_skipped', { sourceKey: job.sourceKey });
       }
 
-      const repairConnectionIds = [
+      // Wiki pages are shared by all connections, so a reference is stale only
+      // when no connection has its target, including ones this run doesn't touch.
+      const wikiRefConnectionIds = [
         ...new Set([
           ...slConnectionIds,
           ...finalizationTouchedSources.map((source) => source.connectionId),
+          ...(await this.deps.semanticLayerService.forWorktree(sessionWorktree.workdir).listConnectionIds()),
         ]),
       ].sort();
       const preWikiSlRefRepairSha = await sessionWorktree.git.revParseHead();
@@ -2767,13 +2770,13 @@ export class IngestBundleRunner {
         runTrace,
         'wiki_sl_ref_repair',
         'wiki_sl_refs_repair',
-        { connectionIds: repairConnectionIds },
+        { connectionIds: wikiRefConnectionIds },
         () =>
           repairWikiSlRefs({
             wikiService: this.deps.wikiService.forWorktree(sessionWorktree.workdir),
             semanticLayerService: this.deps.semanticLayerService.forWorktree(sessionWorktree.workdir),
             configService: sessionWorktree.config,
-            connectionIds: repairConnectionIds,
+            connectionIds: wikiRefConnectionIds,
             deferGlobalPageKeys: wikiPageKeysForFinalPrune,
           }),
       );
@@ -2858,7 +2861,7 @@ export class IngestBundleRunner {
       let finalGateDroppedSources: FinalGateDroppedSource[] = [];
       const runFinalArtifactGates = async (touchedSources = finalTouchedSlSources) =>
         validateFinalIngestArtifacts({
-          connectionIds: repairConnectionIds,
+          connectionIds: wikiRefConnectionIds,
           changedWikiPageKeys: finalChangedWikiPageKeys,
           touchedSlSources: touchedSources,
           wikiService: this.deps.wikiService.forWorktree(sessionWorktree.workdir),
