@@ -61,7 +61,7 @@ class ValidateReadOnlySqlResponse(BaseModel):
     error: str | None = None
 
 
-_READ_ONLY_ROOT_TYPES = (exp.Select, exp.Union)
+_READ_ONLY_ROOT_TYPES = (exp.Select, exp.SetOperation)
 _READ_WRITE_NODE_TYPES = (
     exp.Alter,
     exp.Analyze,
@@ -312,10 +312,13 @@ def validate_read_only_sql_response(
             ok=False,
             error="SQL did not parse to a statement.",
         )
-    if not isinstance(tree, _READ_ONLY_ROOT_TYPES):
+    # Only the root check looks inside parentheses. The walk covers the whole tree,
+    # because `(select ...) for update` keeps its lock on the outer Subquery.
+    root = tree.unnest() if isinstance(tree, exp.Subquery) else tree
+    if not isinstance(root, _READ_ONLY_ROOT_TYPES):
         return ValidateReadOnlySqlResponse(
             ok=False,
-            error=f"SQL contains read/write operation: {type(tree).__name__}",
+            error=f"SQL contains read/write operation: {type(root).__name__}",
         )
 
     for node in tree.walk():

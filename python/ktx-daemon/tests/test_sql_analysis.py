@@ -338,3 +338,86 @@ def test_validate_read_only_sql_accepts_non_locking_table_hints() -> None:
     )
 
     assert response.ok is True
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "(select 1 as a)",
+        "((select 1 as a))",
+        "(select id from orders limit 1) union all (select id from refunds limit 1)",
+        "(select id from orders) order by id limit 1",
+        "(with o as (select * from orders) select * from o)",
+        "with o as (select * from orders) (select * from o) limit 1",
+        "select id from orders except distinct select id from refunds",
+        "(select id from orders) intersect distinct (select id from refunds)",
+    ],
+)
+@pytest.mark.parametrize("dialect", ["postgres", "mysql", "duckdb", "bigquery"])
+def test_validate_read_only_sql_accepts_parentheses_and_set_operations(
+    dialect: str, sql: str
+) -> None:
+    response = validate_read_only_sql_response(
+        ValidateReadOnlySqlRequest(dialect=dialect, sql=sql)
+    )
+
+    assert response.error is None
+    assert response.ok is True
+
+
+@pytest.mark.parametrize("depth", [1, 2, 4])
+@pytest.mark.parametrize(
+    ("dialect", "sql", "error"),
+    [
+        ("postgres", "select * from t for update", "operation: Lock"),
+        ("postgres", "(select * from t) for share", "operation: Lock"),
+        ("postgres", "(select 1) union all (select 2) for update", "operation: Lock"),
+        ("postgres", "(select 1) except (select id from t for update)", "Lock"),
+        ("mysql", "select * from t lock in share mode", "operation: Lock"),
+        ("postgres", "select * into x from t", "operation: Into"),
+        (
+            "postgres",
+            "with d as (delete from t returning *) select * from d",
+            "operation: Delete",
+        ),
+        ("postgres", "delete from t", "Invalid expression"),
+        ("postgres", "insert into t values (1)", "Invalid expression"),
+        ("postgres", "drop table t", "Invalid expression"),
+        ("postgres", "select 1; drop table t", "Invalid expression"),
+        ("mysql", "select 1 into outfile '/tmp/x'", "Invalid expression"),
+        ("tsql", "select * from t with (updlock)", "table hint: UPDLOCK"),
+        ("postgres", "values (1)", "operation: Values"),
+    ],
+)
+def test_validate_read_only_sql_rejects_writes_and_locks_in_parentheses(
+    dialect: str, sql: str, error: str, depth: int
+) -> None:
+    response = validate_read_only_sql_response(
+        ValidateReadOnlySqlRequest(dialect=dialect, sql="(" * depth + sql + ")" * depth)
+    )
+
+    assert response.ok is False
+    assert response.error is not None
+    assert error in response.error
+
+
+@pytest.mark.parametrize(
+    ("sql", "error"),
+    [
+        ("(select * from t) for update", "operation: Lock"),
+        ("((select * from t) limit 1) for update", "operation: Lock"),
+        ("(select 1); drop table t", "Only one SQL statement"),
+        ("((select 1)); (select 2)", "Only one SQL statement"),
+        ("(select 1) union (delete from t returning id)", "Invalid expression"),
+    ],
+)
+def test_validate_read_only_sql_rejects_writes_and_locks_after_parentheses(
+    sql: str, error: str
+) -> None:
+    response = validate_read_only_sql_response(
+        ValidateReadOnlySqlRequest(dialect="postgres", sql=sql)
+    )
+
+    assert response.ok is False
+    assert response.error is not None
+    assert error in response.error

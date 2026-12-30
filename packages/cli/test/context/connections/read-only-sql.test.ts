@@ -82,6 +82,37 @@ describe('assertReadOnlySql', () => {
   });
 });
 
+describe('assertReadOnlySql with leading parentheses', () => {
+  it.each([
+    '(select 1 as a)',
+    '((select 1 as a))',
+    '(select 1 as a limit 1) union all (select 2 limit 1)',
+    '( -- first branch\n /* note */ ( select 1 ) )',
+    '(with paid as (select 1) select * from paid)',
+  ])('allows %s unchanged', (sql) => {
+    expect(assertReadOnlySql(sql)).toBe(sql);
+  });
+
+  it.each([
+    '(delete from orders)',
+    '((( delete from orders )))',
+    '( /* select */ -- select\n (insert into orders values (1)))',
+    '(drop table orders)',
+    '(values (1))',
+    '(selection)',
+    '((',
+  ])('rejects %s', (sql) => {
+    expect(() => assertReadOnlySql(sql)).toThrow('Only read-only SELECT/WITH queries can be executed locally');
+  });
+
+  it.each(['(select 1); drop table orders', '(select 1; drop table orders)', '((select 1; (delete from orders)))'])(
+    'rejects several statements in %s',
+    (sql) => {
+      expect(() => assertReadOnlySql(sql)).toThrow('Only one SQL statement can be executed.');
+    },
+  );
+});
+
 describe('hoistLeadingCte', () => {
   it('leaves non-CTE SQL untouched', () => {
     expect(hoistLeadingCte('select * from orders')).toEqual({
@@ -162,6 +193,12 @@ describe('limitSqlForExecution', () => {
   it('keeps the generic wrapper byte-identical for non-CTE SQL', () => {
     expect(limitSqlForExecution('select id, status from public.orders', 25)).toBe(
       'select * from (select id, status from public.orders) as ktx_query_result limit 25',
+    );
+  });
+
+  it('wraps parenthesized UNION branches with a row limit', () => {
+    expect(limitSqlForExecution('(select 1 as a limit 1) union all (select 2 limit 1);', 25)).toBe(
+      'select * from ((select 1 as a limit 1) union all (select 2 limit 1)) as ktx_query_result limit 25',
     );
   });
 
