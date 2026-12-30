@@ -139,6 +139,37 @@ describe('importMetricflowSemanticModels', () => {
     expect(result.crossModelSourcesCreated).toBe(0);
   });
 
+  it.each([
+    { scanned: 'b.main.orders', writtenTo: 'b_main_orders' },
+    { scanned: 'main.orders', writtenTo: 'b_main_orders' },
+    { scanned: 'a.main.orders', writtenTo: 'orders' },
+  ])('for a model on b.main.orders, writes to $writtenTo when $scanned was scanned', async ({ scanned, writtenTo }) => {
+    const source = { name: 'b_main_orders', table: scanned, grain: ['id'], columns: [], joins: [], measures: [] };
+    const service = {
+      findManifestEntryByTableRef: vi.fn(async (_connectionId: string, ref: string) =>
+        scanned === ref || scanned.endsWith(`.${ref}`) ? source : null,
+      ),
+      getManifestEntry: vi.fn().mockResolvedValue({ ...source, name: 'orders', table: 'main.orders' }),
+      isManifestBacked: vi.fn().mockResolvedValue(true),
+      loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [] }),
+      loadSource: vi.fn().mockResolvedValue(null),
+      writeSource: vi.fn().mockResolvedValue({ warnings: [] }),
+    };
+
+    await importMetricflowSemanticModels(
+      { semanticLayerService: { ...service, forWorktree: () => service } },
+      {
+        connectionId: 'warehouse-1',
+        parseResult: { ...parseResult(), crossModelMetrics: [], relationships: [] },
+        targetSchema: 'main',
+        hostTables: [{ id: 'b-orders', name: 'orders', catalog: 'b', db: 'main', columns: [] }],
+        workdir: '/tmp/session-worktree',
+      },
+    );
+
+    expect(service.writeSource.mock.calls.map(([, written]) => written.name)).toEqual([writtenTo]);
+  });
+
   it('writes to the renamed source of a table that shares its name with another schema', async () => {
     const crmOrders = { name: 'crm_orders', table: 'crm.orders', grain: ['id'], columns: [], joins: [], measures: [] };
     const service = {

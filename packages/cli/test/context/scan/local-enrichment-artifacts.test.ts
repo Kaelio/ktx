@@ -432,6 +432,27 @@ describe('writeLocalScanEnrichmentArtifacts', () => {
       await expect(scan()).resolves.toEqual(first);
     });
 
+    it('renames only the table in the condition of a manual join, not text that looks like it', async () => {
+      const table = (name: string, on: string) => ({
+        tables: {
+          notes: {
+            table: name,
+            columns: [{ name: 'author_id', type: 'number' }],
+            joins: [{ to: 'orders', on, relationship: 'many_to_one', source: 'manual' }],
+          },
+        },
+      });
+      await writeYaml(
+        shardPath('crm'),
+        table('crm.notes', `"notes"."author_id" = orders.author_id AND orders.kind = 'it''s notes.author_id' AND notes.kind = "a notes.b"`),
+      );
+      await writeYaml(shardPath('ops'), table('ops.notes', 'notes.author_id = orders.author_id'));
+
+      expect((await scan()).crm_notes).toContain(
+        `orders: "crm_notes"."author_id" = orders.author_id AND orders.kind = 'it''s notes.author_id' AND crm_notes.kind = "a notes.b"`,
+      );
+    });
+
     it('does not hide a scanned table behind a source somebody wrote by hand', async () => {
       await writeYaml('semantic-layer/warehouse/crm_notes.yaml', {
         name: 'crm_notes',

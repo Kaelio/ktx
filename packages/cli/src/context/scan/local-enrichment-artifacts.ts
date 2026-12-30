@@ -233,8 +233,15 @@ async function standaloneSourceNames(project: KtxLocalProject, connectionId: str
 }
 
 function renameQualifier(on: string, from: string, to: string): string {
-  const escaped = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return on.replace(new RegExp(`(?<![\\w.])${escaped}(?=\\.)`, 'gu'), () => to);
+  const name = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // The last alternatives consume other quoted text, so that a name inside it is left alone.
+  const qualifier = new RegExp(
+    `(?<![\\w.])(?:(["\`[]?)${name}(["\`\\]]?))(?=\\.)|'[^']*'|"[^"]*"|\`[^\`]*\`|\\[[^\\]]*\\]`,
+    'gu',
+  );
+  return on.replace(qualifier, (match, open?: string, close?: string) =>
+    open === undefined ? match : `${open}${to}${close}`,
+  );
 }
 
 function joinReferencesExistingColumns(

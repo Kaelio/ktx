@@ -211,8 +211,15 @@ async function findRenamedManifestSource(
   if (!matchedTable?.db) {
     return null;
   }
-  const ref = buildTableRef(matchedTable.name, null, matchedTable.db);
-  const source = await semanticLayerService.findManifestEntryByTableRef(connectionId, ref);
+  const { name, catalog, db } = matchedTable;
+  const refWithoutCatalog = buildTableRef(name, null, db);
+  let source = await semanticLayerService.findManifestEntryByTableRef(connectionId, buildTableRef(name, catalog, db));
+  if (!source && catalog) {
+    // Scans of single-database connections leave the catalog out. A table found in another catalog is a different one.
+    const candidate = await semanticLayerService.findManifestEntryByTableRef(connectionId, refWithoutCatalog);
+    const candidateRef = candidate?.table?.replace(/["`[\]]/g, '').toLowerCase();
+    source = candidateRef === refWithoutCatalog.toLowerCase() ? candidate : null;
+  }
   return source && source.name.toLowerCase() !== matchedTable.name.toLowerCase() ? source : null;
 }
 
