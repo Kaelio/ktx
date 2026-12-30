@@ -744,8 +744,12 @@ class MetricflowDeepParser {
       .replace(/\{\{\s*Dimension\s*\(\s*'([^']+)'\s*\)\s*\}\}/g, (_match, ref: string) =>
         this.resolveFilterReference(ref, model),
       )
-      .replace(/\{\{\s*TimeDimension\s*\(\s*'([^']+)'\s*(?:,\s*'[^']*'\s*)?\)\s*\}\}/g, (_match, ref: string) =>
-        this.resolveFilterReference(ref, model),
+      .replace(
+        /\{\{\s*TimeDimension\s*\(\s*'([^']+)'\s*(?:,\s*'([^']*)'\s*)?\)\s*\}\}/g,
+        (_match, ref: string, grain: string | undefined) => {
+          const column = this.resolveFilterReference(ref, model);
+          return grain ? `DATE_TRUNC('${grain}', ${column})` : column;
+        },
       )
       .replace(/\{\{\s*Entity\s*\(\s*'([^']+)'\s*\)\s*\}\}/g, (_match, ref: string) =>
         this.resolveFilterReference(ref, model),

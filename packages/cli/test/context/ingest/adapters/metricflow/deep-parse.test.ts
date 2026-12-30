@@ -312,7 +312,7 @@ semantic_models:
 
     it('translates TimeDimension references', () => {
       expect(translateMetricflowJinjaFilter("{{ TimeDimension('orders__created_at', 'day') }} > '2024-01-01'")).toBe(
-        "created_at > '2024-01-01'",
+        "DATE_TRUNC('day', created_at) > '2024-01-01'",
       );
     });
 
@@ -347,7 +347,9 @@ semantic_models:
     it('handles combined filter with multiple Jinja references', () => {
       const filter =
         "{{ Dimension('orders__status') }} = 'active' AND {{ TimeDimension('orders__created_at', 'day') }} >= '2024-01-01'";
-      expect(translateMetricflowJinjaFilter(filter)).toBe("status = 'active' AND created_at >= '2024-01-01'");
+      expect(translateMetricflowJinjaFilter(filter)).toBe(
+        "status = 'active' AND DATE_TRUNC('day', created_at) >= '2024-01-01'",
+      );
     });
 
     it('passes through plain SQL unchanged', () => {
@@ -1250,7 +1252,7 @@ metrics:
 
     it.each([
       ["{{ Dimension('order__channel') }} = 'paid'", "channel = 'paid'"],
-      ["{{ TimeDimension('order__ordered_at', 'day') }} >= '2026-12-01'", "created_at >= '2026-12-01'"],
+      ["{{ TimeDimension('order__ordered_at', 'day') }} >= '2026-12-01'", "DATE_TRUNC('day', created_at) >= '2026-12-01'"],
       ["{{ Dimension('order__size') }} = 'small'", "(case when amount >= 10 then '$&' else 'small' end) = 'small'"],
       ["{{ Entity('customer') }} = 7", 'customer_id = 7'],
       ["{{ Dimension('customer__size') }} = 'small'", "size = 'small'"],
