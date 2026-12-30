@@ -44,6 +44,26 @@ from semantic_layer.parser import (
 
 logger = logging.getLogger(__name__)
 
+# Aggregates whose result stays the same when a row is repeated.
+_IGNORES_REPEATS = (
+    exp.AnyValue,
+    exp.ApproxDistinct,
+    exp.Distinct,
+    exp.LogicalAnd,
+    exp.LogicalOr,
+    exp.Max,
+    exp.Min,
+)
+
+
+def _is_condition(node: exp.Expression) -> bool:
+    """Whether `node` only decides which branch of a CASE or IF applies."""
+    while node.parent:
+        if node.arg_key == "this" and isinstance(node.parent, (exp.Case, exp.If)):
+            return True
+        node = node.parent
+    return False
+
 
 class QueryPlanner:
     def __init__(
@@ -1169,6 +1189,7 @@ class QueryPlanner:
                         f"Fanout detected: one_to_many edges from {source_name} to dimensions",
                         [f"Pre-aggregate {source_name} measures before joining"],
                     )
+            self._reject_measure_fan_out(measures)
             return False, [], "No fanout", []
 
         # Multiple measure sources. Only merge groups that are provably row-safe
@@ -1199,6 +1220,7 @@ class QueryPlanner:
                         f"Fanout detected: one_to_many edges from {mg_name} to dimensions",
                         [f"Pre-aggregate {mg_name} measures before joining"],
                     )
+            self._reject_measure_fan_out(measures)
             return False, [], "No fanout", []
 
         # True chasm trap — independent measure sources that can't be safely merged.
@@ -1263,6 +1285,75 @@ class QueryPlanner:
                     f"dimension source."
                 )
 
+    def _reject_measure_fan_out(self, measures: list[ResolvedMeasure]) -> None:
+        """Reject measures that would read a row again for each row of a joined source.
+
+        The sources that one measure joins repeat the rows of every measure in
+        the query, because all of them read the same join.
+        """
+        joined = [
+            (ref, m)
+            for m in measures
+            if not m.is_derived
+            for ref in sorted(
+                self.parser.extract_source_refs(m.expr)
+                | self.parser.extract_source_refs(m.filter or "")
+            )
+        ]
+        for m in measures:
+            if m.is_derived:
+                continue
+            for sources in self._repeatable_aggregates(m):
+                for ref, joined_by in joined:
+                    if all(self._repeats_rows(source, ref) for source in sources):
+                        repeated = ", ".join(sorted(sources))
+                        cause = (
+                            f"it joins '{ref}'"
+                            if joined_by is m
+                            else f"'{joined_by.name}' joins '{ref}'"
+                        )
+                        advice = (
+                            f"Use count(distinct ...) to count rows, or move the "
+                            f"condition on '{ref}' into a column of a `sql:` source "
+                            f"with one row per row of '{repeated}'."
+                            if joined_by is m
+                            else f"Query '{m.name}' and '{joined_by.name}' separately."
+                        )
+                        raise ValueError(
+                            f"Measure '{m.name}' would be wrong: {cause}, which repeats "
+                            f"rows of '{repeated}' (fanout). {advice}"
+                        )
+
+    def _repeats_rows(self, source: str, joined: str) -> bool:
+        aliases = self.graph.alias_map
+        if aliases.get(source, source) == aliases.get(joined, joined):
+            return False
+        path = self.graph.find_path(source, joined)
+        return bool(path) and any(
+            edge.relationship == "one_to_many"
+            and not self._is_grain(edge.to_source, edge.to_key_columns)
+            for edge in path.edges
+        )
+
+    def _is_grain(self, source_name: str, columns: Sequence[str]) -> bool:
+        source = self.sources.get(self.graph.alias_map.get(source_name, source_name))
+        return bool(source) and set(columns) == {c.strip() for c in source.grain}
+
+    def _repeatable_aggregates(self, m: ResolvedMeasure) -> list[set[str]]:
+        """The sources that each aggregate reads, leaving out those that ignore repeats."""
+        result = []
+        for call in outermost_aggregates(parse_predicate(m.expr, self.dialect)):
+            aggregate = call.this if isinstance(call, exp.Filter) else call
+            if aggregate.find(*_IGNORES_REPEATS) or (
+                isinstance(aggregate, exp.Anonymous)
+                and aggregate.name.lower() == "count_distinct"
+            ):
+                continue
+            columns = [c for c in aggregate.find_all(exp.Column) if c.table]
+            values = [c for c in columns if not _is_condition(c)]
+            result.append({c.table for c in values or columns} or {m.source_name})
+        return result
+
     def _merge_safe_measure_groups(
         self,
         groups: dict[str, list[ResolvedMeasure]],
@@ -1297,15 +1388,9 @@ class QueryPlanner:
         def _edge_is_grain_safe(edge) -> bool:
             if edge.relationship == "one_to_one":
                 return True
-            if edge.relationship != "many_to_one":
-                return False
-            actual_source = self.graph.alias_map.get(edge.from_source, edge.from_source)
-            source = self.sources.get(actual_source)
-            if not source:
-                return False
-            from_cols = set(edge.from_key_columns)
-            grain_cols = {c.strip() for c in source.grain}
-            return from_cols == grain_cols
+            return edge.relationship == "many_to_one" and self._is_grain(
+                edge.from_source, edge.from_key_columns
+            )
 
         def _path_is_grain_safe(path) -> bool:
             return bool(path) and all(_edge_is_grain_safe(edge) for edge in path.edges)

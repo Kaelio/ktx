@@ -47,6 +47,7 @@ class JoinEdge:
     to_source: str
     on: str
     from_key_columns: tuple[str, ...]
+    to_key_columns: tuple[str, ...]
     relationship: str
     alias: str | None = None
 
@@ -106,6 +107,7 @@ class JoinGraph:
                     to_source=target_name,
                     on=condition.sql,
                     from_key_columns=tuple(k[0] for k in condition.key_pairs),
+                    to_key_columns=tuple(k[1] for k in condition.key_pairs),
                     relationship=join.relationship,
                     alias=join.alias,
                 )
@@ -118,6 +120,7 @@ class JoinGraph:
                     to_source=source.name,
                     on=condition.sql,
                     from_key_columns=tuple(k[1] for k in condition.key_pairs),
+                    to_key_columns=tuple(k[0] for k in condition.key_pairs),
                     relationship=RELATIONSHIP_INVERSE[join.relationship],
                     alias=join.alias,
                 )
