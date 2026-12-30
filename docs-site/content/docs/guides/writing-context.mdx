@@ -182,7 +182,7 @@ for scanned tables.
 | Column | `descriptions` | Strongly recommended | Description map keyed by source, such as `user`, `dbt`, or `ai`. |
 | Measure | `name` | Yes | Queryable metric name. |
 | Measure | `expr` | Yes | SQL aggregation expression at the source grain. |
-| Measure | `filter` | No | SQL predicate applied only to this measure. |
+| Measure | `filter` | No | SQL predicate applied only to this measure. If it uses a source with several rows per row of this one, only aggregates that ignore repeated rows work, such as `count(distinct id)` or `max(amount)`. |
 | Measure | `description` | Strongly recommended | Definition agents can cite and compare. |
 | Segment | `name` | Yes | Reusable filter name. |
 | Segment | `expr` | Yes | SQL predicate for the segment. |
