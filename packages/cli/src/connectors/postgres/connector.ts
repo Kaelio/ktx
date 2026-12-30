@@ -289,6 +289,25 @@ function queryRows(result: KtxPostgresQueryResult): unknown[][] {
   return result.rows.map((row) => headers.map((header) => row[header]));
 }
 
+// Partitioned tables (p), materialized views (m) and foreign tables (f) hold data like ordinary tables and views.
+const READABLE_RELATIONS = "c.relkind IN ('r', 'p', 'v', 'm', 'f')";
+
+function isPartition(relationOid: string): string {
+  return `EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_inherits inh
+          JOIN pg_catalog.pg_class parent ON parent.oid = inh.inhparent
+          WHERE inh.inhrelid = ${relationOid} AND parent.relkind = 'p'
+        )`;
+}
+
+function schemaTableKind(relkind: string): 'table' | 'view' | 'external' {
+  if (relkind === 'v' || relkind === 'm') {
+    return 'view';
+  }
+  return relkind === 'f' ? 'external' : 'table';
+}
+
 function finiteNumber(value: unknown): number | null {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;
@@ -620,7 +639,8 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
       FROM pg_catalog.pg_class c
       JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
       WHERE n.nspname = ANY($1)
-        AND c.relkind IN ('r', 'v')
+        AND ${READABLE_RELATIONS}
+        AND NOT ${isPartition('c.oid')}
       ORDER BY n.nspname, c.relname
       `,
       [filterSchemas],
@@ -629,7 +649,7 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
       catalog: null,
       schema: row.schema_name,
       name: row.table_name,
-      kind: row.table_kind === 'v' ? ('view' as const) : ('table' as const),
+      kind: schemaTableKind(row.table_kind) === 'view' ? ('view' as const) : ('table' as const),
     }));
   }
 
@@ -650,7 +670,8 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
     snapshotWarnings: KtxScanWarning[],
   ): Promise<KtxSchemaTable[]> {
     if (scopedNames && scopedNames.length === 0) return [];
-    const pgCatalogScopeClause = scopedNames ? 'AND c.relname = ANY($2)' : '';
+    // A partition repeats rows of its partitioned table, so it is only read when the scope names it.
+    const pgCatalogScopeClause = scopedNames ? 'AND c.relname = ANY($2)' : `AND NOT ${isPartition('c.oid')}`;
     const scopeValues = scopedNames ? [scopedNames] : [];
     const tables = await this.queryRaw<PostgresTableRow>(
       `
@@ -664,7 +685,7 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
       LEFT JOIN pg_catalog.pg_description d
         ON d.objoid = c.oid AND d.objsubid = 0
       WHERE n.nspname = $1
-        AND c.relkind IN ('r', 'v')
+        AND ${READABLE_RELATIONS}
         ${pgCatalogScopeClause}
       ORDER BY c.relname
       `,
@@ -684,7 +705,7 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
       LEFT JOIN pg_catalog.pg_description d
         ON d.objoid = c.oid AND d.objsubid = a.attnum
       WHERE n.nspname = $1
-        AND c.relkind IN ('r', 'v')
+        AND ${READABLE_RELATIONS}
         AND a.attnum > 0
         AND NOT a.attisdropped
         ${pgCatalogScopeClause}
@@ -717,6 +738,7 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
     if (!primaryKeysResult.ok) {
       snapshotWarnings.push(primaryKeysResult.warning);
     }
+    // A foreign key to a partitioned table is also stored once per partition; those copies are left out.
     // Pairing conkey/confkey by ordinality keeps composite keys column-aligned.
     const foreignKeysResult = await tryConstraintQuery(
       { schema, kind: 'foreign_key', isDeniedError },
@@ -740,6 +762,15 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
       JOIN pg_catalog.pg_attribute fa ON fa.attrelid = con.confrelid AND fa.attnum = k.fattnum
       WHERE con.contype = 'f'
         AND n.nspname = $1
+        AND NOT EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_inherits inh
+          JOIN pg_catalog.pg_constraint declared ON declared.confrelid = inh.inhparent
+          WHERE inh.inhrelid = con.confrelid
+            AND declared.contype = 'f'
+            AND declared.conrelid = con.conrelid
+            AND declared.conkey = con.conkey
+        )
         ${pgCatalogScopeClause}
       ORDER BY c.relname, a.attname
       `,
@@ -772,14 +803,15 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
     primaryKeys: Set<string>,
     foreignKeys: PostgresForeignKeyRow[],
   ): KtxSchemaTable {
-    const kind = table.table_kind === 'v' ? 'view' : 'table';
+    const estimatedRows = finiteNumber(table.row_count);
     return {
       catalog: null,
       db: schema,
       name: table.table_name,
-      kind,
+      kind: schemaTableKind(table.table_kind),
       comment: table.table_comment || null,
-      estimatedRows: kind === 'view' ? null : finiteNumber(table.row_count),
+      // Postgres reports -1 for a relation that was never analyzed.
+      estimatedRows: table.table_kind === 'v' || estimatedRows === null || estimatedRows < 0 ? null : estimatedRows,
       columns: columns.map((column) => this.toSchemaColumn(column, primaryKeys)),
       foreignKeys: foreignKeys.map((foreignKey) => this.toSchemaForeignKey(foreignKey)),
     };
