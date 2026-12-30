@@ -1,6 +1,7 @@
 import re,sys,time,threading
 from winpty import PtyProcess
-p=PtyProcess.spawn(['node','dist-m/b.mjs'],cwd='packages/cli',dimensions=(40,160)); out=[]
+import ctypes; ctypes.windll.kernel32.SetConsoleCtrlHandler(None,False)  # the runner may start us with Ctrl-C ignored, which children inherit
+p=PtyProcess.spawn(['node',sys.argv[2]],cwd='packages/cli',dimensions=(40,160)); out=[]
 def rd():
     while True:
         try: out.append(p.read(4096))

@@ -26,5 +26,6 @@ jobs:
           for s in before after; do
             cp w368/$s.ts packages/cli/src/managed-local-embeddings.ts
             (cd packages/cli && node ../../w368/bundle.mjs)
-            python w368/drive.py $s
+            python w368/drive.py $s dist-m/b.mjs
           done
+          python w368/drive.py control-plain-node ../../w368/control.mjs
