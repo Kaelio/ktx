@@ -804,12 +804,10 @@ class SqlGenerator:
             read=self.dialect,
         )
         return all(
-            any(c.table == source_name for c in agg.this.find_all(exp.Column))
-            and all(isinstance(node, _NULL_PROPAGATING) for node in agg.this.walk())
+            any(c.table == source_name for c in value.find_all(exp.Column))
+            and all(isinstance(node, _NULL_PROPAGATING) for node in value.walk())
             for agg in tree.find_all(exp.AggFunc)
-            # The column of an ordered-set aggregate is in its ORDER BY.
-            if isinstance(agg.this, exp.Expression)
-            and not isinstance(agg.parent, exp.WithinGroup)
+            for value in self._aggregated_values(agg) or [agg]
         )
 
     def _guard_count_divisors(self, expr: str) -> str:
@@ -851,7 +849,9 @@ class SqlGenerator:
             def _inject_filter(node):
                 """Walk the AST and inject CASE WHEN filter into each aggregate's argument."""
                 if isinstance(node, exp.AggFunc):
-                    if isinstance(node.this, exp.Star):
+                    if isinstance(node, exp.Count) and (
+                        node.this is None or isinstance(node.this, exp.Star)
+                    ):
                         # COUNT(*) reads no column, so count a constant instead.
                         node.set("this", exp.Literal.number(1))
                     for value in self._aggregated_values(node):
@@ -883,6 +883,8 @@ class SqlGenerator:
                 return order_keys
 
         value = agg.this
+        if isinstance(value, str):  # ClickHouse: `sumIf(x, c)`, `topK(3)(x)`
+            value = (agg.args.get("params") or agg.expressions or [None])[0]
         if isinstance(value, exp.Order):
             order_keys = [key.this for key in value.expressions]
             value = value.this
