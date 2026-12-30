@@ -73,6 +73,8 @@ function cosineSimilarity(left: number[], right: number[]): number {
   return dot / (Math.sqrt(leftNorm) * Math.sqrt(rightNorm));
 }
 
+const DICTIONARY_VALUES_PER_COLUMN = 5;
+
 function normalizeFtsQuery(query: string): string {
   const terms = query
     .toLowerCase()
@@ -440,10 +442,20 @@ export class SqliteSlSourcesIndex implements SlSourcesIndexPort {
       ? (this.db
           .prepare(
             `
-            SELECT connection_id, source_name, column_name, value, bm25(local_sl_dictionary_values_fts) AS rank
-            FROM local_sl_dictionary_values_fts
-            WHERE local_sl_dictionary_values_fts MATCH ?
-              ${connectionPredicate}
+            WITH hits AS MATERIALIZED (
+              SELECT connection_id, source_name, column_name, value, bm25(local_sl_dictionary_values_fts) AS rank
+              FROM local_sl_dictionary_values_fts
+              WHERE local_sl_dictionary_values_fts MATCH ?
+                ${connectionPredicate}
+            ), ranked AS (
+              SELECT *, ROW_NUMBER() OVER (
+                PARTITION BY connection_id, source_name, column_name ORDER BY rank ASC, value ASC
+              ) AS column_rank
+              FROM hits
+            )
+            SELECT connection_id, source_name, column_name, value, rank
+            FROM ranked
+            WHERE column_rank <= ${DICTIONARY_VALUES_PER_COLUMN}
             ORDER BY rank ASC, connection_id ASC, source_name ASC, column_name ASC, value ASC
             LIMIT ?
           `,
@@ -455,10 +467,17 @@ export class SqliteSlSourcesIndex implements SlSourcesIndexPort {
       ? (this.db
           .prepare(
             `
+            WITH ranked AS (
+              SELECT connection_id, source_name, column_name, value, ROW_NUMBER() OVER (
+                PARTITION BY connection_id, source_name, column_name ORDER BY LENGTH(value) ASC, value ASC
+              ) AS column_rank
+              FROM local_sl_dictionary_values
+              WHERE value_lower LIKE ?
+                ${connectionPredicate}
+            )
             SELECT connection_id, source_name, column_name, value, NULL AS rank
-            FROM local_sl_dictionary_values
-            WHERE value_lower LIKE ?
-              ${connectionPredicate}
+            FROM ranked
+            WHERE column_rank <= ${DICTIONARY_VALUES_PER_COLUMN}
             ORDER BY connection_id ASC, source_name ASC, column_name ASC, value ASC
             LIMIT ?
           `,
@@ -489,7 +508,7 @@ export class SqliteSlSourcesIndex implements SlSourcesIndexPort {
         )) {
           byColumn.set(row.column_name, [...(byColumn.get(row.column_name) ?? []), row.value]);
         }
-        const matches = [...byColumn.entries()].map(([column, values]) => ({ column, values: values.slice(0, 5) }));
+        const matches = [...byColumn.entries()].map(([column, values]) => ({ column, values: values.slice(0, DICTIONARY_VALUES_PER_COLUMN) }));
         return {
           id,
           connectionId: first?.connection_id ?? '',

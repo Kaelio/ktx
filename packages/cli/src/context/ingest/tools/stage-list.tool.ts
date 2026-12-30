@@ -1,4 +1,4 @@
-import { tool } from 'ai';
+import { tool, type Tool } from 'ai';
 import { z } from 'zod';
 import type { StageIndex } from '../stages/stage-index.types.js';
 
@@ -10,11 +10,13 @@ function formatActionDetail(detail: string): string {
   return detail.trim().replace(/\s+/g, ' ');
 }
 
-export function createStageListTool(deps: StageListDeps) {
+const inputSchema = z.object({});
+
+export function createStageListTool(deps: StageListDeps): Tool<z.infer<typeof inputSchema>, string> {
   return tool({
     description:
       'List every write made by Stage 3 WorkUnits in this job. Each entry has the unitKey, raw files, and the action set (SL sources touched, wiki pages written).',
-    inputSchema: z.object({}),
+    inputSchema,
     execute: () => {
       if (deps.stageIndex.workUnits.length === 0) {
         return Promise.resolve('(empty) — no WorkUnits wrote anything in this job');

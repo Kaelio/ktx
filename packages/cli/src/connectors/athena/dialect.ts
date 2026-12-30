@@ -12,6 +12,7 @@ type AthenaTableNameRef = Pick<KtxTableRef, 'name'> & Partial<Pick<KtxTableRef, 
 /** @internal */
 export class KtxAthenaDialect implements KtxSqlDialect {
   readonly type = 'athena' as const;
+  readonly unquotedNameCase = null;
 
   private readonly dimensionTypeMappings: Record<string, KtxSchemaDimensionType> = {
     timestamp: 'time',

@@ -1,6 +1,7 @@
 import type { KtxLlmRuntimePort } from '../../context/llm/runtime-port.js';
 import type { KtxSqlDialect } from '../connections/dialects.js';
 import type { KtxScanRelationshipConfig } from '../project/config.js';
+import { listKtxDistinctValues } from './distinct-values.js';
 import type { KtxEnrichedRelationship, KtxEnrichedSchema, KtxRelationshipUpdate } from './enrichment-types.js';
 import {
   generateKtxRelationshipDiscoveryCandidates,
@@ -29,6 +30,7 @@ import {
   profileKtxRelationshipSchema,
 } from './relationship-profiling.js';
 import { validateKtxRelationshipDiscoveryCandidates } from './relationship-validation.js';
+import { measureKtxUnmatchedJoinRows } from './unmatched-join-rows.js';
 import type {
   KtxProgressPort,
   KtxScanConnector,
@@ -71,6 +73,7 @@ function relationshipFromResolved(candidate: KtxResolvedRelationshipDiscoveryCan
     relationshipType: candidate.relationshipType,
     confidence: candidate.fkScore,
     isPrimaryKeyReference: candidate.pkScore >= 0.78,
+    ...(candidate.keyFormat ? { keyFormat: candidate.keyFormat } : {}),
   };
 }
 
@@ -98,15 +101,6 @@ function relationshipFromComposite(candidate: KtxCompositeRelationshipCandidate)
 
 function relationshipId(input: Pick<KtxEnrichedRelationship, 'from' | 'to'>): string {
   return `${input.from.tableId}:(${input.from.columnIds.join(',')})->${input.to.tableId}:(${input.to.columnIds.join(',')})`;
-}
-
-function nonFormalAcceptedRelationships(input: {
-  formalIds: ReadonlySet<string>;
-  resolvedRelationships: readonly KtxResolvedRelationshipDiscoveryCandidate[];
-}): KtxEnrichedRelationship[] {
-  return input.resolvedRelationships
-    .filter((candidate) => candidate.status === 'accepted' && !input.formalIds.has(candidate.id))
-    .map(relationshipFromResolved);
 }
 
 function relationshipSummary(
@@ -253,6 +247,16 @@ export async function discoverKtxRelationships(
     budget,
     ...(input.progress ? { progress: input.progress } : {}),
   });
+  for (const { table, error } of profile.tables) {
+    if (error !== undefined) {
+      warnings.push({
+        code: 'statistics_failed',
+        message: `Could not profile this table, so its joins may be missing: ${error}`,
+        table: table.name,
+        recoverable: true,
+      });
+    }
+  }
   const deterministicCandidates: KtxRelationshipDiscoveryCandidate[] = generateKtxRelationshipDiscoveryCandidates(
     input.schema,
     {
@@ -278,7 +282,7 @@ export async function discoverKtxRelationships(
   const candidates = mergeKtxRelationshipDiscoveryCandidates([
     ...deterministicCandidates,
     ...llmProposalResult.candidates,
-  ]).filter((candidate) => !formalMetadata.acceptedIds.has(candidate.id));
+  ]).filter((candidate) => !formalMetadata.isDeclared(candidate));
   warnings.push(...llmProposalResult.warnings);
   const validated = await validateKtxRelationshipDiscoveryCandidates({
     connectionId: input.connectionId,
@@ -308,7 +312,7 @@ export async function discoverKtxRelationships(
       validationRequiredForManifest: input.settings.validationRequiredForManifest,
     },
   });
-  const compositeRelationships = await detectCompositeRelationships({
+  const detectedComposites = await detectCompositeRelationships({
     connectionId: input.connectionId,
     dialect: input.dialect,
     schema: input.schema,
@@ -319,18 +323,48 @@ export async function discoverKtxRelationships(
     budget,
     ...(input.progress ? { progress: input.progress } : {}),
   });
-  const inferredAccepted = nonFormalAcceptedRelationships({
-    formalIds: formalMetadata.acceptedIds,
-    resolvedRelationships: graph.relationships,
-  });
+  const compositeRelationships = detectedComposites.filter((candidate) => !formalMetadata.isDeclared(candidate));
+  const joinStopReason = budget.stopReason();
+  if (executor && input.dialect) {
+    // Last, so that a scan short on time finds joins first.
+    const valueWarnings = await listKtxDistinctValues({
+      dialect: input.dialect,
+      schema: input.schema,
+      profile,
+      executor,
+      ctx: input.context,
+      concurrency: input.settings.profileConcurrency,
+      budget,
+      ...(input.progress ? { progress: input.progress } : {}),
+    });
+    warnings.push(...valueWarnings);
+  }
+  const inferredAccepted = graph.relationships
+    .filter((candidate) => candidate.status === 'accepted')
+    .map(relationshipFromResolved);
   const compositeAccepted = compositeRelationships
     .filter((candidate) => candidate.status === 'accepted')
     .map(relationshipFromComposite);
   const relationshipsForAcceptance = formalMetadata.accepted.concat(inferredAccepted, compositeAccepted);
   const acceptedById = new Map(relationshipsForAcceptance.map((relationship) => [relationship.id, relationship]));
-  const accepted = Array.from(acceptedById.values()).sort((left, right) =>
+  let accepted = Array.from(acceptedById.values()).sort((left, right) =>
     relationshipId(left).localeCompare(relationshipId(right)),
   );
+  if (executor && input.dialect) {
+    const measured = await measureKtxUnmatchedJoinRows({
+      connectionId: input.connectionId,
+      dialect: input.dialect,
+      relationships: accepted,
+      profile,
+      executor,
+      ctx: input.context,
+      concurrency: input.settings.validationConcurrency,
+      budget,
+      ...(input.progress ? { progress: input.progress } : {}),
+    });
+    accepted = measured.relationships;
+    warnings.push(...measured.warnings);
+  }
   const rejected = graph.relationships
     .filter((candidate) => candidate.status === 'rejected')
     .map(relationshipFromResolved);
@@ -340,7 +374,7 @@ export async function discoverKtxRelationships(
     resolvedRelationships: graph.relationships,
   });
   const compositeCounts = compositeSummary(compositeRelationships);
-  const stopReason = budget.stopReason();
+  const stopReason = joinStopReason ?? (input.context.signal?.aborted ? 'aborted' : null);
 
   return {
     relationshipUpdate: {

@@ -312,7 +312,7 @@ semantic_models:
 
     it('translates TimeDimension references', () => {
       expect(translateMetricflowJinjaFilter("{{ TimeDimension('orders__created_at', 'day') }} > '2024-01-01'")).toBe(
-        "created_at > '2024-01-01'",
+        "DATE_TRUNC('day', created_at) > '2024-01-01'",
       );
     });
 
@@ -347,7 +347,9 @@ semantic_models:
     it('handles combined filter with multiple Jinja references', () => {
       const filter =
         "{{ Dimension('orders__status') }} = 'active' AND {{ TimeDimension('orders__created_at', 'day') }} >= '2024-01-01'";
-      expect(translateMetricflowJinjaFilter(filter)).toBe("status = 'active' AND created_at >= '2024-01-01'");
+      expect(translateMetricflowJinjaFilter(filter)).toBe(
+        "status = 'active' AND DATE_TRUNC('day', created_at) >= '2024-01-01'",
+      );
     });
 
     it('passes through plain SQL unchanged', () => {
@@ -582,8 +584,10 @@ metrics:
 `,
       );
 
-      const measure = result.semanticModels[0].measures[0];
-      expect(measure.label).toBe('Revenue (Filtered)');
+      const [total, revenue] = result.semanticModels[0].measures;
+      expect(total).toMatchObject({ name: 'total_revenue', label: 'Total Revenue' });
+      expect(total).not.toHaveProperty('filter');
+      expect(revenue).toMatchObject({ name: 'revenue', label: 'Revenue (Filtered)', filter: "status = 'completed'" });
     });
 
     it('applies metric-level filter to measure with Jinja translation', () => {
@@ -613,28 +617,6 @@ metrics:
       const filteredMeasure = result.semanticModels[0].measures[1] as { name: string; filter?: string };
       expect(filteredMeasure.name).toBe('completed_orders');
       expect(filteredMeasure.filter).toBe("status = 'completed'");
-    });
-
-    it('marks cumulative metrics on the measure', () => {
-      const result = parseOne(yaml`
-semantic_models:
-  - name: orders
-    model: ref('orders')
-    dimensions: []
-    measures:
-      - name: total_revenue
-        agg: sum
-        expr: amount
-metrics:
-  - name: cumulative_revenue
-    type: cumulative
-    type_params:
-      measure: total_revenue
-`,
-      );
-
-      const measure = result.semanticModels[0].measures[0] as { cumulative?: boolean };
-      expect(measure.cumulative).toBe(true);
     });
 
     it('creates derived measure for single-model derived metric', () => {
@@ -1139,6 +1121,347 @@ metrics:
       // all_orders resolves to order_count (unfiltered metric → base measure)
       expect(derived.dependsOn).toEqual(['large_orders', 'order_count']);
       expect(derived.expr).toBe('large_orders / order_count');
+    });
+  });
+
+  describe('parseFiles — metrics over time', () => {
+    const orders = yaml`
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    dimensions: []
+    measures:
+      - name: order_total
+        agg: sum
+        expr: amount
+        description: Revenue
+metrics:
+  - name: revenue
+    type: simple
+    type_params:
+      measure: order_total
+`;
+    const orderTotal = {
+      type: 'simple',
+      name: 'order_total',
+      column: 'amount',
+      aggregation: 'sum',
+      label: 'Order Total',
+      description: 'Revenue',
+    };
+
+    it.each([
+      ['', 'order_total'],
+      ['with a filter', '{ name: order_total }\n    filter: "status = \'paid\'"'],
+    ])('does not import a cumulative metric as a plain total %s', (_case, measure) => {
+      const result = parseOne(
+        orders +
+          yaml`
+  - name: revenue_to_date
+    label: Revenue to Date
+    description: Revenue so far this month
+    type: cumulative
+    type_params:
+      cumulative_type_params: { grain_to_date: month }
+      measure: ${measure}
+`,
+      );
+
+      expect(result.semanticModels[0].measures).toEqual([orderTotal]);
+      expect(result.warnings).toEqual(["Metric 'revenue_to_date': cumulative metrics are not yet supported, skipped"]);
+    });
+
+    it.each(['offset_window: 1 month', 'offset_to_grain: month'])('does not compare a period with itself for %s', (offset) => {
+      const result = parseOne(
+        orders +
+          yaml`
+  - name: revenue_growth
+    type: derived
+    type_params:
+      expr: (revenue - earlier) * 100.0 / earlier
+      metrics:
+        - { name: revenue }
+        - { name: revenue, alias: earlier, ${offset} }
+`,
+      );
+
+      expect(result.semanticModels[0].measures).toEqual([orderTotal]);
+      expect(result.warnings).toEqual([
+        "Metric 'revenue_growth': the time offset of 'revenue' is not yet supported, skipped",
+      ]);
+    });
+
+    it('skips every metric built on one, in any order, and keeps the others', () => {
+      const result = parseOne(
+        orders +
+          yaml`
+  - name: share_of_target
+    type: ratio
+    type_params:
+      numerator: { name: revenue_to_date_net }
+      denominator: { name: revenue }
+  - name: revenue_to_date_net
+    type: derived
+    type_params:
+      expr: revenue_to_date * 0.8
+      metrics: [{ name: revenue_to_date }]
+  - name: revenue_to_date
+    type: cumulative
+    type_params: { measure: order_total }
+  - name: revenue_net
+    type: derived
+    type_params:
+      expr: revenue * 0.8
+      metrics: [{ name: revenue }]
+`,
+      );
+
+      expect(result.semanticModels[0].measures.map((measure) => measure.name)).toEqual(['order_total', 'revenue_net']);
+      expect(result.crossModelMetrics).toEqual([]);
+      expect(result.warnings).toEqual([
+        "Metric 'revenue_to_date': cumulative metrics are not yet supported, skipped",
+        "Metric 'revenue_to_date_net': it uses 'revenue_to_date', which is not supported, skipped",
+        "Metric 'share_of_target': it uses 'revenue_to_date_net', which is not supported, skipped",
+      ]);
+    });
+  });
+
+  describe('parseFiles — names in filters', () => {
+    function parseFilter(filter: string) {
+      const { semanticModels } = parseOne(yaml`
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    entities:
+      - { name: order, type: primary, expr: id }
+      - { name: customer, type: foreign, expr: customer_id }
+    dimensions:
+      - { name: channel, type: categorical }
+      - { name: ordered_at, type: time, expr: created_at }
+      - { name: size, type: categorical, expr: "case when amount >= 10 then '$&' else 'small' end" }
+    measures:
+      - { name: order_total, agg: sum, expr: amount }
+metrics:
+  - name: some_revenue
+    type: simple
+    type_params: { measure: order_total }
+    filter: "${filter}"
+`);
+      return semanticModels[0].measures.find((m) => m.name === 'some_revenue')?.filter;
+    }
+
+    it.each([
+      ["{{ Dimension('order__channel') }} = 'paid'", "channel = 'paid'"],
+      ["{{ TimeDimension('order__ordered_at', 'day') }} >= '2026-12-01'", "DATE_TRUNC('day', created_at) >= '2026-12-01'"],
+      ["{{ Dimension('order__size') }} = 'small'", "(case when amount >= 10 then '$&' else 'small' end) = 'small'"],
+      ["{{ Entity('customer') }} = 7", 'customer_id = 7'],
+      ["{{ Dimension('customer__size') }} = 'small'", "size = 'small'"],
+    ])('translates %s', (filter, expected) => {
+      expect(parseFilter(filter)).toBe(expected);
+    });
+  });
+
+  describe('parseFiles — metrics named like a measure', () => {
+    const model = yaml`
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    measures:
+      - { name: gross, agg: sum, expr: amount }
+      - { name: orders_n, agg: count, expr: id }
+metrics:
+  - { name: us_only, type: derived, type_params: { expr: gross * 2, metrics: [{ name: gross }] } }
+  - { name: value, type: ratio, type_params: { numerator: gross_all, denominator: orders_all } }
+  - { name: gross, type: simple, type_params: { measure: gross }, filter: "region = 'us'" }
+  - { name: orders_all, type: simple, type_params: { measure: orders_n } }
+`;
+
+    it('keeps the unfiltered measure for other metrics', () => {
+      const { semanticModels } = parseOne(
+        `${model}\n  - { name: gross_all, label: Gross, type: simple, type_params: { measure: gross } }\n`,
+      );
+      const measures = Object.fromEntries(semanticModels[0].measures.map((m) => [m.name, m]));
+      expect(measures.gross).toMatchObject({ column: 'amount', filter: "region = 'us'" });
+      expect(measures.gross__unfiltered).toMatchObject({ column: 'amount', label: 'Gross' });
+      expect(measures.gross__unfiltered).not.toHaveProperty('filter');
+      expect(measures.value).toMatchObject({ expr: 'gross__unfiltered / NULLIF(orders_n, 0)' });
+      expect(measures.us_only).toMatchObject({ expr: 'gross * 2' });
+    });
+
+    it('replaces the measure when no other metric uses it', () => {
+      const { semanticModels } = parseOne(model);
+      const names = semanticModels[0].measures.map((m) => m.name);
+      expect(names.filter((name) => name.startsWith('gross'))).toEqual(['gross']);
+    });
+  });
+
+  describe('parseFiles — filters of ratio and derived metrics', () => {
+    const orders = yaml`
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    dimensions: []
+    measures:
+      - name: order_total
+        agg: sum
+        expr: amount
+      - name: order_count
+        agg: count
+        expr: id
+metrics:
+  - name: revenue
+    type: simple
+    type_params:
+      measure: order_total
+  - name: order_total
+    type: simple
+    type_params:
+      measure: order_count
+`;
+
+    function parseMetrics(metrics: string) {
+      const { semanticModels, warnings } = parseOne(orders + metrics);
+      expect(warnings).toEqual([]);
+      return semanticModels[0].measures.slice(2).map((measure) => ({
+        name: measure.name,
+        ...(measure.type === 'derived' ? { expr: measure.expr, dependsOn: measure.dependsOn } : {}),
+        ...(measure.filter ? { filter: measure.filter } : {}),
+      }));
+    }
+
+    it('gives a filtered numerator a measure of its own', () => {
+      expect(
+        parseMetrics(yaml`
+  - name: paid_share
+    type: ratio
+    type_params:
+      numerator:
+        name: revenue
+        filter: "{{ Dimension('order__channel') }} = 'paid'"
+      denominator: { name: revenue }
+`),
+      ).toEqual([
+        { name: 'paid_share__numerator', expr: 'order_total', dependsOn: ['order_total'], filter: "channel = 'paid'" },
+        {
+          name: 'paid_share',
+          expr: 'paid_share__numerator / NULLIF(order_total, 0)',
+          dependsOn: ['paid_share__numerator', 'order_total'],
+        },
+      ]);
+    });
+
+    it('filters each input of a derived metric on its own', () => {
+      expect(
+        parseMetrics(yaml`
+  - name: paid_less_organic
+    type: derived
+    type_params:
+      expr: paid - organic + revenue
+      metrics:
+        - { name: revenue, alias: paid, filter: "channel = 'paid'" }
+        - { name: revenue, alias: organic, filter: ["channel = 'organic' OR channel IS NULL", "amount > 0"] }
+        - { name: revenue }
+`),
+      ).toEqual([
+        {
+          name: 'paid_less_organic__paid',
+          expr: 'order_total',
+          dependsOn: ['order_total'],
+          filter: "channel = 'paid'",
+        },
+        {
+          name: 'paid_less_organic__organic',
+          expr: 'order_total',
+          dependsOn: ['order_total'],
+          filter: "(channel = 'organic' OR channel IS NULL) AND amount > 0",
+        },
+        {
+          name: 'paid_less_organic',
+          expr: 'paid_less_organic__paid - paid_less_organic__organic + order_total',
+          dependsOn: ['paid_less_organic__paid', 'paid_less_organic__organic', 'order_total'],
+        },
+      ]);
+    });
+
+    it('keeps the filter of the metric itself', () => {
+      expect(
+        parseMetrics(yaml`
+  - name: paid_order_value
+    type: ratio
+    type_params:
+      numerator: { name: revenue }
+      denominator: { name: order_total }
+    filter: "{{ Dimension('order__channel') }} = 'paid'"
+`),
+      ).toEqual([
+        {
+          name: 'paid_order_value',
+          expr: 'order_total / NULLIF(order_count, 0)',
+          dependsOn: ['order_total', 'order_count'],
+          filter: "channel = 'paid'",
+        },
+      ]);
+    });
+
+    it('combines the filters of a simple metric and its measure', () => {
+      expect(
+        parseMetrics(yaml`
+  - name: large_paid_revenue
+    type: simple
+    type_params:
+      measure: { name: order_total, filter: "amount >= 1000" }
+    filter: "channel = 'paid'"
+`),
+      ).toEqual([{ name: 'large_paid_revenue', filter: "amount >= 1000 AND channel = 'paid'" }]);
+    });
+
+    it('reads inputs written as plain metric names', () => {
+      expect(
+        parseMetrics(yaml`
+  - name: order_value
+    type: ratio
+    type_params: { numerator: revenue, denominator: order_total }
+  - name: double_revenue
+    type: derived
+    type_params: { expr: revenue * 2, metrics: [revenue] }
+`),
+      ).toEqual([
+        {
+          name: 'order_value',
+          expr: 'order_total / NULLIF(order_count, 0)',
+          dependsOn: ['order_total', 'order_count'],
+        },
+        { name: 'double_revenue', expr: 'order_total * 2', dependsOn: ['order_total'] },
+      ]);
+    });
+
+    it('skips a metric whose plain-name input is not supported', () => {
+      const { semanticModels, crossModelMetrics, warnings } = parseOne(
+        orders +
+          yaml`
+  - name: revenue_mtd
+    type: cumulative
+    type_params: { measure: order_total }
+  - name: mtd_share
+    type: ratio
+    type_params: { numerator: revenue_mtd, denominator: revenue }
+`,
+      );
+      expect(semanticModels[0].measures.map((m) => m.name)).toEqual(['order_total', 'order_count']);
+      expect(crossModelMetrics).toEqual([]);
+      expect(warnings).toContain("Metric 'mtd_share': it uses 'revenue_mtd', which is not supported, skipped");
+    });
+
+    it('replaces input names all at once when a measure has the name of another metric', () => {
+      expect(
+        parseMetrics(yaml`
+  - name: order_value
+    type: derived
+    type_params:
+      expr: revenue / order_total
+      metrics: [{ name: revenue }, { name: order_total }]
+`),
+      ).toEqual([{ name: 'order_value', expr: 'order_total / order_count', dependsOn: ['order_total', 'order_count'] }]);
     });
   });
 

@@ -18,6 +18,7 @@ import { buildDefaultKtxProjectConfig } from '../../../src/context/project/confi
 import type { KtxSchemaSnapshot } from '../../../src/context/scan/types.js';
 
 const llmIdentity: KtxScanLlmIdentity = { model: 'opus', baseUrlConfigured: false };
+const cliVersion = '1.2.3';
 const embeddingIdentity: KtxScanEmbeddingIdentity = { model: 'minilm', dimensions: 384, batchSize: 64 };
 const relationshipSettings = buildDefaultKtxProjectConfig().scan.relationships;
 
@@ -84,17 +85,84 @@ describe('scan enrichment state', () => {
     expect(changed).not.toBe(first);
   });
 
+  // Regression for #347: a rescan of an unchanged schema stamps a fresh
+  // extractedAt and may carry per-run warnings; stage hashes must not move,
+  // or every scan re-runs all enrichment LLM calls.
+  it('ignores per-scan values so an unchanged schema hashes equal across scans', () => {
+    const rescanned: KtxSchemaSnapshot = {
+      ...snapshot,
+      extractedAt: '2026-04-29T13:30:00.000Z',
+      warnings: [{ code: 'sampling_failed', message: 'transient sampling failure', recoverable: true }],
+    };
+    const descriptionDigest = computeKtxScanDescriptionDigest(['orders.id (integer)']);
+
+    expect(computeKtxDescriptionsStageHash({ snapshot: rescanned, llmIdentity })).toBe(
+      computeKtxDescriptionsStageHash({ snapshot, llmIdentity }),
+    );
+    expect(computeKtxEmbeddingsStageHash({ snapshot: rescanned, embeddingIdentity, descriptionDigest })).toBe(
+      computeKtxEmbeddingsStageHash({ snapshot, embeddingIdentity, descriptionDigest }),
+    );
+    expect(computeKtxRelationshipsStageHash({ snapshot: rescanned, relationshipSettings, llmIdentity, cliVersion })).toBe(
+      computeKtxRelationshipsStageHash({ snapshot, relationshipSettings, llmIdentity, cliVersion }),
+    );
+
+    // A real schema change must still re-key every stage.
+    const firstTable = snapshot.tables[0];
+    const firstColumn = firstTable?.columns[0];
+    if (!firstTable || !firstColumn) {
+      throw new Error('Expected test snapshot table with a column');
+    }
+    const changedColumn: KtxSchemaSnapshot = {
+      ...rescanned,
+      tables: [
+        {
+          ...firstTable,
+          columns: [...firstTable.columns, { ...firstColumn, name: 'status', primaryKey: false }],
+        },
+      ],
+    };
+    expect(computeKtxDescriptionsStageHash({ snapshot: changedColumn, llmIdentity })).not.toBe(
+      computeKtxDescriptionsStageHash({ snapshot, llmIdentity }),
+    );
+    expect(computeKtxEmbeddingsStageHash({ snapshot: changedColumn, embeddingIdentity, descriptionDigest })).not.toBe(
+      computeKtxEmbeddingsStageHash({ snapshot, embeddingIdentity, descriptionDigest }),
+    );
+    expect(computeKtxRelationshipsStageHash({ snapshot: changedColumn, relationshipSettings, llmIdentity, cliVersion })).not.toBe(
+      computeKtxRelationshipsStageHash({ snapshot, relationshipSettings, llmIdentity, cliVersion }),
+    );
+  });
+
+  it('re-keys only relationships when the data grows and the schema stays the same', () => {
+    const grown: KtxSchemaSnapshot[] = [
+      { ...snapshot, metadata: { ...snapshot.metadata, file_size: 8192 } },
+      { ...snapshot, tables: snapshot.tables.map((table) => ({ ...table, estimatedRows: 2 })) },
+    ];
+    const descriptionDigest = computeKtxScanDescriptionDigest(['orders.id (integer)']);
+
+    for (const rescanned of grown) {
+      expect(computeKtxDescriptionsStageHash({ snapshot: rescanned, llmIdentity })).toBe(
+        computeKtxDescriptionsStageHash({ snapshot, llmIdentity }),
+      );
+      expect(computeKtxEmbeddingsStageHash({ snapshot: rescanned, embeddingIdentity, descriptionDigest })).toBe(
+        computeKtxEmbeddingsStageHash({ snapshot, embeddingIdentity, descriptionDigest }),
+      );
+      expect(computeKtxRelationshipsStageHash({ snapshot: rescanned, relationshipSettings, llmIdentity, cliVersion })).not.toBe(
+        computeKtxRelationshipsStageHash({ snapshot, relationshipSettings, llmIdentity, cliVersion }),
+      );
+    }
+  });
+
   it('isolates per-stage invalidation: one input changes only its own stage', () => {
     const descriptionDigest = computeKtxScanDescriptionDigest(['orders.id (integer)']);
     const descriptions = computeKtxDescriptionsStageHash({ snapshot, llmIdentity });
     const embeddings = computeKtxEmbeddingsStageHash({ snapshot, embeddingIdentity, descriptionDigest });
-    const relationships = computeKtxRelationshipsStageHash({ snapshot, relationshipSettings, llmIdentity });
+    const relationships = computeKtxRelationshipsStageHash({ snapshot, relationshipSettings, llmIdentity, cliVersion });
 
     // Switching the description LLM re-keys descriptions + relationships (both
     // depend on llmIdentity) but NOT embeddings.
     const otherLlm: KtxScanLlmIdentity = { model: 'sonnet', baseUrlConfigured: false };
     expect(computeKtxDescriptionsStageHash({ snapshot, llmIdentity: otherLlm })).not.toBe(descriptions);
-    expect(computeKtxRelationshipsStageHash({ snapshot, relationshipSettings, llmIdentity: otherLlm })).not.toBe(
+    expect(computeKtxRelationshipsStageHash({ snapshot, relationshipSettings, llmIdentity: otherLlm, cliVersion })).not.toBe(
       relationships,
     );
     expect(computeKtxEmbeddingsStageHash({ snapshot, embeddingIdentity, descriptionDigest })).toBe(embeddings);
@@ -105,7 +173,7 @@ describe('scan enrichment state', () => {
       embeddings,
     );
     expect(computeKtxDescriptionsStageHash({ snapshot, llmIdentity })).toBe(descriptions);
-    expect(computeKtxRelationshipsStageHash({ snapshot, relationshipSettings, llmIdentity })).toBe(relationships);
+    expect(computeKtxRelationshipsStageHash({ snapshot, relationshipSettings, llmIdentity, cliVersion })).toBe(relationships);
 
     // A description-content change (new digest) re-keys only embeddings;
     // relationships are deliberately decoupled from description content (D5).
@@ -113,12 +181,17 @@ describe('scan enrichment state', () => {
     expect(computeKtxEmbeddingsStageHash({ snapshot, embeddingIdentity, descriptionDigest: otherDigest })).not.toBe(
       embeddings,
     );
-    expect(computeKtxRelationshipsStageHash({ snapshot, relationshipSettings, llmIdentity })).toBe(relationships);
+    expect(computeKtxRelationshipsStageHash({ snapshot, relationshipSettings, llmIdentity, cliVersion })).toBe(relationships);
+
+    // Upgrading ktx re-keys relationships, because the join rules may have changed.
+    expect(
+      computeKtxRelationshipsStageHash({ snapshot, relationshipSettings, llmIdentity, cliVersion: '1.2.4' }),
+    ).not.toBe(relationships);
 
     // Flipping llmProposals re-keys only relationships.
     const otherRelationships = { ...relationshipSettings, llmProposals: !relationshipSettings.llmProposals };
     expect(
-      computeKtxRelationshipsStageHash({ snapshot, relationshipSettings: otherRelationships, llmIdentity }),
+      computeKtxRelationshipsStageHash({ snapshot, relationshipSettings: otherRelationships, llmIdentity, cliVersion }),
     ).not.toBe(relationships);
     expect(computeKtxDescriptionsStageHash({ snapshot, llmIdentity })).toBe(descriptions);
     expect(computeKtxEmbeddingsStageHash({ snapshot, embeddingIdentity, descriptionDigest })).toBe(embeddings);

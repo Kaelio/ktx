@@ -239,6 +239,42 @@ describe('relationship validation', () => {
     });
   });
 
+  it('counts unmatched rows without relying on NULL, which ClickHouse left joins do not return', async () => {
+    const executor = new InMemorySqliteExecutor();
+    const queries: string[] = [];
+    try {
+      executor.db.exec(`
+        CREATE TABLE accounts (id INTEGER NOT NULL, name TEXT);
+        CREATE TABLE users (id INTEGER NOT NULL, account_id INTEGER NOT NULL);
+        INSERT INTO accounts VALUES (1, 'a'), (2, 'b');
+        INSERT INTO users VALUES (10, 1), (11, 2);
+      `);
+      const testSchema = schema();
+      const dialect = getSqlDialectForDriver('sqlite');
+      const shared = { connectionId: 'warehouse', dialect, executor, ctx: { runId: 'marker' } };
+      const profiles = await profileKtxRelationshipSchema({ ...shared, driver: 'sqlite', schema: testSchema });
+      await validateKtxRelationshipDiscoveryCandidates({
+        ...shared,
+        candidates: generateKtxRelationshipDiscoveryCandidates(testSchema),
+        profiles,
+        tableCount: testSchema.tables.length,
+        executor: {
+          executeReadOnly: (input, ctx) => {
+            queries.push(input.sql);
+            return executor.executeReadOnly(input, ctx);
+          },
+        },
+      });
+    } finally {
+      executor.close();
+    }
+    expect(queries.length).toBeGreaterThan(0);
+    for (const sql of queries) {
+      expect(sql).toContain('parent_values.matched = 1');
+      expect(sql).not.toContain('parent_values.value IS');
+    }
+  });
+
   it('keeps over-budget candidates review-only without executing coverage SQL for them', async () => {
     executor = new InMemorySqliteExecutor();
     executor.db.exec(`
@@ -523,8 +559,8 @@ describe('relationship validation', () => {
     const executor = {
       async executeReadOnly() {
         return {
-          headers: ['child_distinct', 'parent_distinct', 'overlap', 'violation_count'],
-          rows: [[4, 4, 4, 0]],
+          headers: ['child_distinct', 'parent_distinct', 'parent_rows', 'overlap', 'violation_count'],
+          rows: [[4, 4, 4, 4, 0]],
           rowCount: 1,
           totalRows: 1,
         };
@@ -550,6 +586,129 @@ describe('relationship validation', () => {
         violationRatio: 0,
         reasons: ['validation_passed'],
       },
+    });
+  });
+
+  it.each([
+    { name: 'accepts a key that never repeats', repeated: 0, withoutKey: 1, status: 'accepted', reasons: ['validation_passed'] },
+    { name: 'sends a key that repeats once to review', repeated: 1, withoutKey: 0, status: 'review', reasons: ['repeated_target_keys'] },
+    {
+      name: 'rejects a key that often repeats after the profiled rows',
+      repeated: 60,
+      withoutKey: 0,
+      status: 'rejected',
+      reasons: ['low_target_uniqueness', 'repeated_target_keys'],
+    },
+  ])('$name', async ({ repeated, withoutKey, status, reasons }) => {
+    executor = new InMemorySqliteExecutor();
+    executor.db.exec('CREATE TABLE accounts (id INTEGER); CREATE TABLE users (id INTEGER, account_id INTEGER);');
+    const addAccount = executor.db.prepare('INSERT INTO accounts VALUES (?)');
+    const addUser = executor.db.prepare('INSERT INTO users VALUES (?, ?)');
+    const ids = Array.from({ length: 100 }, (_, index) => index + 1);
+    [...ids, ...ids.slice(0, repeated)].forEach((id) => addAccount.run(id));
+    Array.from({ length: withoutKey }).forEach(() => addAccount.run(null));
+    ids.forEach((id) => addUser.run(1000 + id, id));
+    const testSchema = schema([
+      table('accounts', [column('accounts', 'id')]),
+      table('users', [column('users', 'id'), column('users', 'account_id')]),
+    ]);
+    const shared = {
+      connectionId: 'warehouse',
+      dialect: getSqlDialectForDriver('sqlite'),
+      executor,
+      ctx: { runId: 'repeated-key-test' },
+    };
+    const profiles = await profileKtxRelationshipSchema({
+      ...shared,
+      driver: 'sqlite',
+      schema: testSchema,
+      profileSampleRows: 100,
+    });
+    expect(profiles.columns['accounts.id']?.uniquenessRatio).toBe(1);
+
+    const [validated] = await validateKtxRelationshipDiscoveryCandidates({
+      ...shared,
+      candidates: generateKtxRelationshipDiscoveryCandidates(testSchema),
+      profiles,
+      tableCount: 2,
+    });
+
+    expect(validated).toMatchObject({
+      status,
+      validation: { targetUniqueness: 100 / (100 + repeated), sourceCoverage: 1, reasons },
+    });
+  });
+
+  describe('keys that are formatted differently', () => {
+    async function validate(parents: string[], children: string[]) {
+      executor = new InMemorySqliteExecutor();
+      executor.db.exec('CREATE TABLE accounts (id TEXT); CREATE TABLE deals (id INTEGER, account_id TEXT);');
+      const addAccount = executor.db.prepare('INSERT INTO accounts VALUES (?)');
+      const addDeal = executor.db.prepare('INSERT INTO deals VALUES (?, ?)');
+      parents.forEach((id) => addAccount.run(id));
+      children.forEach((id, index) => addDeal.run(index, id));
+      const text = { nativeType: 'TEXT', normalizedType: 'text', dimensionType: 'string' as const };
+      const testSchema = schema([
+        table('accounts', [column('accounts', 'id', text)]),
+        table('deals', [column('deals', 'id'), column('deals', 'account_id', text)]),
+      ]);
+      const shared = {
+        connectionId: 'warehouse',
+        dialect: getSqlDialectForDriver('sqlite'),
+        executor,
+        ctx: { runId: 'key-format-test' },
+      };
+      const profiles = await profileKtxRelationshipSchema({ ...shared, driver: 'sqlite', schema: testSchema });
+      const [validated] = await validateKtxRelationshipDiscoveryCandidates({
+        ...shared,
+        candidates: generateKtxRelationshipDiscoveryCandidates(testSchema),
+        profiles,
+        tableCount: 2,
+      });
+      return validated;
+    }
+
+    it.each([
+      ['a stray prefix on either side', ['#A17X', 'B28Y', 'C39Z'], ['A17X', '#B28Y', 'C39Z'], ['#'], false],
+      ['missing separators', ['A-17-X', 'B-28-Y'], ['A17X', 'B-28-Y'], ['-'], false],
+      ['padding', ['A17X', 'B28Y'], ['  A17X', 'B28Y '], [' '], false],
+      ['case', ['A17X', 'B28Y'], ['a17x', 'B28Y'], [], true],
+      ['case only, between separators', ['A-17X', 'B-28Y'], ['a-17x', 'B-28Y'], [], true],
+      ['case that tells two keys apart', ['#a17X', 'A17X'], ['a17X', 'A17X'], ['#'], false],
+      ['punctuation that tells two keys apart', ['A-17X', 'A17X'], ['#A-17X', '#A17X'], ['#'], false],
+      ['a prefix, where removing the separator would merge child keys', ['#A-17X', 'A17X'], ['A-17X', 'A17X'], ['#'], false],
+    ])('accepts %s with the smallest rewrite', async (_label, parents, children, removeCharacters, ignoreCase) => {
+      expect(await validate(parents, children)).toMatchObject({
+        status: 'accepted',
+        keyFormat: { removeCharacters, ignoreCase },
+        validation: { sourceCoverage: 1, reasons: ['matched_ignoring_key_format', 'validation_passed'] },
+      });
+    });
+
+    it('keeps exact equality when the keys already match', async () => {
+      const validated = await validate(['#A17X', 'B-28Y'], ['#A17X', 'B-28Y']);
+      expect(validated).toMatchObject({ status: 'accepted' });
+      expect(validated?.keyFormat).toBeUndefined();
+    });
+
+    it.each([
+      ['the rewrite would merge two parent keys', ['A17X', '#A17X', 'B28Y'], ['##A17X', 'B28Y']],
+      ['the keys are different', ['#A17X', '#B28Y'], ['C39Z', 'D40W']],
+      ['the values are free text', ['a b, c. d! e?', 'f'], ['a b c d e', 'f']],
+    ])('rejects the join when %s', async (_label, parents, children) => {
+      const validated = await validate(parents, children);
+      expect(validated).toMatchObject({ status: 'rejected' });
+      expect(validated?.keyFormat).toBeUndefined();
+    });
+
+    it.each([
+      ['alone', []],
+      ['next to a long key that nothing refers to', ['UNRELATEDLONGID123456789']],
+    ])('sends a match of a few short keys to review, %s', async (_label, otherParents) => {
+      expect(await validate(['1', '2', '3', '4', ...otherParents], ['#1', '#2'])).toMatchObject({
+        status: 'review',
+        validation: { reasons: ['matched_ignoring_key_format', 'weak_key_evidence'] },
+      });
     });
   });
 });

@@ -294,7 +294,7 @@ show. Everything else belongs in the PR description or nowhere.
 
 ## TypeScript Standards
 
-- Use Node 22+ and pnpm workspace commands.
+- Use Node 22.22+ and pnpm workspace commands.
 - Keep packages ESM (`"type": "module"`) and preserve `NodeNext` TypeScript
   semantics.
 - Prefer strict types over `any`; do not use `as unknown as`.

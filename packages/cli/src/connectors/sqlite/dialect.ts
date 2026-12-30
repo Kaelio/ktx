@@ -13,6 +13,7 @@ type SqliteTableNameRef = Pick<KtxTableRef, 'name'> & Partial<Pick<KtxTableRef, 
 /** @internal */
 export class KtxSqliteDialect implements KtxSqlDialect {
   readonly type = 'sqlite' as const;
+  readonly unquotedNameCase = null;
 
   private readonly typeMappings: Record<string, KtxSchemaDimensionType> = {
     DATETIME: 'time',

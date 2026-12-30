@@ -1,5 +1,7 @@
 """End-to-end tests through the full SemanticEngine stack."""
 
+import sqlite3
+
 import pytest
 import sqlglot
 import yaml
@@ -182,7 +184,7 @@ class TestChasmTrapEndToEnd:
             assert result.resolved_plan.has_fan_out
             assert "orders_agg" in result.sql
             assert "tickets_agg" in result.sql
-            assert "FULL JOIN" in result.sql.upper()
+            assert "UNION ALL" in result.sql
             sqlglot.parse(result.sql)
 
 
@@ -241,6 +243,127 @@ class TestChainedDerived:
         sqlglot.parse(result.sql)
 
 
+def _sales_engine():
+    customer_join = JoinDeclaration(
+        to="customers",
+        on="customer_id = customers.id",
+        relationship="many_to_one",
+    )
+    return SemanticEngine.from_sources(
+        {
+            "customers": SourceDefinition(
+                name="customers",
+                table="customers",
+                grain=["id"],
+                columns=[
+                    SourceColumn(name="id", type="number"),
+                    SourceColumn(name="region", type="string"),
+                ],
+            ),
+            "orders": SourceDefinition(
+                name="orders",
+                table="orders",
+                grain=["id"],
+                columns=[
+                    SourceColumn(name="id", type="number"),
+                    SourceColumn(name="customer_id", type="number"),
+                    SourceColumn(name="amount", type="number"),
+                    SourceColumn(name="cost", type="number"),
+                    SourceColumn(name="status", type="string"),
+                ],
+                joins=[customer_join],
+            ),
+            "tickets": SourceDefinition(
+                name="tickets",
+                table="tickets",
+                grain=["id"],
+                columns=[
+                    SourceColumn(name="id", type="number"),
+                    SourceColumn(name="customer_id", type="number"),
+                ],
+                joins=[customer_join],
+            ),
+        },
+        dialect="duckdb",
+    )
+
+
+def _run_on_sales_data(query):
+    duckdb = pytest.importorskip("duckdb")
+    with duckdb.connect() as conn:
+        conn.execute(
+            "CREATE TABLE customers AS FROM (VALUES (1, 'eu'), (2, 'us')) t(id, region)"
+        )
+        conn.execute(
+            "CREATE TABLE orders AS FROM (VALUES "
+            "(1, 1, 100, 60, 'paid'), (2, 1, 60, 40, 'pending'), "
+            "(3, 2, 240, 140, 'paid'), (4, 2, 40, 20, 'refunded')"
+            ") t(id, customer_id, amount, cost, status)"
+        )
+        conn.execute(
+            "CREATE TABLE tickets AS FROM (VALUES (1, 1), (2, 2), (3, 2)) t(id, customer_id)"
+        )
+        return conn.execute(_sales_engine().query(query).sql).fetchall()
+
+
+class TestDerivedMeasurePrecedence:
+    """A measure inlined into another one stays a single operand."""
+
+    MARGIN = [
+        {"expr": "sum(orders.amount)", "name": "revenue"},
+        {"expr": "sum(orders.cost)", "name": "total_cost"},
+        {"expr": "revenue - total_cost", "name": "profit"},
+        {"expr": "profit / revenue", "name": "margin"},
+    ]
+
+    def test_division(self):
+        assert _run_on_sales_data({"measures": self.MARGIN}) == [
+            (440, 260, 180, pytest.approx(180 / 440))
+        ]
+
+    def test_division_across_two_facts(self):
+        [row] = _run_on_sales_data({"measures": [*self.MARGIN, "count(tickets.id)"]})
+        assert row[-1] == pytest.approx(180 / 440)
+
+    def test_subtraction(self):
+        rows = _run_on_sales_data(
+            {
+                "measures": [
+                    *self.MARGIN[:3],
+                    {"expr": "revenue - profit", "name": "cost_again"},
+                ]
+            }
+        )
+        assert rows == [(440, 260, 180, 260)]
+
+    def test_having_filter(self):
+        rows = _run_on_sales_data(
+            {
+                "measures": [
+                    {
+                        "expr": "sum(orders.amount) - sum(orders.cost)",
+                        "name": "profit",
+                    },
+                    {"expr": "count(orders.id)", "name": "order_count"},
+                ],
+                "dimensions": ["orders.status"],
+                "filters": ["profit / order_count < 80"],
+            }
+        )
+        assert rows == [("paid", 140, 2), ("pending", 20, 1), ("refunded", 20, 1)]
+
+    def test_between(self):
+        result = _sales_engine().query(
+            {
+                "measures": [
+                    {"expr": "sum(orders.amount) between 1 and 500", "name": "in_band"},
+                    {"expr": "1 + in_band", "name": "score"},
+                ]
+            }
+        )
+        assert "1 + (SUM(orders.amount) BETWEEN 1 AND 500) AS score" in result.sql
+
+
 class TestCrossSourceRuntime:
     def test_runtime_aggregation_by_region(self, engine):
         """Runtime count(orders.id) grouped by regions.name — not pre-defined."""
@@ -253,6 +376,162 @@ class TestCrossSourceRuntime:
         assert "regions" in result.sql.lower()
         assert "COUNT" in result.sql.upper()
         sqlglot.parse(result.sql)
+
+
+def _sales_engine():
+    customer_join = JoinDeclaration(
+        to="customers",
+        on="customer_id = customers.id",
+        relationship="many_to_one",
+    )
+    return SemanticEngine.from_sources(
+        {
+            "customers": SourceDefinition(
+                name="customers",
+                table="customers",
+                grain=["id"],
+                columns=[
+                    SourceColumn(name="id", type="number"),
+                    SourceColumn(name="region", type="string"),
+                ],
+            ),
+            "orders": SourceDefinition(
+                name="orders",
+                table="orders",
+                grain=["id"],
+                columns=[
+                    SourceColumn(name="id", type="number"),
+                    SourceColumn(name="customer_id", type="number"),
+                    SourceColumn(name="amount", type="number"),
+                    SourceColumn(name="cost", type="number"),
+                    SourceColumn(name="status", type="string"),
+                ],
+                joins=[customer_join],
+            ),
+            "tickets": SourceDefinition(
+                name="tickets",
+                table="tickets",
+                grain=["id"],
+                columns=[
+                    SourceColumn(name="id", type="number"),
+                    SourceColumn(name="customer_id", type="number"),
+                ],
+                joins=[customer_join],
+            ),
+        },
+        dialect="duckdb",
+    )
+
+
+def _run_on_sales_data(query):
+    duckdb = pytest.importorskip("duckdb")
+    with duckdb.connect() as conn:
+        conn.execute(
+            "CREATE TABLE customers AS FROM (VALUES (1, 'eu'), (2, 'us')) t(id, region)"
+        )
+        conn.execute(
+            "CREATE TABLE orders AS FROM (VALUES "
+            "(1, 1, 100, 60, 'paid'), (2, 1, 60, 40, 'pending'), "
+            "(3, 2, 240, 140, 'paid'), (4, 2, 40, 20, 'refunded')"
+            ") t(id, customer_id, amount, cost, status)"
+        )
+        conn.execute(
+            "CREATE TABLE tickets AS FROM (VALUES (1, 1), (2, 2), (3, 2)) t(id, customer_id)"
+        )
+        return conn.execute(_sales_engine().query(query).sql).fetchall()
+
+
+class TestFiltersWithOr:
+    """Filters are combined with AND, even when one of them contains an OR."""
+
+    PAID_OR_PENDING = "orders.status = 'paid' OR orders.status = 'pending'"
+
+    @pytest.mark.parametrize(
+        "filters",
+        [
+            [PAID_OR_PENDING, "orders.customer_id = 2"],
+            ["orders.customer_id = 2", PAID_OR_PENDING],
+        ],
+    )
+    def test_where(self, filters):
+        rows = _run_on_sales_data(
+            {"measures": ["sum(orders.amount)"], "filters": filters}
+        )
+        assert rows == [(240,)]
+
+    def test_having(self):
+        rows = _run_on_sales_data(
+            {
+                "measures": ["sum(orders.amount)", "count(orders.id)"],
+                "dimensions": ["customers.region"],
+                "filters": [
+                    "sum(orders.amount) > 200 OR count(orders.id) > 1",
+                    "sum(orders.amount) < 200",
+                ],
+            }
+        )
+        assert rows == [("eu", 160, 2)]
+
+    def test_where_across_two_facts(self):
+        rows = _run_on_sales_data(
+            {
+                "measures": ["sum(orders.amount)", "count(tickets.id)"],
+                "dimensions": ["customers.region"],
+                "filters": [
+                    "customers.id = 2 OR customers.id = 1",
+                    "customers.region = 'eu'",
+                ],
+            }
+        )
+        assert rows == [("eu", 160, 1)]
+
+    def test_having_across_two_facts(self):
+        rows = _run_on_sales_data(
+            {
+                "measures": ["sum(orders.amount)", "count(tickets.id)"],
+                "dimensions": ["customers.region"],
+                "filters": [
+                    "sum(orders.amount) > 200 OR count(tickets.id) > 0",
+                    "sum(orders.amount) < 200",
+                ],
+            }
+        )
+        assert rows == [("eu", 160, 1)]
+
+
+class TestFilterOnSharedTable:
+    """A filter applies to every measure, even if nothing else uses its table."""
+
+    FIRST_OR_US = "customers.id = 1 OR customers.region = 'us'"
+
+    @pytest.mark.parametrize(
+        "filters, expected",
+        [
+            (["customers.region = 'eu'"], (160, 1)),
+            (["customers.region = 'us'", "customers.id = 1"], (None, 0)),
+            (["customers.region = 'eu'", FIRST_OR_US], (160, 1)),
+            ([FIRST_OR_US, "customers.region = 'eu'"], (160, 1)),
+        ],
+    )
+    def test_two_facts_without_dimensions(self, filters, expected):
+        rows = _run_on_sales_data(
+            {
+                "measures": ["sum(orders.amount)", "count(tickets.id)"],
+                "filters": filters,
+            }
+        )
+        assert rows == [expected]
+
+    def test_condition_for_one_fact_goes_inside_its_measure(self):
+        rows = _run_on_sales_data(
+            {
+                "measures": [
+                    "sum(case when orders.status = 'paid' then orders.amount end)",
+                    "count(tickets.id)",
+                ],
+            }
+        )
+        assert rows == [(340, 3)]
 
 
 class TestGlobalAggregates:
@@ -573,7 +852,7 @@ class TestStructuredSuggest:
 
 
 class TestGlobalAggregatesChasm:
-    def test_cross_source_global_aggregates_use_cross_join_locality(self):
+    def test_cross_source_global_aggregates_merge_without_grouping(self):
         import tempfile
 
         tmpdir = tempfile.mkdtemp()
@@ -636,8 +915,7 @@ class TestGlobalAggregatesChasm:
         assert result.resolved_plan.has_fan_out
         assert "orders_agg" in result.sql
         assert "tickets_agg" in result.sql
-        assert "CROSS JOIN" in result.sql.upper()
-        assert "FULL JOIN" not in result.sql.upper()
+        assert "UNION ALL" in result.sql
         assert "GROUP BY" not in result.sql.upper()
         sqlglot.parse(result.sql)
 
@@ -719,7 +997,7 @@ class TestGlobalAggregatesChasm:
         assert plan.has_fan_out
         assert "orders_agg" in sql
         assert "tickets_agg" in sql
-        assert "FULL JOIN" in sql.upper()
+        assert "UNION ALL" in sql
         assert "support_cost_pct" in sql
         assert "ORDER BY support_cost_pct DESC" in sql
         sqlglot.parse(sql)
@@ -806,7 +1084,7 @@ class TestBrainstormExamples:
 
     def test_single_source_fanout_to_product_category_is_rejected(self):
         engine = SemanticEngine(SOURCES_DIR, dialect="postgres")
-        with pytest.raises(ValueError, match="cannot safely reach 'products'"):
+        with pytest.raises(ValueError, match="can't be split by products.category"):
             engine.query(
                 {
                     "measures": ["churn_risk.avg_risk"],
@@ -1378,3 +1656,85 @@ class TestUnqualifiedMeasureResolution:
     def test_bare_aggregate_not_resolved(self, engine):
         with pytest.raises(ValueError, match="does not reference any source"):
             engine.query({"measures": ["sum(amount)"], "dimensions": []})
+
+
+class TestJoinConditions:
+    """Every part of a join's `on` must reach the generated SQL."""
+
+    @staticmethod
+    def _engine(on):
+        from conftest import make_engine
+
+        return make_engine(
+            {
+                "orders": {
+                    "name": "orders",
+                    "table": "orders",
+                    "grain": ["id"],
+                    "columns": [
+                        {"name": "id", "type": "number"},
+                        {"name": "customer_id", "type": "number"},
+                        {"name": "payer_id", "type": "number"},
+                        {"name": "day", "type": "time"},
+                        {"name": "amount", "type": "number"},
+                    ],
+                    "joins": [{"to": "plans", "on": on, "relationship": "many_to_one"}],
+                    "measures": [{"name": "revenue", "expr": "sum(amount)"}],
+                },
+                "plans": {
+                    "name": "plans",
+                    "table": "plans",
+                    "grain": ["id"],
+                    "columns": [
+                        {"name": "id", "type": "number"},
+                        {"name": "customer_id", "type": "number"},
+                        {"name": "starts", "type": "time"},
+                        {"name": "ends", "type": "time"},
+                        {"name": "plan", "type": "string"},
+                    ],
+                },
+            },
+            dialect="sqlite",
+        )
+
+    @pytest.mark.parametrize(
+        ("on", "expected"),
+        [
+            (
+                "customer_id = plans.customer_id"
+                " AND day >= plans.starts AND day < plans.ends",
+                [("free", 10), ("pro", 20)],
+            ),
+            (
+                "customer_id = plans.id OR payer_id = plans.id",
+                [("free", 30), ("pro", 40)],
+            ),
+            ("plans.id = payer_id", [("free", None), ("pro", 40)]),
+        ],
+    )
+    def test_executed_rows(self, on, expected):
+        db = sqlite3.connect(":memory:")
+        db.executescript(
+            """
+            CREATE TABLE orders (id, customer_id, payer_id, day, amount);
+            CREATE TABLE plans (id, customer_id, starts, ends, plan);
+            INSERT INTO plans VALUES
+              (1, 1, '2026-01-01', '2026-02-01', 'free'),
+              (2, 1, '2026-02-01', '2026-03-01', 'pro');
+            INSERT INTO orders VALUES
+              (1, 1, 9, '2026-01-10', 10),
+              (2, 1, 9, '2026-02-10', 20),
+              (3, 8, 2, '2026-02-11', 40);
+            """
+        )
+        result = self._engine(on).query(
+            {"measures": ["orders.revenue"], "dimensions": ["plans.plan"]}
+        )
+        assert db.execute(result.sql).fetchall() == expected
+
+    def test_validate_checks_columns_outside_the_key(self):
+        report = self._engine(
+            "customer_id = plans.customer_id AND shipped_at >= plans.valid_from"
+        ).validate()
+        assert any("local column 'shipped_at'" in e for e in report.errors)
+        assert any("target column 'valid_from'" in e for e in report.errors)

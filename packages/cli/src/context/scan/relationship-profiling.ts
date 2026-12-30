@@ -1,6 +1,9 @@
 import type { KtxSqlDialect } from '../connections/dialects.js';
+import { isBigQueryArray } from '../connections/bigquery-types.js';
+import { buildTableRef } from '../ingest/adapters/live-database/manifest.js';
 import type { KtxEnrichedColumn, KtxEnrichedSchema, KtxEnrichedTable } from './enrichment-types.js';
 import { type KtxRelationshipDetectionBudget, mapWithBudget } from './relationship-detection-budget.js';
+import { tableRefKey } from './table-ref.js';
 import type {
   KtxConnectionDriver,
   KtxProgressPort,
@@ -25,6 +28,8 @@ export interface KtxRelationshipColumnProfile {
   uniquenessRatio: number;
   nullRate: number;
   sampleValues: string[];
+  /** Every distinct value in the whole table. Absent when the column has too many, or could not be read. */
+  distinctValues?: string[];
   minTextLength: number | null;
   maxTextLength: number | null;
 }
@@ -33,6 +38,7 @@ export interface KtxRelationshipColumnProfile {
 export interface KtxRelationshipTableProfile {
   table: KtxTableRef;
   rowCount: number;
+  error?: string;
 }
 
 export interface KtxRelationshipProfileArtifact {
@@ -121,8 +127,24 @@ function numberAt(result: KtxQueryResult, header: string): number {
   return numberFromValue(valueAt(result, firstRow(result), header));
 }
 
-function columnKey(table: KtxEnrichedTable, column: KtxEnrichedColumn): string {
-  return `${table.ref.name}.${column.name}`;
+function columnKey({ catalog, db, name }: KtxTableRef, column: string): string {
+  return `${buildTableRef(name, catalog, db)}.${column}`;
+}
+
+export function columnProfile(
+  profiles: Pick<KtxRelationshipProfileArtifact, 'columns'>,
+  table: KtxTableRef,
+  column: string,
+): KtxRelationshipColumnProfile | undefined {
+  return profiles.columns[columnKey(table, column)];
+}
+
+export function profiledRowCount(
+  profiles: Pick<KtxRelationshipProfileArtifact, 'tables'>,
+  table: KtxTableRef,
+): number | null {
+  const key = tableRefKey(table);
+  return profiles.tables.find((profile) => tableRefKey(profile.table) === key)?.rowCount ?? null;
 }
 
 function tableProfileCacheKey(input: {
@@ -186,7 +208,7 @@ function columnProfileSelectSql(input: {
   sampleValuesPerColumn: number;
 }): string {
   const columnSql = input.dialect.quoteIdentifier(input.column.name);
-  const textLengthSql = input.dialect.textLengthExpression(columnSql);
+  const textLengthSql = input.dialect.textLengthExpression(columnSql, input.column.nativeType);
   const samplesSql = input.dialect.getSampleValueAggregation(
     sampleValuesSql({
       dialect: input.dialect,
@@ -194,6 +216,7 @@ function columnProfileSelectSql(input: {
       columnSql,
       limit: input.sampleValuesPerColumn,
     }),
+    input.column.nativeType,
   );
   return [
     'SELECT',
@@ -248,7 +271,8 @@ async function queryTableProfile(input: {
   columns: Record<string, KtxRelationshipColumnProfile>;
   queryCount: number;
 }> {
-  if (input.table.columns.length === 0) {
+  const profileColumns = input.table.columns.filter((column) => !isBigQueryArray(input.dialect.type, column.nativeType));
+  if (profileColumns.length === 0) {
     const rowCount = await queryCount({
       connectionId: input.connectionId,
       dialect: input.dialect,
@@ -265,7 +289,7 @@ async function queryTableProfile(input: {
 
   const tableSql = input.dialect.formatTableName(input.table.ref);
   const profileTableSql = sampledTableSql(input.dialect, tableSql, input.profileSampleRows);
-  const sql = input.table.columns
+  const sql = profileColumns
     .map((column) =>
       columnProfileSelectSql({
         dialect: input.dialect,
@@ -277,10 +301,10 @@ async function queryTableProfile(input: {
     )
     .join(' UNION ALL ');
   const result = await input.executor.executeReadOnly(
-    { connectionId: input.connectionId, sql, maxRows: input.table.columns.length },
+    { connectionId: input.connectionId, sql, maxRows: profileColumns.length },
     input.ctx,
   );
-  const columnsByName = new Map(input.table.columns.map((column) => [column.name, column]));
+  const columnsByName = new Map(profileColumns.map((column) => [column.name, column]));
   const profiles: Record<string, KtxRelationshipColumnProfile> = {};
   let tableRowCount = 0;
 
@@ -294,7 +318,7 @@ async function queryTableProfile(input: {
     const nullCount = numberFromValue(valueAt(result, row, 'null_count'));
     const distinctCount = numberFromValue(valueAt(result, row, 'distinct_count'));
     tableRowCount = Math.max(tableRowCount, numberFromValue(valueAt(result, row, 'table_row_count')));
-    profiles[columnKey(input.table, column)] = {
+    profiles[columnKey(input.table.ref, column.name)] = {
       table: input.table.ref,
       column: column.name,
       nativeType: column.nativeType,
@@ -384,11 +408,11 @@ export async function profileKtxRelationshipSchema(
         });
         return { tableProfile };
       } catch (error) {
-        const failureWarning = `profile_failed:${table.ref.name}:${error instanceof Error ? error.message : String(error)}`;
+        const message = error instanceof Error ? error.message : String(error);
         const cachedFailure = {
-          table: { table: table.ref, rowCount: 0 },
+          table: { table: table.ref, rowCount: 0, error: message },
           columns: {},
-          warnings: [failureWarning],
+          warnings: [`profile_failed:${table.ref.name}:${message}`],
         };
         input.cache?.tableProfiles.set(cacheKey, cachedFailure);
         return { cached: cachedFailure, queryCount: 0 };

@@ -65,7 +65,7 @@ function metadataResults(): Map<string, FakeQueryResponse> {
       },
     ],
     [
-      "tc.constraint_type = 'FOREIGN KEY'",
+      "con.contype = 'f'",
       {
         rows: [
           {
@@ -80,7 +80,7 @@ function metadataResults(): Map<string, FakeQueryResponse> {
       },
     ],
     [
-      "tc.constraint_type = 'PRIMARY KEY'",
+      "con.contype = 'p'",
       {
         rows: [
           { table_name: 'customers', column_name: 'id' },
@@ -283,11 +283,11 @@ describe('KtxPostgresScanConnector', () => {
   it('soft-fails denied Postgres constraint discovery with scan warnings', async () => {
     const results = metadataResults();
     results.set(
-      "tc.constraint_type = 'PRIMARY KEY'",
+      "con.contype = 'p'",
       Object.assign(new Error('permission denied for information_schema'), { code: '42501' }),
     );
     results.set(
-      "tc.constraint_type = 'FOREIGN KEY'",
+      "con.contype = 'f'",
       Object.assign(new Error('relation information_schema.key_column_usage does not exist'), { code: '42P01' }),
     );
     const connector = new KtxPostgresScanConnector({
@@ -330,7 +330,7 @@ describe('KtxPostgresScanConnector', () => {
   it('propagates non-denial Postgres constraint discovery errors', async () => {
     const results = metadataResults();
     const resetError = Object.assign(new Error('connection reset'), { code: 'ECONNRESET' });
-    results.set("tc.constraint_type = 'PRIMARY KEY'", resetError);
+    results.set("con.contype = 'p'", resetError);
     const connector = new KtxPostgresScanConnector({
       connectionId: 'warehouse',
       connection: {
@@ -416,6 +416,33 @@ describe('KtxPostgresScanConnector', () => {
         },
       }).options,
     ).toBe('-c search_path=public -c statement_timeout=5000');
+  });
+
+  it.each([
+    { reason: 'key columns with different collations', code: '42P22', rejected: true },
+    { reason: 'a value that does not convert', code: '22P02', rejected: true },
+    { reason: 'a missing permission', code: '42501', rejected: false },
+    { reason: 'a server shutdown', code: '57P01', rejected: false },
+    { reason: 'a lost connection', code: 'ECONNRESET', rejected: false },
+  ])('reports $reason as KtxQueryError: $rejected', async ({ code, rejected }) => {
+    const driverError = Object.assign(new Error('driver message'), { code });
+    const connector = new KtxPostgresScanConnector({
+      connectionId: 'warehouse',
+      connection: { driver: 'postgres', host: 'db.example.test', database: 'analytics', username: 'reader' },
+      poolFactory: {
+        createPool: () => ({
+          connect: async () => ({ query: vi.fn().mockRejectedValue(driverError), release: vi.fn() }),
+          end: async () => undefined,
+        }),
+      },
+    });
+
+    const error = await connector
+      .executeReadOnly({ connectionId: 'warehouse', sql: 'select 1' }, { runId: 'scan-run-1' })
+      .catch((caught: unknown) => caught);
+
+    expect(error instanceof KtxQueryError).toBe(rejected);
+    expect(error).toMatchObject({ message: 'driver message' });
   });
 
   it('maps a Postgres statement_timeout cancellation (57014) to a KtxQueryError', async () => {

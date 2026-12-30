@@ -1,4 +1,4 @@
-export const DEFAULT_CODEX_MODEL = 'gpt-5.5';
+export const DEFAULT_CODEX_MODEL = 'gpt-6.2-sol';
 
 const CODEX_MODEL_ALIASES: Record<string, string> = {
   codex: DEFAULT_CODEX_MODEL,

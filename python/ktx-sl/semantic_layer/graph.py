@@ -2,13 +2,22 @@ from __future__ import annotations
 
 import heapq
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from semantic_layer.models import SourceDefinition
+import sqlglot
+from sqlglot import exp
+
+from semantic_layer.models import JoinDeclaration, SourceDefinition
+from semantic_layer.parser import (
+    _SQL_RESERVED,
+    quote_reserved_identifiers,
+    source_identifier,
+)
 
 # DIALECT CONVENTION:
 #   YAML-authored join `on:` clauses may contain dialect-specific casts
-#   (e.g. BigQuery `SAFE_CAST(x AS INT64)`). `_parse_on` parses them with
+#   (e.g. BigQuery `SAFE_CAST(x AS INT64)`). `parse_join` parses them with
 #   `read=self.dialect` so the AST reflects the author's intent.
 
 logger = logging.getLogger(__name__)
@@ -21,12 +30,24 @@ RELATIONSHIP_INVERSE = {
 }
 
 
+@dataclass(frozen=True)
+class JoinCondition:
+    """A join's `on`, with every column qualified by the source or alias it reads."""
+
+    sql: str
+    local_columns: tuple[str, ...]
+    target_columns: tuple[str, ...]
+    # (local, target) columns that must be equal for any row to match
+    key_pairs: tuple[tuple[str, str], ...]
+
+
 @dataclass
 class JoinEdge:
     from_source: str
     to_source: str
-    from_column: str
-    to_column: str
+    on: str
+    from_key_columns: tuple[str, ...]
+    to_key_columns: tuple[str, ...]
     relationship: str
     alias: str | None = None
 
@@ -74,7 +95,7 @@ class JoinGraph:
 
         for source in self.sources.values():
             for join in source.joins:
-                from_col, to_col = self._parse_on(join.on, join.to)
+                condition = self.parse_join(source.name, join)
                 target_name = join.alias if join.alias else join.to
 
                 if join.alias:
@@ -84,24 +105,55 @@ class JoinGraph:
                 fwd = JoinEdge(
                     from_source=source.name,
                     to_source=target_name,
-                    from_column=from_col,
-                    to_column=to_col,
+                    on=condition.sql,
+                    from_key_columns=tuple(k[0] for k in condition.key_pairs),
+                    to_key_columns=tuple(k[1] for k in condition.key_pairs),
                     relationship=join.relationship,
                     alias=join.alias,
                 )
                 self.adjacency.setdefault(target_name, [])
-                self.adjacency[source.name].append(fwd)
+                self._add_edge(fwd)
 
                 # Reverse edge: alias (or target) → source
                 rev = JoinEdge(
                     from_source=target_name,
                     to_source=source.name,
-                    from_column=to_col,
-                    to_column=from_col,
+                    on=condition.sql,
+                    from_key_columns=tuple(k[1] for k in condition.key_pairs),
+                    to_key_columns=tuple(k[0] for k in condition.key_pairs),
                     relationship=RELATIONSHIP_INVERSE[join.relationship],
                     alias=join.alias,
                 )
-                self.adjacency[target_name].append(rev)
+                self._add_edge(rev)
+
+    def _add_edge(self, edge: JoinEdge) -> None:
+        """Record a join once, also when both of its sources declare it."""
+        edges = self.adjacency[edge.from_source]
+        if not any(
+            e.to_source == edge.to_source
+            and e.relationship == edge.relationship
+            and self._same_condition(e.on, edge.on)
+            for e in edges
+        ):
+            edges.append(edge)
+
+    def _same_condition(self, left: str, right: str) -> bool:
+        return self._condition_terms(left) == self._condition_terms(right)
+
+    def _condition_terms(self, on: str) -> frozenset[frozenset[str]]:
+        condition = sqlglot.parse_one(on, read=self.dialect)
+        terms = condition.flatten() if isinstance(condition, exp.And) else [condition]
+        return frozenset(
+            frozenset(
+                side.sql()
+                for side in (
+                    (term.this, term.expression)
+                    if isinstance(term, exp.EQ)
+                    else (term,)
+                )
+            )
+            for term in (t.unnest() for t in terms)
+        )
 
     def find_path(self, from_source: str, to_source: str) -> JoinPath | None:
         """Dijkstra shortest path between two sources.
@@ -241,45 +293,133 @@ class JoinGraph:
             unvisited -= component
         return components
 
-    def _parse_on(self, on_clause: str, target_source: str) -> tuple[str, str]:
+    def parse_join(self, source_name: str, join: JoinDeclaration) -> JoinCondition:
+        """Resolve a join's `on` without losing any of its conditions.
+
+        Raises ValueError when the condition can't be resolved to the two sources.
         """
-        Parse join conditions into (from_columns, to_columns) using sqlglot AST.
+        invalid = (
+            f"Invalid join condition from '{source_name}' to '{join.to}': '{join.on}'"
+        )
+        try:
+            tree = sqlglot.parse_one(
+                "SELECT 1 FROM _a JOIN _b ON "
+                + quote_reserved_identifiers(join.on, self.dialect),
+                read=self.dialect,
+            )
+        except sqlglot.errors.ParseError as error:
+            raise ValueError(f"{invalid}. {error}") from error
 
-        Single key:  "customer_id = customers.id" → ("customer_id", "id")
-        Composite:   "a = t.x AND b = t.y"        → ("a,b", "x,y")
+        condition = tree.args["joins"][0].args["on"]
+        if condition.find(exp.Query):
+            raise ValueError(f"{invalid}. Subqueries are not supported")
+        for eq in condition.find_all(exp.EQ):
+            if isinstance(eq.this, exp.EQ) or isinstance(eq.expression, exp.EQ):
+                raise ValueError(f"{invalid}. Chained '=' is not supported")
 
-        Composite keys are stored as comma-separated strings.
-        """
-        import sqlglot
-        from sqlglot import exp as _exp
-        from semantic_layer.parser import quote_reserved_identifiers
+        sides = self._column_sides(condition, source_name, join, invalid)
+        local = _unique(c.name for c, is_target in sides if not is_target)
+        target = _unique(c.name for c, is_target in sides if is_target)
+        if not local or not target:
+            raise ValueError(f"{invalid}. It must compare columns of both sources")
 
-        quoted = quote_reserved_identifiers(on_clause, self.dialect)
-        tree = sqlglot.parse_one(
-            f"SELECT 1 FROM _a JOIN _b ON {quoted}", read=self.dialect
+        is_target_by_id = {id(c): is_target for c, is_target in sides}
+        key_pairs: list[tuple[str, str]] = []
+        for term in (
+            condition.flatten() if isinstance(condition, exp.And) else [condition]
+        ):
+            term = term.unnest()
+            if not _is_column_equality(term):
+                continue
+            left, right = term.this, term.expression
+            left_is_target = is_target_by_id[id(left)]
+            if left_is_target != is_target_by_id[id(right)]:
+                pair = (
+                    (right.name, left.name)
+                    if left_is_target
+                    else (left.name, right.name)
+                )
+                key_pairs.append(pair)
+
+        for column, is_target in sides:
+            node = (join.alias or join.to) if is_target else source_name
+            column.replace(_qualified(column, node, self.dialect))
+
+        condition = tree.args["joins"][0].args["on"]
+        return JoinCondition(
+            sql=condition.sql(dialect=self.dialect, comments=False),
+            local_columns=local,
+            target_columns=target,
+            key_pairs=tuple(key_pairs),
         )
 
-        from_cols: list[str] = []
-        to_cols: list[str] = []
+    @staticmethod
+    def _column_sides(
+        condition: exp.Expression,
+        source_name: str,
+        join: JoinDeclaration,
+        invalid: str,
+    ) -> list[tuple[exp.Column, bool]]:
+        """Pair each column with whether it belongs to the join target."""
+        source, to = source_name.lower(), join.to.lower()
+        alias = (join.alias or "").lower()
+        columns = list(condition.find_all(exp.Column))
+        uses_alias = bool(alias) and any(c.table.lower() == alias for c in columns)
 
-        for eq_node in tree.find_all(_exp.EQ):
-            left = eq_node.left
-            right = eq_node.right
+        def side(column: exp.Column) -> bool | None:
+            qualifier = column.table.lower()
+            if alias and qualifier == alias:
+                return True
+            # In a self-join both sources share a name: it means the target
+            # unless the alias already does.
+            if qualifier == to and not (to == source and uses_alias):
+                return True
+            if qualifier == source:
+                return False
+            return None
 
-            # Reject nested equality (e.g., "a = b = c")
-            if isinstance(left, _exp.EQ) or isinstance(right, _exp.EQ):
-                raise ValueError(f"Invalid join condition: '{on_clause}'")
+        resolved: dict[int, bool] = {}
+        for eq in condition.find_all(exp.EQ):
+            if not _is_column_equality(eq):
+                continue
+            left, right = side(eq.this), side(eq.expression)
+            same_name = to == source and left is True and right is True
+            if (left is None and right is None) or same_name:
+                left, right = False, True
+            elif left is None:
+                left = not right
+            elif right is None:
+                right = not left
+            resolved[id(eq.this)], resolved[id(eq.expression)] = left, right
 
-            # Extract column name, stripping any source qualifier
-            def _col_name(node: _exp.Expression) -> str:
-                if isinstance(node, _exp.Column):
-                    return node.name
-                return node.sql(dialect="postgres")
+        result: list[tuple[exp.Column, bool]] = []
+        for column in columns:
+            is_target = resolved.get(id(column), side(column))
+            if is_target is None:
+                if column.table:
+                    raise ValueError(
+                        f"{invalid}. '{column.table}' is neither of the joined sources"
+                    )
+                is_target = False
+            result.append((column, is_target))
+        return result
 
-            from_cols.append(_col_name(left))
-            to_cols.append(_col_name(right))
 
-        if not from_cols:
-            raise ValueError(f"Invalid join condition: '{on_clause}'")
+def _is_column_equality(node: exp.Expression) -> bool:
+    return (
+        isinstance(node, exp.EQ)
+        and isinstance(node.this, exp.Column)
+        and isinstance(node.expression, exp.Column)
+    )
 
-        return ",".join(from_cols), ",".join(to_cols)
+
+def _unique(names: Iterable[str]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(names))
+
+
+def _qualified(column: exp.Column, source: str, dialect: str) -> exp.Column:
+    name = column.this.copy()
+    if isinstance(name, exp.Identifier) and name.name.lower() in _SQL_RESERVED:
+        name.set("quoted", True)
+    table = source_identifier(source, dialect)
+    return exp.Column(this=name, table=table)

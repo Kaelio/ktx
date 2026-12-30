@@ -1,6 +1,6 @@
 import { KtxMessageBuilder, splitKtxSystemMessages } from '../../llm/message-builder.js';
 import type { KtxLlmProvider } from '../../llm/types.js';
-import { generateText, Output, stepCountIs, type FlexibleSchema, type TelemetrySettings, type ToolSet } from 'ai';
+import { generateText, isStepCount, Output, type FlexibleSchema, type TelemetryOptions, type ToolSet } from 'ai';
 import type { z } from 'zod';
 import { noopLogger, type KtxLogger } from '../../context/core/config.js';
 import { isAbortError } from '../core/abort.js';
@@ -17,7 +17,7 @@ import type {
 } from './runtime-port.js';
 
 interface AgentTelemetryPort {
-  createTelemetry(tags: Record<string, string>): TelemetrySettings;
+  createTelemetry(tags: Record<string, string>): TelemetryOptions;
 }
 
 interface MaybeUsage {
@@ -130,7 +130,7 @@ function utilizationForPair(headers: Record<string, string>, pair: HeaderLimitPa
 }
 
 function aiSdkHeaderRateLimitSignal(provider: RateLimitProvider, result: unknown): RateLimitSignal | undefined {
-  const headers = normalizeHeaders((result as { response?: { headers?: unknown } }).response?.headers);
+  const headers = normalizeHeaders((result as { finalStep?: { response?: { headers?: unknown } } }).finalStep?.response?.headers);
   let best: { utilization: number; rateLimitType: string } | undefined;
   for (const pair of RATE_LIMIT_HEADER_PAIRS) {
     const utilization = utilizationForPair(headers, pair);
@@ -230,20 +230,20 @@ export class AiSdkKtxLlmRuntime implements KtxLlmRuntimePort {
     const request = {
       model,
       temperature: input.temperature ?? 0,
-      ...(split.system ? { system: split.system } : {}),
+      ...(split.system ? { instructions: split.system } : {}),
       messages: split.messages,
       tools: built.tools as ToolSet,
       ...(input.abortSignal ? { abortSignal: input.abortSignal } : {}),
       ...(hasTools(tools)
         ? {
-            experimental_repairToolCall: this.deps.llmProvider.repairToolCallHandler({
+            repairToolCall: this.deps.llmProvider.repairToolCallHandler({
               source: `ktx-${input.role}`,
             }),
           }
         : {}),
     };
     const result = await this.generateTextWithRateLimitRetry(modelProviderName(model), input.abortSignal, () => generateText(request));
-    input.onMetrics?.({ totalMs: Date.now() - startedAt, usage: toLlmTokenUsage(result.totalUsage ?? result.usage) });
+    input.onMetrics?.({ totalMs: Date.now() - startedAt, usage: toLlmTokenUsage(result.usage) });
     if (typeof result.text !== 'string') {
       throw new Error('ktx LLM text generation returned no text');
     }
@@ -266,13 +266,13 @@ export class AiSdkKtxLlmRuntime implements KtxLlmRuntimePort {
     const request = {
       model,
       temperature: input.temperature ?? 0,
-      ...(split.system ? { system: split.system } : {}),
+      ...(split.system ? { instructions: split.system } : {}),
       messages: split.messages,
       tools: built.tools as ToolSet,
       ...(input.abortSignal ? { abortSignal: input.abortSignal } : {}),
       ...(hasTools(tools)
         ? {
-            experimental_repairToolCall: this.deps.llmProvider.repairToolCallHandler({
+            repairToolCall: this.deps.llmProvider.repairToolCallHandler({
               source: `ktx-${input.role}`,
             }),
           }
@@ -280,7 +280,7 @@ export class AiSdkKtxLlmRuntime implements KtxLlmRuntimePort {
       output: Output.object({ schema: input.schema as FlexibleSchema<TOutput> }),
     };
     const result = await this.generateTextWithRateLimitRetry(modelProviderName(model), input.abortSignal, () => generateText(request));
-    input.onMetrics?.({ totalMs: Date.now() - startedAt, usage: toLlmTokenUsage(result.totalUsage ?? result.usage) });
+    input.onMetrics?.({ totalMs: Date.now() - startedAt, usage: toLlmTokenUsage(result.usage) });
     if (result.output == null) {
       throw new Error('ktx LLM object generation returned no output');
     }
@@ -319,18 +319,18 @@ export class AiSdkKtxLlmRuntime implements KtxLlmRuntimePort {
       const request = {
         model,
         temperature: 0,
-        stopWhen: stepCountIs(params.stepBudget),
-        experimental_telemetry: this.deps.telemetry?.createTelemetry(params.telemetryTags) ?? this.deps.llmProvider.telemetryConfig(),
-        experimental_repairToolCall: this.deps.llmProvider.repairToolCallHandler({
+        stopWhen: isStepCount(params.stepBudget),
+        telemetry: this.deps.telemetry?.createTelemetry(params.telemetryTags) ?? this.deps.llmProvider.telemetryConfig(),
+        repairToolCall: this.deps.llmProvider.repairToolCallHandler({
           source: params.telemetryTags.operationName ?? 'ktx-agent-runner',
         }),
-        ...(promptMessages.system ? { system: promptMessages.system } : {}),
+        ...(promptMessages.system ? { instructions: promptMessages.system } : {}),
         messages: promptMessages.messages,
         tools: built.tools as ToolSet,
         ...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
-        // Count model round-trips locally for metrics. `stepCountIs(stepBudget)`
+        // Count model round-trips locally for metrics. `isStepCount(stepBudget)`
         // caps the loop, so this counter never exceeds the budget.
-        onStepFinish: () => {
+        onStepEnd: () => {
           stepIndex += 1;
           stepBoundariesMs.push(Date.now() - startedAt);
         },
@@ -342,7 +342,7 @@ export class AiSdkKtxLlmRuntime implements KtxLlmRuntimePort {
           totalMs: Date.now() - startedAt,
           stepCount: stepIndex,
           stepBoundariesMs,
-          usage: toLlmTokenUsage(result.totalUsage ?? result.usage),
+          usage: toLlmTokenUsage(result.usage),
         },
       };
     } catch (error) {

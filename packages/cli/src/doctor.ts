@@ -127,6 +127,7 @@ function check(status: DoctorStatus, id: string, label: string, detail: string, 
   return fix ? { id, label, status, detail, fix } : { id, label, status, detail };
 }
 
+/** @internal */
 export async function runSetupDoctorChecks(deps: SetupDoctorDeps = {}): Promise<DoctorCheck[]> {
   const env = deps.env ?? process.env;
   const root = deps.workspaceRoot ?? workspaceRootDir();
@@ -137,9 +138,9 @@ export async function runSetupDoctorChecks(deps: SetupDoctorDeps = {}): Promise<
 
   const nodeDetail = `${process.version} ABI ${process.versions.modules}`;
   checks.push(
-    versionAtLeast(process.version, [22, 0, 0])
-      ? check('pass', 'node', 'Node 22+', nodeDetail)
-      : check('fail', 'node', 'Node 22+', nodeDetail, 'Install Node 22 or newer, then rerun `pnpm run setup:dev`'),
+    versionAtLeast(process.version, [22, 22, 0])
+      ? check('pass', 'node', 'Node 22.22+', nodeDetail)
+      : check('fail', 'node', 'Node 22.22+', nodeDetail, 'Install Node 22.22 or newer, then rerun `pnpm run setup:dev`'),
   );
 
   try {
@@ -286,6 +287,7 @@ interface RenderOptions {
 
 const NEXT_STEPS_PROJECT = KTX_NEXT_STEP_DIRECT_COMMANDS.map((step) => step.command);
 
+/** @internal */
 export function formatDoctorReport(report: DoctorReport, options: Partial<RenderOptions> = {}): string {
   const opts: RenderOptions = {
     verbose: options.verbose ?? false,
@@ -454,7 +456,7 @@ function writeReport(report: DoctorReport, outputMode: KtxDoctorOutputMode, io: 
   io.stdout.write(renderPlainReport(report, options));
 }
 
-export function renderInvalidConfigMessage(
+function renderInvalidConfigMessage(
   projectDir: string,
   issues: KtxConfigIssue[],
   outputMode: KtxDoctorOutputMode,
@@ -504,7 +506,7 @@ export function renderInvalidConfigMessage(
   io.stdout.write(lines.join('\n'));
 }
 
-export function renderValidConfigMessage(
+function renderValidConfigMessage(
   projectDir: string,
   outputMode: KtxDoctorOutputMode,
   io: KtxDoctorIo,

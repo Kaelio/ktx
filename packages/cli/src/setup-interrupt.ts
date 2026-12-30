@@ -1,6 +1,8 @@
 import { stdin } from 'node:process';
 import type { Key } from 'node:readline';
-import { cancel, confirm, isCancel as isClackCancel } from '@clack/prompts';
+import { type CANCEL_SYMBOL, cancel, confirm, isCancel } from '@clack/prompts';
+
+type CancelSymbol = typeof CANCEL_SYMBOL;
 
 export class KtxSetupExitError extends Error {
   constructor() {
@@ -16,8 +18,7 @@ export interface SetupInterruptTracker {
 }
 
 interface SetupInterruptOptions {
-  confirmExit?: () => Promise<boolean | symbol>;
-  isCancel?: (value: unknown) => value is symbol;
+  confirmExit?: () => Promise<boolean | CancelSymbol>;
   tracker?: SetupInterruptTracker;
 }
 
@@ -52,7 +53,7 @@ function createSetupInterruptTracker(input: NodeJS.ReadStream = stdin): SetupInt
   };
 }
 
-async function defaultConfirmExit(): Promise<boolean | symbol> {
+async function defaultConfirmExit(): Promise<boolean | CancelSymbol> {
   return await confirm({
     message: 'Exit setup wizard?',
     active: 'Yes, exit',
@@ -66,14 +67,13 @@ export function isKtxSetupExitError(error: unknown): error is KtxSetupExitError 
 }
 
 export async function withSetupInterruptConfirmation<T>(
-  prompt: () => Promise<T | symbol>,
+  prompt: () => Promise<T | CancelSymbol>,
   options: SetupInterruptOptions = {},
-): Promise<T | symbol> {
+): Promise<T | CancelSymbol> {
   if (!options.tracker && stdin.isTTY !== true) {
     throw new Error(NON_INTERACTIVE_SETUP_MESSAGE);
   }
 
-  const isCancel = options.isCancel ?? isClackCancel;
   const tracker = options.tracker ?? createSetupInterruptTracker();
   const confirmExit = options.confirmExit ?? defaultConfirmExit;
 

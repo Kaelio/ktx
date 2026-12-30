@@ -102,6 +102,9 @@ the published package smoke test, creates a GitHub release, and pushes the
 `vX.Y.Z` tag. semantic-release graduates from the most recent rc tag, so the
 prior rc lineage is consumed cleanly.
 
+The smoke test waits up to 30 minutes for npm to make the new version
+available, so the job can look idle after the publish step.
+
 ## Release metadata
 
 semantic-release calls `scripts/update-public-release-version.mjs` during the
@@ -139,7 +142,9 @@ normalized to Python's version format. For example, `0.1.0-rc.2` becomes
 ## npm authentication
 
 The release workflow publishes through npm Trusted Publishing. It doesn't use
-an `NPM_TOKEN` secret, and the publish step doesn't set `NODE_AUTH_TOKEN`.
+an `NPM_TOKEN` secret or `NODE_AUTH_TOKEN`. Don't set `registry-url` on
+`actions/setup-node`: it writes an `.npmrc` that expects `NODE_AUTH_TOKEN`, and
+the pnpm warning about the missing token fails the package check.
 
 If npm returns an authentication error, check the Trusted Publishing settings
 for the `@kaelio/ktx` package before adding token-based authentication back to

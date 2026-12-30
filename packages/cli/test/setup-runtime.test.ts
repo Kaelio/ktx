@@ -101,6 +101,7 @@ describe('runKtxSetupRuntimeStep', () => {
     const io = makeIo();
     const ensureLocalEmbeddings = vi.fn(async () => ({
       baseUrl: 'http://127.0.0.1:61234',
+      pid: 1234,
       stdoutLog: join(tempDir, '.ktx', 'runtime', 'daemon.stdout.log'),
       stderrLog: join(tempDir, '.ktx', 'runtime', 'daemon.stderr.log'),
     }));

@@ -26,7 +26,7 @@ async function buildDetector() {
   }
   const project = process.env.KTX_BENCHMARK_VERTEX_PROJECT;
   const location = process.env.KTX_BENCHMARK_VERTEX_LOCATION;
-  const model = process.env.KTX_BENCHMARK_LLM_MODEL ?? 'claude-sonnet-4-6';
+  const model = process.env.KTX_BENCHMARK_LLM_MODEL ?? 'claude-sonnet-5-6';
   if (!project || !location) {
     throw new Error('KTX_BENCHMARK_VERTEX_PROJECT and KTX_BENCHMARK_VERTEX_LOCATION are required for vertex backend');
   }

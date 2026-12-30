@@ -303,6 +303,59 @@ describe('projectHistoricSqlEvidence', () => {
     );
   });
 
+  it('keeps usage apart for tables with the same name in two schemas', async () => {
+    const workdir = await tempWorkdir();
+    const entry = (table: string) => ({ table, columns: [{ name: 'id', type: 'string' }] });
+    await writeText(
+      workdir,
+      'semantic-layer/warehouse/_schema/crm.yaml',
+      YAML.stringify({ tables: { crm_orders: entry('crm.orders') } }),
+    );
+    await writeText(
+      workdir,
+      'semantic-layer/warehouse/_schema/ops.yaml',
+      YAML.stringify({ tables: { orders: entry('ops.orders') } }),
+    );
+    await writeJson(workdir, 'raw-sources/warehouse/historic-sql/sync-1/manifest.json', {
+      source: 'historic-sql',
+      connectionId: 'warehouse',
+      dialect: 'postgres',
+      fetchedAt: '2026-05-11T00:00:00.000Z',
+      windowStart: '2026-02-10T00:00:00.000Z',
+      windowEnd: '2026-05-11T00:00:00.000Z',
+      snapshotRowCount: 1,
+      touchedTableCount: 1,
+      parseFailures: 0,
+      warnings: [],
+      probeWarnings: [],
+      staleArchiveAfterDays: 90,
+    });
+    await writeJson(workdir, '.ktx/ingest-evidence/historic-sql/run-1/orders.json', {
+      kind: 'table_usage',
+      connectionId: 'warehouse',
+      table: 'crm.orders',
+      rawPaths: ['tables/crm.orders.json'],
+      usage: {
+        narrative: 'Used by sales.',
+        frequencyTier: 'high',
+        commonFilters: [],
+        commonGroupBys: [],
+        commonJoins: [],
+      },
+    });
+
+    const result = await projectHistoricSqlEvidence({
+      workdir,
+      connectionId: 'warehouse',
+      syncId: 'sync-1',
+      runId: 'run-1',
+    });
+
+    expect(result.touchedSources).toEqual([{ connectionId: 'warehouse', sourceName: 'crm_orders' }]);
+    const shard = await readFile(join(workdir, 'semantic-layer/warehouse/_schema/ops.yaml'), 'utf-8');
+    expect(shard).not.toContain('usage');
+  });
+
   it('marks missing table usage stale without deleting old query pages', async () => {
     const workdir = await tempWorkdir();
     await writeText(

@@ -18,7 +18,8 @@ describe('release workflow', () => {
     assert.match(workflow, /^  contents: write$/m);
     assert.match(workflow, /^  id-token: write$/m);
     assert.match(workflow, /fetch-depth: 0/);
-    assert.match(workflow, /registry-url: "https:\/\/registry\.npmjs\.org"/);
+    // setup-node would write an .npmrc that references an unset token, and pnpm warns about it on stderr.
+    assert.doesNotMatch(workflow, /registry-url:/);
     assert.doesNotMatch(workflow, /Prepare first stable release floor/);
     assert.doesNotMatch(workflow, /git tag v0\.0\.0/);
     assert.doesNotMatch(workflow, /KTX_STABLE_RELEASE_FLOOR_TAG/);

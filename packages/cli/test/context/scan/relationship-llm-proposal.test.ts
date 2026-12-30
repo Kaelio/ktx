@@ -107,6 +107,28 @@ function profile(): KtxRelationshipProfileArtifact {
 }
 
 describe('relationship LLM proposals', () => {
+  it('only proposes comparable columns for a BigQuery binary key', async () => {
+    const binary = { nativeType: 'BYTES', normalizedType: 'VARBINARY', dimensionType: 'string' } as const;
+    const schemaWithBytes = {
+      ...schema(),
+      tables: [
+        table('customers', [column('customers', 'id', { ...binary, nativeType: 'BYTES(16)' })]),
+        table('orders', [
+          column('orders', 'id', binary),
+          column('orders', 'buyer_ref', { nativeType: 'STRING', normalizedType: 'VARCHAR', dimensionType: 'string' }),
+        ]),
+      ],
+    };
+    const fkCandidates = ['id', 'buyer_ref'].map((fromColumn) => ({
+      fromTable: 'orders', fromColumn, toTable: 'customers', toColumn: 'id', rationale: 'Buyer reference', confidence: 0.9,
+    }));
+    const result = await proposeKtxRelationshipCandidatesWithLlm({
+      connectionId: 'warehouse', schema: schemaWithBytes, profile: { ...profile(), driver: 'bigquery' },
+      llmRuntime: llmRuntime({ pkCandidates: [], fkCandidates }),
+    });
+    expect(result.candidates.map((candidate) => candidate.from.columns)).toEqual([['id']]);
+  });
+
   it('maps valid structured FK proposals into review candidates with rationale evidence', async () => {
     const runtime = llmRuntime({
       pkCandidates: [{ table: 'customers', column: 'id', confidence: 0.94, rationale: 'Unique customer identifier.' }],
@@ -153,6 +175,38 @@ describe('relationship LLM proposals', () => {
     );
     const call = vi.mocked(runtime.generateObject).mock.calls[0]?.[0];
     expect(call?.prompt).not.toContain('You are helping ktx review possible SQL relationships');
+  });
+
+  it('names tables by schema when they share a name, and maps the answer to the right one', async () => {
+    const inSchema = (db: string) => {
+      const customers = table('customers', [column('customers', 'id')]);
+      return { ...customers, id: `${db}.customers`, ref: { catalog: null, db, name: 'customers' } };
+    };
+    const base = schema();
+    const runtime = llmRuntime({
+      pkCandidates: [{ table: 'ops.customers', column: 'id', confidence: 0.9, rationale: 'Unique.' }],
+      fkCandidates: ['ops.customers', 'customers'].map((toTable) => ({
+        fromTable: 'orders',
+        fromColumn: 'buyer_ref',
+        toTable,
+        toColumn: 'id',
+        confidence: 0.9,
+        rationale: 'Buyer.',
+      })),
+    });
+
+    const result = await proposeKtxRelationshipCandidatesWithLlm({
+      connectionId: 'warehouse',
+      schema: { ...base, tables: [inSchema('crm'), inSchema('ops'), ...base.tables.slice(1)] },
+      profile: profile(),
+      llmRuntime: runtime,
+    });
+
+    expect(vi.mocked(runtime.generateObject).mock.calls[0]?.[0].prompt).toContain('"crm.customers"');
+    expect(result.candidates.map(({ to, evidence }) => [to.tableId, evidence.reasons])).toEqual([
+      ['ops.customers', ['llm_proposal', 'llm_pk_proposal']],
+    ]);
+    expect(result.warnings).toHaveLength(1);
   });
 
   it('skips when no runtime is configured', async () => {

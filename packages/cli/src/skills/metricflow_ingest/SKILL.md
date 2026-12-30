@@ -23,7 +23,10 @@ A MetricFlow `semantic_model` maps to an SL source; MetricFlow `measures` map to
 | `metrics: [{ type: simple, filter: <jinja> }]` | **New measure** on the same source, with the filter translated to SQL and attached via `filter:` | Translate Jinja `{{ Dimension('x__y') }}` to the column name `y`. |
 | `metrics: [{ type: derived, type_params: { expr, metrics } }]` | **Derived measure** on whichever source owns the referenced measures, with `expr:` referencing measure names | If the metric spans models, still write it once on the source owning the "primary" measure (the one the agent judges most central). Mention the cross-model chain in the description. |
 | `metrics: [{ type: ratio, type_params: { numerator, denominator } }]` | Same as derived; `expr: "numerator / NULLIF(denominator, 0)"` if no explicit expr | Safe-division by default. |
+| `filter:` on an input (`numerator: { name, filter }`, `metrics: [{ name, filter }]`) | **Extra measure** `<metric>__<numerator\|denominator\|alias>` with `expr: <input measure>` and `filter:`; the metric's `expr:` uses it | Without it, a filtered share reads 100%. The import already writes these; keep them. |
+| `filter:` on a derived or ratio metric | `filter:` on the derived measure | It applies to every input. |
 | `metrics: [{ type: cumulative, type_params: { window, grain_to_date } }]` | **Standalone** source with a window-function SQL; reference the resulting column as a normal measure | ktx SL has no first-class cumulative primitive (spec Non-goals). |
+| `offset_window:` or `offset_to_grain:` on an input of a derived metric | **Standalone** source with SQL that puts each period and the earlier one it is compared with on the same row | Never drop the offset: `(revenue - revenue) / revenue` is always 0. |
 | `metrics: [{ type: conversion }]` | **Flag for human** - do NOT write. Emit a wiki note describing the intended semantics. | No ktx equivalent in v1. |
 | Metric not mappable | Wiki page `<metric_name>-definition.md` with the full YAML body quoted | Capture the intent even if we can't emit SL. |
 

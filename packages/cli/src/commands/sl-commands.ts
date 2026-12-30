@@ -139,8 +139,10 @@ export function registerSlCommands(program: Command, context: KtxCliCommandConte
       if (options.measure.length === 0 && !options.queryFile) {
         throw new Error('sl query requires at least one --measure');
       }
-      const parentOpts = command.parent?.opts() as { connectionId?: string } | undefined;
+      // `sl` has a --limit too, and Commander gives it the value wherever the flag stands.
+      const parentOpts = command.parent?.opts() as { connectionId?: string; limit?: number } | undefined;
       const connectionId = parentOpts?.connectionId;
+      const limit = parentOpts?.limit;
       if (connectionId === undefined) {
         command.error("error: required option '--connection-id <id>' not specified");
       }
@@ -157,7 +159,7 @@ export function registerSlCommands(program: Command, context: KtxCliCommandConte
                 ...(options.filter.length > 0 ? { filters: options.filter } : {}),
                 ...(options.segment.length > 0 ? { segments: options.segment } : {}),
                 ...(options.orderBy.length > 0 ? { order_by: options.orderBy } : {}),
-                ...(options.limit !== undefined ? { limit: options.limit } : {}),
+                ...(limit !== undefined ? { limit } : {}),
                 ...(options.includeEmpty === true ? { include_empty: true } : {}),
               },
             }),

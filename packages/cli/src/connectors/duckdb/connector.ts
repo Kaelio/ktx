@@ -5,8 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { resolveStringReference } from '../shared/string-reference.js';
 import { getSqlDialectForDriver } from '../../context/connections/dialects.js';
 import { assertReadOnlySql, limitSqlForExecution } from '../../context/connections/read-only-sql.js';
-import { normalizeQueryRows } from '../../context/connections/query-executor.js';
-import { toJsonSafeRows } from '../shared/duckdb-json-safe.js';
+import { jsonSafeRows } from '../shared/duckdb-json-safe.js';
+import { lockDuckDbQuerySettings } from './query-settings.js';
 import {
   connectorTestFailure,
   createKtxConnectorCapabilities,
@@ -29,6 +29,7 @@ import {
   type KtxTableSampleResult,
 } from '../../context/scan/types.js';
 import { scopedTableNames } from '../../context/scan/table-ref.js';
+import { KtxQueryError } from '../../errors.js';
 
 const MAIN_SCHEMA = 'main';
 
@@ -118,6 +119,11 @@ export function duckDbDatabasePathFromConfig(input: DuckDbDatabasePathInput): st
     throw new Error(`Native DuckDB connector requires connections.${input.connectionId}.path or url`);
   }
   return isAbsolute(configuredPath) ? configuredPath : resolve(input.projectDir ?? process.cwd(), configuredPath);
+}
+
+// DuckDB errors carry no code, only this prefix.
+function isDuckDbRejectedQuery(error: Error): boolean {
+  return /^(?:Binder|Catalog|Conversion|Invalid Input|Not implemented|Out of Range) Error:/u.test(error.message);
 }
 
 export class KtxDuckDbScanConnector implements KtxScanConnector {
@@ -283,15 +289,22 @@ export class KtxDuckDbScanConnector implements KtxScanConnector {
         throw new Error(`File not found: ${this.dbPath}`);
       }
       this.instance = await DuckDBInstance.create(this.dbPath, { access_mode: 'read_only' });
-      this.connection = await this.instance.connect();
+      const connection = await this.instance.connect();
+      await lockDuckDbQuerySettings(connection);
+      this.connection = connection;
     }
     return this.connection;
   }
 
   private async query(sql: string): Promise<Omit<KtxQueryResult, 'rowCount'>> {
     const connection = await this.db();
-    const reader = await connection.runAndReadAll(assertReadOnlySql(sql));
-    const rows = toJsonSafeRows(normalizeQueryRows(reader.getRows()));
+    const reader = await connection.runAndReadAll(assertReadOnlySql(sql)).catch((error: unknown) => {
+      if (error instanceof Error && isDuckDbRejectedQuery(error)) {
+        throw new KtxQueryError(error.message, { cause: error });
+      }
+      throw error;
+    });
+    const rows = jsonSafeRows(reader);
     return {
       headers: reader.columnNames(),
       rows,

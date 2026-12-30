@@ -1,6 +1,7 @@
 import { resolveStringReference } from '../shared/string-reference.js';
 import { getSqlDialectForDriver } from '../../context/connections/dialects.js';
 import { resolveQueryDeadlineMs, queryDeadlineExceededError } from '../../context/connections/query-deadline.js';
+import { isRejectedQuerySqlState } from '../../context/connections/rejected-query.js';
 import { assertReadOnlySql, limitSqlForExecution } from '../../context/connections/read-only-sql.js';
 import { tryConstraintQuery } from '../../context/scan/constraint-discovery.js';
 import { scopedTableNames } from '../../context/scan/table-ref.js';
@@ -27,7 +28,8 @@ import {
   type KtxTableSampleInput,
   type KtxTableSampleResult,
 } from '../../context/scan/types.js';
-import { Pool } from 'pg';
+import { Pool, types as pgTypes, type CustomTypesConfig } from 'pg';
+import { KtxQueryError } from '../../errors.js';
 
 const PG_OID_TYPE_MAP: Record<number, string> = {
   16: 'boolean',
@@ -48,6 +50,22 @@ const PG_OID_TYPE_MAP: Record<number, string> = {
   1009: 'text[]',
   1007: 'integer[]',
   1016: 'bigint[]',
+};
+
+// pg turns these types into a JS Date in the machine's local zone, so east of UTC 2026-01-15
+// serializes as 2026-01-14T18:30:00.000Z. Keep the text Postgres sends. timestamptz is not here:
+// it carries its offset, so pg reads the right instant.
+const PG_TEXT_OID = 25;
+const PG_TEXT_ARRAY_OID = 1009;
+const ZONELESS_TYPE_PARSER_OIDS = new Map<number, number>([
+  [1082, PG_TEXT_OID], // date
+  [1114, PG_TEXT_OID], // timestamp
+  [1182, PG_TEXT_ARRAY_OID], // date[]
+  [1115, PG_TEXT_ARRAY_OID], // timestamp[]
+]);
+
+const POSTGRES_RESULT_TYPES: CustomTypesConfig = {
+  getTypeParser: (oid, format) => pgTypes.getTypeParser(ZONELESS_TYPE_PARSER_OIDS.get(oid) ?? oid, format),
 };
 
 export interface KtxPostgresConnectionConfig {
@@ -206,7 +224,7 @@ interface PostgresStatsRow {
 
 class DefaultPostgresPoolFactory implements KtxPostgresPoolFactory {
   createPool(config: KtxPostgresPoolConfig): KtxPostgresPool {
-    return new Pool(config);
+    return new Pool({ ...config, types: POSTGRES_RESULT_TYPES });
   }
 }
 
@@ -633,7 +651,6 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
   ): Promise<KtxSchemaTable[]> {
     if (scopedNames && scopedNames.length === 0) return [];
     const pgCatalogScopeClause = scopedNames ? 'AND c.relname = ANY($2)' : '';
-    const tableConstraintScopeClause = scopedNames ? 'AND tc.table_name = ANY($2)' : '';
     const scopeValues = scopedNames ? [scopedNames] : [];
     const tables = await this.queryRaw<PostgresTableRow>(
       `
@@ -675,20 +692,23 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
       `,
       [schema, ...scopeValues],
     );
+    // information_schema hides constraints from a role that can only SELECT, without any error;
+    // pg_catalog.pg_constraint shows them to every role.
     const primaryKeysResult = await tryConstraintQuery(
       { schema, kind: 'primary_key', isDeniedError },
       () =>
         this.queryRaw<PostgresPrimaryKeyRow>(
           `
-      SELECT tc.table_name, kcu.column_name
-      FROM information_schema.table_constraints tc
-      JOIN information_schema.key_column_usage kcu
-        ON tc.constraint_name = kcu.constraint_name
-        AND tc.table_schema = kcu.table_schema
-      WHERE tc.constraint_type = 'PRIMARY KEY'
-        AND tc.table_schema = $1
-        ${tableConstraintScopeClause}
-      ORDER BY tc.table_name, kcu.ordinal_position
+      SELECT c.relname AS table_name, a.attname AS column_name
+      FROM pg_catalog.pg_constraint con
+      JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS k(attnum, ordinality)
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+      WHERE con.contype = 'p'
+        AND n.nspname = $1
+        ${pgCatalogScopeClause}
+      ORDER BY c.relname, k.ordinality
       `,
           [schema, ...scopeValues],
         ),
@@ -697,29 +717,31 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
     if (!primaryKeysResult.ok) {
       snapshotWarnings.push(primaryKeysResult.warning);
     }
+    // Pairing conkey/confkey by ordinality keeps composite keys column-aligned.
     const foreignKeysResult = await tryConstraintQuery(
       { schema, kind: 'foreign_key', isDeniedError },
       () =>
         this.queryRaw<PostgresForeignKeyRow>(
           `
       SELECT
-        tc.table_name,
-        kcu.column_name,
-        ccu.table_schema AS foreign_table_schema,
-        ccu.table_name AS foreign_table_name,
-        ccu.column_name AS foreign_column_name,
-        tc.constraint_name
-      FROM information_schema.table_constraints AS tc
-      JOIN information_schema.key_column_usage AS kcu
-        ON tc.constraint_name = kcu.constraint_name
-        AND tc.table_schema = kcu.table_schema
-      JOIN information_schema.constraint_column_usage AS ccu
-        ON ccu.constraint_name = tc.constraint_name
-        AND ccu.table_schema = tc.table_schema
-      WHERE tc.constraint_type = 'FOREIGN KEY'
-        AND tc.table_schema = $1
-        ${tableConstraintScopeClause}
-      ORDER BY tc.table_name, kcu.column_name
+        c.relname AS table_name,
+        a.attname AS column_name,
+        fn.nspname AS foreign_table_schema,
+        fc.relname AS foreign_table_name,
+        fa.attname AS foreign_column_name,
+        con.conname AS constraint_name
+      FROM pg_catalog.pg_constraint con
+      JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_catalog.pg_class fc ON fc.oid = con.confrelid
+      JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace
+      CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(attnum, fattnum, ordinality)
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+      JOIN pg_catalog.pg_attribute fa ON fa.attrelid = con.confrelid AND fa.attnum = k.fattnum
+      WHERE con.contype = 'f'
+        AND n.nspname = $1
+        ${pgCatalogScopeClause}
+      ORDER BY c.relname, a.attname
       `,
           [schema, ...scopeValues],
         ),
@@ -834,6 +856,9 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
     } catch (error) {
       if (isPostgresTimeoutError(error)) {
         throw queryDeadlineExceededError(this.deadlineMs, { cause: error });
+      }
+      if (error instanceof Error && isRejectedQuerySqlState((error as { code?: unknown }).code)) {
+        throw new KtxQueryError(error.message, { cause: error });
       }
       throw error;
     } finally {

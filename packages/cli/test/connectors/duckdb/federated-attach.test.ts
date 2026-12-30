@@ -22,7 +22,7 @@ describe('federatedAttachTarget', () => {
         member({ driver: 'sqlite', projectDir: dir, connection: { driver: 'sqlite', path: './reviews.db' } }),
         {},
       );
-      expect(target).toBe(join(dir, 'reviews.db'));
+      expect(target).toEqual({ path: join(dir, 'reviews.db') });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -33,10 +33,10 @@ describe('federatedAttachTarget', () => {
       member({ driver: 'sqlite', connection: { driver: 'sqlite', url: 'file:///data/reviews.db' } }),
       {},
     );
-    expect(target).toBe('/data/reviews.db');
+    expect(target).toEqual({ path: '/data/reviews.db' });
   });
 
-  it('builds a libpq connection string for postgres from host/database/user', () => {
+  it('puts postgres host/database/user in the secret, built from host/database/user', () => {
     const target = federatedAttachTarget(
       member({
         driver: 'postgres',
@@ -44,19 +44,16 @@ describe('federatedAttachTarget', () => {
       }),
       {},
     );
-    expect(target).toContain('host=h');
-    expect(target).toContain('port=5433');
-    expect(target).toContain('dbname=books');
-    expect(target).toContain('user=u');
-    expect(target).toContain('password=p');
+    expect(target.path).toBe('');
+    expect(target.secret).toMatchObject({ host: 'h', port: '5433', dbname: 'books', user: 'u', password: 'p' }); // pragma: allowlist secret
   });
 
-  it('passes a postgres url through as the connection string', () => {
+  it('passes a postgres url through in the secret', () => {
     const target = federatedAttachTarget(
       member({ driver: 'postgres', connection: { driver: 'postgres', url: 'env:PG_URL' } }),
       { PG_URL: 'postgresql://localhost/books' },
     );
-    expect(target).toBe('postgresql://localhost/books');
+    expect(target).toEqual({ path: '', secret: { uri: 'postgresql://localhost/books' } });
   });
 
   it('adds sslmode=require to a postgres url when the member sets ssl', () => {
@@ -64,7 +61,7 @@ describe('federatedAttachTarget', () => {
       member({ driver: 'postgres', connection: { driver: 'postgres', url: 'env:PG_URL', ssl: true } }),
       { PG_URL: 'postgresql://localhost/books' },
     );
-    expect(target).toContain('sslmode=require');
+    expect(target.secret?.uri).toContain('sslmode=require');
   });
 
   it('keeps a stronger sslmode already pinned in a postgres url', () => {
@@ -72,11 +69,11 @@ describe('federatedAttachTarget', () => {
       member({ driver: 'postgres', connection: { driver: 'postgres', url: 'env:PG_URL', ssl: true } }),
       { PG_URL: 'postgresql://localhost/books?sslmode=verify-full' },
     );
-    expect(target).toContain('sslmode=verify-full');
-    expect(target).not.toContain('sslmode=require');
+    expect(target.secret?.uri).toContain('sslmode=verify-full');
+    expect(target.secret?.uri).not.toContain('sslmode=require');
   });
 
-  it('builds a mysql connection string from host/database/user', () => {
+  it('puts mysql host/database/user in the secret', () => {
     const target = federatedAttachTarget(
       member({
         driver: 'mysql',
@@ -84,22 +81,10 @@ describe('federatedAttachTarget', () => {
       }),
       {},
     );
-    expect(target).toContain('host=h');
-    expect(target).toContain('port=3307');
-    expect(target).toContain('database=app');
-    expect(target).toContain('user=u');
-    expect(target).toContain('password=p');
-  });
-
-  it('quotes mysql values containing spaces', () => {
-    const target = federatedAttachTarget(
-      member({
-        driver: 'mysql',
-        connection: { driver: 'mysql', host: 'h', database: 'app', username: 'u', password: 'pass word' }, // pragma: allowlist secret
-      }),
-      {},
-    );
-    expect(target).toContain("password='pass word'"); // pragma: allowlist secret
+    expect(target).toEqual({
+      path: '',
+      secret: { host: 'h', port: '3307', database: 'app', user: 'u', password: 'p' }, // pragma: allowlist secret
+    });
   });
 
   it('emits sslmode=require for a postgres member configured with discrete fields and ssl', () => {
@@ -110,7 +95,7 @@ describe('federatedAttachTarget', () => {
       }),
       {},
     );
-    expect(target).toContain('sslmode=require');
+    expect(target.secret?.sslmode).toBe('require');
   });
 
   it('passes through the postgres search_path as options', () => {
@@ -121,7 +106,7 @@ describe('federatedAttachTarget', () => {
       }),
       {},
     );
-    expect(target).toContain('search_path=analytics');
+    expect(target.secret?.options).toContain('search_path=analytics');
   });
 
   it('emits ssl_mode=REQUIRED for a mysql member with ssl', () => {
@@ -132,7 +117,7 @@ describe('federatedAttachTarget', () => {
       }),
       {},
     );
-    expect(target).toContain('ssl_mode=REQUIRED');
+    expect(target.secret?.ssl_mode).toBe('REQUIRED');
   });
 
   it('resolves a duckdb member to its database file path', () => {
@@ -140,7 +125,7 @@ describe('federatedAttachTarget', () => {
       { connectionId: 'dux', driver: 'duckdb', projectDir: '/p', connection: { driver: 'duckdb', path: 'a.duckdb' } },
       {},
     );
-    expect(target).toBe('/p/a.duckdb');
+    expect(target).toEqual({ path: '/p/a.duckdb' });
   });
 
   it('throws for an unsupported driver', () => {

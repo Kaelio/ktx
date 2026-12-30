@@ -202,6 +202,7 @@ class ResolvedMeasure(BaseModel):
     expr: str  # the aggregate expression, e.g. "sum(amount)"
     source_name: str
     original_name: str | None = None
+    original_expr: str | None = None  # as requested, if the planner changed `expr`
     qualified_ref: str | None = None
     filter: str | None = None
     provenance: Provenance = Provenance.COMPOSED
@@ -221,8 +222,7 @@ class MeasureGroup(BaseModel):
 class ResolvedJoin(BaseModel):
     from_source: str
     to_source: str
-    from_column: str
-    to_column: str
+    on: str
     relationship: str
 
 
@@ -245,6 +245,8 @@ class ResolvedPlan(BaseModel):
     having_filters: list[str]
     columns: list[ResolvedColumn]
     measures: list[ResolvedMeasure] = []
+    # aggregates that only filters read, left out of the result
+    filter_measures: list[ResolvedMeasure] = []
     dimensions: list[QueryDimension] = []
     order_by: list[OrderByClause] = []
     limit: int | None = None

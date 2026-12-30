@@ -1,8 +1,13 @@
 import mysql, { type FieldPacket, type Pool, type RowDataPacket } from 'mysql2/promise';
+import { KtxQueryError } from '../../errors.js';
 import { getSqlDialectForDriver } from '../../context/connections/dialects.js';
 import { resolveQueryDeadlineMs, queryDeadlineExceededError } from '../../context/connections/query-deadline.js';
 import { resolveStringReference } from '../shared/string-reference.js';
-import { assertReadOnlySql, limitSqlForExecution } from '../../context/connections/read-only-sql.js';
+import {
+  assertNoMysqlExecutableComment,
+  assertReadOnlySql,
+  limitSqlForExecution,
+} from '../../context/connections/read-only-sql.js';
 import {
   constraintDiscoveryWarning,
   tryConstraintQuery,
@@ -56,6 +61,10 @@ export interface KtxMysqlPoolConfig {
   password?: string;
   connectionLimit: number;
   waitForConnections: true;
+  supportBigNumbers: true;
+  bigNumberStrings: false;
+  dateStrings: true;
+  allowPublicKeyRetrieval: true;
   ssl?: { rejectUnauthorized: boolean };
 }
 
@@ -283,9 +292,19 @@ function isDeniedError(error: unknown): boolean {
   );
 }
 
-// errno 3024 = ER_QUERY_TIMEOUT, raised when max_execution_time is exceeded.
+// Raised when the session deadline is exceeded: 3024 (ER_QUERY_TIMEOUT) on MySQL,
+// 1969 (ER_STATEMENT_TIMEOUT) on MariaDB.
+const TIMEOUT_ERRNOS: readonly unknown[] = [3024, 1969];
+
 function isMysqlTimeoutError(error: unknown): boolean {
-  return Boolean(error) && typeof error === 'object' && (error as { errno?: unknown }).errno === 3024;
+  return error !== null && typeof error === 'object' && TIMEOUT_ERRNOS.includes((error as { errno?: unknown }).errno);
+}
+
+// The server attaches a SQLSTATE to every error it returns; a dropped connection has none, and class
+// 08 is a connection the server closed.
+function isMysqlRejectedQuery(error: unknown): error is Error & { sqlState: string } {
+  const sqlState = error instanceof Error ? (error as { sqlState?: unknown }).sqlState : undefined;
+  return typeof sqlState === 'string' && !sqlState.startsWith('08');
 }
 
 function pushConstraintWarnings(
@@ -374,6 +393,16 @@ export function mysqlConnectionPoolConfigFromConfig(input: {
     password: stringConfigValue(merged, 'password', env),
     connectionLimit: maxConnections,
     waitForConnections: true,
+    // mysql2 parses BIGINT into a JS number by default, silently rounding values beyond 2^53
+    // (e.g. snowflake-style 17-digit IDs). Keep safe integers as numbers and return larger
+    // values as exact strings, matching the DuckDB connector's jsonSafeBigint behavior.
+    supportBigNumbers: true,
+    bigNumberStrings: false,
+    // mysql2 parses DATE, DATETIME and TIMESTAMP into a JS Date in the machine's local zone, so
+    // east of UTC 2026-01-15 serializes as 2026-01-14T18:30:00.000Z. Keep the text MySQL sends.
+    dateStrings: true,
+    // Without TLS, mysql2 refuses MySQL 8's default caching_sha2_password login unless this is set.
+    allowPublicKeyRetrieval: true,
     ...(ssl ? { ssl: { rejectUnauthorized: ssl.rejectUnauthorized ?? false } } : {}),
   };
 }
@@ -400,6 +429,7 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
   private readonly deadlineMs: number;
   private readonly dialect = getSqlDialectForDriver('mysql');
   private pool: KtxMysqlPool | null = null;
+  private isMariaDb: boolean | null = null;
   private resolvedEndpoint: KtxMysqlResolvedEndpoint | null = null;
 
   constructor(options: KtxMysqlScanConnectorOptions) {
@@ -591,6 +621,7 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
 
   async executeReadOnly(input: KtxMysqlReadOnlyQueryInput, _ctx: KtxScanContext): Promise<KtxQueryResult> {
     this.assertConnection(input.connectionId);
+    assertNoMysqlExecutableComment(input.sql);
     const limitedSql = limitSqlForExecution(assertReadOnlySql(input.sql), input.maxRows);
     const prepared = Array.isArray(input.params)
       ? { sql: limitedSql, params: input.params }
@@ -771,9 +802,7 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
     const pool = await this.poolForQuery();
     const connection = await pool.getConnection();
     try {
-      // max_execution_time (ms) bounds read-only SELECTs server-side; our path
-      // only runs SELECT/WITH, so the session setting always applies.
-      await connection.query('SET SESSION max_execution_time = ?', [this.deadlineMs]);
+      await this.setSessionDeadline(connection);
       const [rows, fields] = await connection.query(assertReadOnlySql(sql), queryParams(params));
       const headers = fields.map((field) => field.name);
       const headerTypes = fields.map((field) => String(field.type ?? 'unknown'));
@@ -787,9 +816,26 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
       if (isMysqlTimeoutError(error)) {
         throw queryDeadlineExceededError(this.deadlineMs, { cause: error });
       }
+      if (isMysqlRejectedQuery(error)) {
+        throw new KtxQueryError(error.message, { cause: error });
+      }
       throw error;
     } finally {
       connection.release();
+    }
+  }
+
+  // The session setting bounds our SELECT/WITH queries server-side. MySQL takes
+  // max_execution_time in ms; MariaDB only has max_statement_time, in seconds.
+  private async setSessionDeadline(connection: KtxMysqlConnection): Promise<void> {
+    if (this.isMariaDb === null) {
+      const [rows] = await connection.query('SELECT VERSION() AS version');
+      this.isMariaDb = /mariadb/i.test(String(rows[0]?.version));
+    }
+    if (this.isMariaDb) {
+      await connection.query('SET SESSION max_statement_time = ?', [this.deadlineMs / 1000]);
+    } else {
+      await connection.query('SET SESSION max_execution_time = ?', [this.deadlineMs]);
     }
   }
 

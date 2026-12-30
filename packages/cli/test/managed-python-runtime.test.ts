@@ -429,6 +429,37 @@ describe('installManagedPythonRuntime', () => {
     await expect(readFile(survivingRuntimeFile, 'utf8')).resolves.toContain('stale');
   });
 
+  it('installs once when several calls need the runtime at the same time', async () => {
+    const { assetDir } = await writeAsset(tempDir);
+    const uvPath = await placeFakeUv(join(tempDir, 'runtime'));
+    let venvs = 0;
+    const exec: ManagedPythonRuntimeExec = vi.fn(async (command, args) => {
+      if (args[0] === 'venv') {
+        venvs += 1;
+      }
+      if (args[0] === 'pip') {
+        const python = args[3] as string;
+        await mkdir(dirname(python), { recursive: true });
+        await writeFile(python, '');
+        await writeFile(join(dirname(python), process.platform === 'win32' ? 'ktx-daemon.exe' : 'ktx-daemon'), '');
+      }
+      return { stdout: command === uvPath && args[0] === '--version' ? 'uv 0.9.5\n' : '', stderr: '' };
+    });
+    const install = () =>
+      installManagedPythonRuntime({
+        cliVersion: '0.2.0',
+        runtimeRoot: join(tempDir, 'runtime'),
+        assetDir,
+        features: ['core'],
+        exec,
+      });
+
+    const results = await Promise.all([install(), install(), install()]);
+
+    expect(venvs).toBe(1);
+    expect(results.map((result) => result.status).sort()).toEqual(['installed', 'ready', 'ready']);
+  });
+
   it('reuses an existing compatible runtime when force is false', async () => {
     const { assetDir } = await writeAsset(tempDir, { label: 'core-wheel' });
     const uvPath = await placeFakeUv(join(tempDir, 'runtime'));

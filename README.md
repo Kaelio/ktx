@@ -123,7 +123,7 @@ Example `ktx status` after setup:
 ```text
 ktx project: /home/user/analytics
 Project ready: yes
-LLM ready: yes (claude-sonnet-4-6)
+LLM ready: yes (claude-sonnet-5-6)
 Embeddings ready: yes (text-embedding-3-small)
 Databases configured: yes (warehouse)
 Context sources configured: yes (dbt_main)

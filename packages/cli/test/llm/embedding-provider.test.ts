@@ -58,7 +58,6 @@ describe('createKtxEmbeddingProvider', () => {
   it('supports sentence-transformers pathPrefix defaults and explicit empty prefix', async () => {
     const fetch = vi
       .fn()
-      .mockResolvedValueOnce(new Response(JSON.stringify({ embedding: [0.1, 0.2] }), { status: 200 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ embedding: [0.3, 0.4] }), { status: 200 }));
 
     const provider = createKtxEmbeddingProvider(
@@ -77,15 +76,9 @@ describe('createKtxEmbeddingProvider', () => {
       'https://python.test/api/embeddings/compute',
       expect.objectContaining({ method: 'POST' }),
     );
-    expect(fetch).toHaveBeenNthCalledWith(
-      2,
-      'https://python.test/api/embeddings/compute',
-      expect.objectContaining({ method: 'POST' }),
-    );
 
     const daemonFetch = vi
       .fn()
-      .mockResolvedValueOnce(new Response(JSON.stringify({ embedding: [0.1, 0.2] }), { status: 200 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ embeddings: [[0.5, 0.6]] }), { status: 200 }));
 
     const daemonProvider = createKtxEmbeddingProvider(
@@ -101,22 +94,15 @@ describe('createKtxEmbeddingProvider', () => {
     await expect(daemonProvider.embedMany(['hello'])).resolves.toEqual([[0.5, 0.6]]);
     expect(daemonFetch).toHaveBeenNthCalledWith(
       1,
-      'https://daemon.test/base/embeddings/compute',
-      expect.objectContaining({ method: 'POST' }),
-    );
-    expect(daemonFetch).toHaveBeenNthCalledWith(
-      2,
       'https://daemon.test/base/embeddings/compute-bulk',
       expect.objectContaining({ method: 'POST' }),
     );
   });
 
   it('reports local HTTP daemon failures without a ktx-daemon spawn fallback cascade', async () => {
-    const fetch = vi
-      .fn()
-      .mockResolvedValue(
-        new Response('Embedding compute failed: httpx.InvalidURL: Invalid port', { status: 500 }),
-      );
+    const fetch = vi.fn(
+      async () => new Response('Embedding compute failed: httpx.InvalidURL: Invalid port', { status: 500 }),
+    );
 
     const provider = createKtxEmbeddingProvider(
       {
@@ -132,6 +118,27 @@ describe('createKtxEmbeddingProvider', () => {
       'Embedding provider sentence-transformers request failed with HTTP 500: Embedding compute failed: httpx.InvalidURL: Invalid port',
     );
     await expect(provider.embed('hello')).rejects.not.toThrow('ktx-daemon fallback failed');
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('works once a sentence-transformers server that was down at construction comes up', async () => {
+    const fetch = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+      .mockImplementation(async () => new Response(JSON.stringify({ embedding: [0.3, 0.4] }), { status: 200 }));
+
+    const provider = createKtxEmbeddingProvider(
+      {
+        backend: 'sentence-transformers',
+        model: 'all-MiniLM-L6-v2',
+        dimensions: 2,
+        sentenceTransformers: { baseURL: 'http://127.0.0.1:8765', pathPrefix: '' },
+      },
+      { fetch },
+    );
+    expect(fetch).not.toHaveBeenCalled();
+
+    await expect(provider.embed('hello')).rejects.toThrow('fetch failed');
+    await expect(provider.embed('hello')).resolves.toEqual([0.3, 0.4]);
   });
 });

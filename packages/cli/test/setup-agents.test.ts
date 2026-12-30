@@ -316,7 +316,7 @@ describe('setup agents', () => {
     const analyticsSkill = await readFile(join(tempDir, '.agents/skills/ktx-analytics/SKILL.md'), 'utf-8');
     expect(analyticsSkill).toContain('name: ktx-analytics');
     expect(analyticsSkill).toContain('Always run `discover_data` before writing SQL.');
-    expect(analyticsSkill).toContain('Treat a `dictionary_search` miss as non-authoritative.');
+    expect(analyticsSkill).toContain('It covers text columns with up to 200 distinct values');
     expect(analyticsSkill).toContain('memory_ingest');
     expect(analyticsSkill).toContain('ARR is reported in cents');
     expect(analyticsSkill).not.toContain(`memory_${'capture'}`);

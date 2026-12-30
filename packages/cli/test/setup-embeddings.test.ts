@@ -55,6 +55,7 @@ function managedDaemon(
 ) {
   return {
     baseUrl,
+    pid: 1234,
     stdoutLog: logs.stdoutLog ?? '/tmp/ktx-daemon.stdout.log',
     stderrLog: logs.stderrLog ?? '/tmp/ktx-daemon.stderr.log',
   };
@@ -388,7 +389,11 @@ describe('setup embeddings step', () => {
       {
         env: {},
         ensureLocalEmbeddings: vi.fn(async () => {
-          throw new ManagedPythonDaemonStartError('fetch failed: connect ECONNREFUSED 127.0.0.1:61234', stderrLog);
+          throw new ManagedPythonDaemonStartError(
+            'fetch failed: connect ECONNREFUSED 127.0.0.1:61234',
+            stderrLog,
+            'readiness-timeout',
+          );
         }),
       },
     );

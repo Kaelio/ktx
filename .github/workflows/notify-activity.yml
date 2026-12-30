@@ -1,0 +1,53 @@
+name: Notify repository activity
+
+# Maintainers subscribe to the standing draft PR from the activity-feed branch;
+# this workflow updates one comment there. It runs with write access on events
+# anyone can cause: never check out code here, and write only the event name and
+# number, never titles, bodies or branch names.
+on:
+  issues:
+    types: [opened, edited, closed, reopened]
+  issue_comment:
+    types: [created, edited]
+  workflow_run:
+    workflows: [Pull request activity]
+    types: [requested]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  notify:
+    name: Notify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: |
+      github.event.sender.type != 'Bot' &&
+      github.event.sender.login != 'codecov-commenter' &&
+      github.event.sender.login != 'andreybavt'
+    # One run at a time and one waiting: a burst of events becomes one follow-up.
+    # On the job, not the workflow, so skipped events can't replace a waiting one.
+    concurrency:
+      group: notify-activity
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EVENT: ${{ github.event.workflow_run.event || github.event_name }}
+      ACTION: ${{ github.event.action }}
+      NUMBER: ${{ github.event.issue.number }}
+    steps:
+      - name: Update the activity comment
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          body="Latest activity: $EVENT $ACTION $NUMBER ($(date -u +%FT%TZ))"
+          pr=$(gh api "$repo/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:activity-feed" --jq '.[0].number // empty')
+          test -n "$pr" || { echo "::error::No open PR from the activity-feed branch"; exit 1; }
+          comment=$(gh api "$repo/issues/$pr/comments?per_page=100" \
+            --jq 'map(select(.user.login == "github-actions[bot]" and (.body | startswith("Latest activity:"))))[0].id // empty')
+          if [ -n "$comment" ]; then
+            gh api -X PATCH "$repo/issues/comments/$comment" -f body="$body" --silent
+          else
+            gh api "$repo/issues/$pr/comments" -f body="$body" --silent
+          fi
+      - name: Hold the slot so a burst of events makes at most 6 updates an hour
+        run: sleep 600

@@ -6,6 +6,7 @@ import { getLocalStageOnlyIngestStatus, type LocalIngestRunRecord, runLocalStage
 import type { SourceAdapter } from '../../context/ingest/types.js';
 import { createLocalKtxLlmRuntimeFromConfig } from '../../context/llm/local-config.js';
 import { KtxScanEmbeddingPortAdapter } from '../../context/llm/embedding-port.js';
+import { resolveKtxConfigReference } from '../core/config-reference.js';
 import type { KtxProjectLlmConfig, KtxScanEnrichmentConfig } from '../project/config.js';
 import type { KtxLocalProject } from '../../context/project/project.js';
 import { ktxLocalStateDbPath } from '../project/local-state-db.js';
@@ -251,7 +252,8 @@ function createLocalScanEnrichmentStateStore(options: RunLocalScanOptions): Sqli
 
 function localScanLlmIdentity(llmConfig: KtxProjectLlmConfig): KtxScanLlmIdentity {
   return {
-    model: llmConfig.models.default ?? null,
+    // The role that writes descriptions and proposes relationships.
+    model: resolveKtxConfigReference(llmConfig.models.candidateExtraction ?? llmConfig.models.default, process.env) ?? null,
     baseUrlConfigured: Boolean(llmConfig.provider.gateway?.base_url),
   };
 }
@@ -547,7 +549,10 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
           priorDescriptionUpdates
             ? Promise.resolve(priorDescriptionUpdates)
             : loadOnDiskDescriptionUpdates(options.project, options.connectionId, enrichedSnapshot),
-        llmIdentity: localScanLlmIdentity(options.project.config.llm),
+        // Without this, output made before the LLM was in use would be replayed once it is.
+        ...(enrichmentProviders && options.project.config.scan.enrichment.mode === 'llm'
+          ? { llmIdentity: localScanLlmIdentity(options.project.config.llm) }
+          : {}),
         embeddingIdentity: localScanEmbeddingIdentity(options.project.config.scan.enrichment),
         relationshipSettings: options.project.config.scan.relationships,
         now: options.now,

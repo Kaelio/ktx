@@ -509,10 +509,9 @@ th {
 }
 
 /* Section folder trigger - uppercase tracked label
-   Fumadocs 15 section wrappers are bare <div data-state> (no class, no id);
-   content panels and other Radix collapsibles always carry a class attribute,
-   so :not([class]) tightly scopes these rules to section triggers only. */
-#nd-sidebar div[data-state]:not([class]) > button[data-state] {
+   Fumadocs section wrappers are the only collapsible roots without a class,
+   so :not([class]) scopes these rules to section triggers. */
+#nd-sidebar div:not([class]) > button[aria-expanded] {
   font-family: var(--font-display), var(--font-sans), sans-serif !important;
   font-size: 11px !important;
   font-weight: 600 !important;
@@ -532,31 +531,31 @@ th {
   transition: color 0.15s ease;
 }
 
-#nd-sidebar div[data-state]:not([class]) > button[data-state]:hover {
+#nd-sidebar div:not([class]) > button[aria-expanded]:hover {
   color: var(--color-fd-foreground) !important;
 }
 
-#nd-sidebar div[data-state]:not([class]) > button[data-state]:focus-visible {
+#nd-sidebar div:not([class]) > button[aria-expanded]:focus-visible {
   outline: 2px solid var(--color-fd-primary);
   outline-offset: 2px;
   border-radius: 4px;
 }
 
 /* Remove top border from the first section in the sidebar */
-#nd-sidebar div[data-state]:not([class]):first-child > button[data-state] {
+#nd-sidebar div:not([class]):first-child > button[aria-expanded] {
   border-top: none;
   margin-top: 0 !important;
   padding-top: 4px !important;
 }
 
 /* Chevron rotation on toggle */
-#nd-sidebar div[data-state]:not([class]) > button[data-state] svg {
+#nd-sidebar div:not([class]) > button[aria-expanded] svg {
   transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
   opacity: 0.7;
 }
 
 /* Hide the vertical indicator lines in sidebar sections */
-#nd-sidebar div[data-state]::before,
+#nd-sidebar div:not([class]) > div::before,
 #nd-sidebar a[data-active]::before {
   content: none !important;
   display: none !important;
@@ -1187,7 +1186,7 @@ body::after {
   .ktx-code-minimal-copy {
     transition: none;
   }
-  #nd-sidebar div[data-state]:not([class]) > button[data-state] svg {
+  #nd-sidebar div:not([class]) > button[aria-expanded] svg {
     transition: none;
   }
 }

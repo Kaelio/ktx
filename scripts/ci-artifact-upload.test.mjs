@@ -31,7 +31,7 @@ describe('ktx CI artifact upload contract', () => {
       workflow,
       /name: Build and verify package artifacts\s+run: pnpm run artifacts:check\s+- name: Upload package artifacts/s,
     );
-    assert.match(workflow, /uses: actions\/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a/);
+    assert.match(workflow, /uses: actions\/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9/);
     assert.match(workflow, /name: ktx-package-artifacts-\$\{\{ github\.sha \}\}/);
     assert.match(workflow, /dist\/artifacts\/manifest\.json/);
     assert.match(workflow, /dist\/artifacts\/npm\/\*\.tgz/);

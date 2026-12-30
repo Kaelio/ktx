@@ -1,5 +1,6 @@
 import { getDialectForDriver, type KtxDialect } from '../connections/dialects.js';
 import type { KtxFileStorePort } from '../../context/core/file-store.js';
+import { loadTableDescriptions, type TableDescriptions } from '../sl/table-descriptions.js';
 import type {
   KtxConnectionDriver,
   KtxSchemaColumn,
@@ -15,7 +16,7 @@ export interface WarehouseCatalogServiceDeps {
 }
 
 interface WarehouseColumnDetail extends KtxSchemaColumn {
-  descriptions: Record<string, string>;
+  description: string | null;
   rowCount: number | null;
   nullCount: number | null;
   distinctCount: number | null;
@@ -85,12 +86,8 @@ interface ConnectionCatalog {
   driver: CatalogDriver;
   tables: KtxSchemaTable[];
   profile: RelationshipProfileArtifact | null;
+  descriptions: TableDescriptions;
 }
-
-type TableWithDescriptions = KtxSchemaTable & {
-  descriptions?: Record<string, string>;
-  columns: Array<KtxSchemaColumn & { descriptions?: Record<string, string> }>;
-};
 
 function normalize(value: string | null | undefined): string {
   return (value ?? '').toLowerCase();
@@ -102,14 +99,6 @@ function refsEqual(left: KtxTableRef, right: KtxTableRef): boolean {
     normalize(left.db) === normalize(right.db) &&
     normalize(left.name) === normalize(right.name)
   );
-}
-
-function refKey(ref: KtxTableRef): string {
-  return [ref.catalog, ref.db, ref.name].map((part) => normalize(part)).join('.');
-}
-
-function columnKey(ref: KtxTableRef, column: string): string {
-  return `${refKey(ref)}.${normalize(column)}`;
 }
 
 function readJson<T>(content: string): T {
@@ -177,11 +166,11 @@ function bestCandidates(tables: KtxSchemaTable[], display: string, limit = 5): K
     .map(({ table }) => ({ catalog: table.catalog, db: table.db, name: table.name }));
 }
 
-function firstDescription(descriptions: Record<string, string> | undefined): string | null {
-  return Object.values(descriptions ?? {}).find((value) => value.trim().length > 0) ?? null;
-}
-
-function matchedOnTable(table: TableWithDescriptions, query: string): RawSchemaHit['matchedOn'] | null {
+function matchedOnTable(
+  table: KtxSchemaTable,
+  description: string | null,
+  query: string,
+): RawSchemaHit['matchedOn'] | null {
   const q = normalize(query);
   if (!q) {
     return null;
@@ -195,14 +184,15 @@ function matchedOnTable(table: TableWithDescriptions, query: string): RawSchemaH
   if (normalize(table.comment).includes(q)) {
     return 'comment';
   }
-  if (normalize(firstDescription(table.descriptions)).includes(q)) {
+  if (normalize(description).includes(q)) {
     return 'description';
   }
   return null;
 }
 
 function matchedOnColumn(
-  column: KtxSchemaColumn & { descriptions?: Record<string, string> },
+  column: KtxSchemaColumn,
+  description: string | null,
   query: string,
 ): 'name' | 'comment' | 'description' | null {
   const q = normalize(query);
@@ -215,7 +205,7 @@ function matchedOnColumn(
   if (normalize(column.comment).includes(q)) {
     return 'comment';
   }
-  if (normalize(firstDescription(column.descriptions)).includes(q)) {
+  if (normalize(description).includes(q)) {
     return 'description';
   }
   return null;
@@ -244,14 +234,14 @@ export class WarehouseCatalogService {
     if (!catalog) {
       return null;
     }
-    const table = catalog.tables.find((candidate) => refsEqual(candidate, ref)) as TableWithDescriptions | undefined;
+    const table = catalog.tables.find((candidate) => refsEqual(candidate, ref));
     if (!table) {
       return null;
     }
     const dialect = getDialectForDriver(catalog.driver);
     const profileTables = catalog.profile?.tables ?? [];
     const profileTable = profileTables.find((candidate) => candidate.table && refsEqual(candidate.table, table));
-    const profileColumns = catalog.profile?.columns ?? {};
+    const profileColumns = Object.values(catalog.profile?.columns ?? {});
 
     return {
       connectionId: ref.connectionId,
@@ -261,20 +251,18 @@ export class WarehouseCatalogService {
       display: formatDisplay(dialect, table),
       kind: table.kind,
       comment: table.comment,
-      description: firstDescription(table.descriptions),
+      description: catalog.descriptions.table(table),
       rowCount: profileTable?.rowCount ?? table.estimatedRows ?? null,
-      columns: table.columns.map((rawColumn) => {
-        const column = rawColumn as KtxSchemaColumn & { descriptions?: Record<string, string> };
-        const profileColumn =
-          profileColumns[columnKey(table, column.name)] ??
-          Object.entries(profileColumns).find(
-            ([key, value]) =>
-              normalize(key) === `${normalize(table.name)}.${normalize(column.name)}` ||
-              (value.table && refsEqual(value.table, table) && normalize(value.column) === normalize(column.name)),
-          )?.[1];
+      columns: table.columns.map((column) => {
+        const profileColumn = profileColumns.find(
+          (profiled) =>
+            profiled.table &&
+            refsEqual(profiled.table, table) &&
+            normalize(profiled.column) === normalize(column.name),
+        );
         return {
           ...column,
-          descriptions: column.descriptions ?? {},
+          description: catalog.descriptions.column(table, column.name),
           rowCount: profileColumn?.rowCount ?? null,
           nullCount: profileColumn?.nullCount ?? null,
           distinctCount: profileColumn?.distinctCount ?? null,
@@ -356,8 +344,8 @@ export class WarehouseCatalogService {
     }
     const dialect = getDialectForDriver(catalog.driver);
     const hits: RawSchemaHit[] = [];
-    for (const table of catalog.tables as TableWithDescriptions[]) {
-      const tableMatch = matchedOnTable(table, query);
+    for (const table of catalog.tables) {
+      const tableMatch = matchedOnTable(table, catalog.descriptions.table(table), query);
       if (tableMatch) {
         hits.push({
           kind: 'table',
@@ -368,7 +356,7 @@ export class WarehouseCatalogService {
         });
       }
       for (const column of table.columns) {
-        const columnMatch = matchedOnColumn(column, query);
+        const columnMatch = matchedOnColumn(column, catalog.descriptions.column(table, column.name), query);
         if (!columnMatch) {
           continue;
         }
@@ -381,7 +369,9 @@ export class WarehouseCatalogService {
         });
       }
     }
-    return hits.slice(0, Math.max(0, limit));
+    const byName = hits.filter((hit) => hit.matchedOn === 'name');
+    const byOther = hits.filter((hit) => hit.matchedOn !== 'name');
+    return [...byName, ...byOther].slice(0, Math.max(0, limit));
   }
 
   private loadCatalog(connectionId: string): Promise<ConnectionCatalog | null> {
@@ -426,6 +416,7 @@ export class WarehouseCatalogService {
       driver: connection.driver ?? profile?.driver ?? 'postgres',
       tables,
       profile,
+      descriptions: await loadTableDescriptions(this.deps.fileStore, connectionId),
     };
   }
 }

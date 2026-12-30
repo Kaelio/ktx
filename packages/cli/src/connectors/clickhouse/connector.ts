@@ -1,9 +1,10 @@
-import { createClient } from '@clickhouse/client';
+import { ClickHouseError, createClient } from '@clickhouse/client';
 import { getSqlDialectForDriver } from '../../context/connections/dialects.js';
 import { resolveQueryDeadlineMs, queryDeadlineExceededError } from '../../context/connections/query-deadline.js';
 import { assertReadOnlySql, limitSqlForExecution } from '../../context/connections/read-only-sql.js';
 import { connectorTestFailure, createKtxConnectorCapabilities, type KtxConnectorTestResult, type KtxColumnSampleInput, type KtxColumnSampleResult, type KtxColumnStatsInput, type KtxColumnStatsResult, type KtxQueryResult, type KtxReadOnlyQueryInput, type KtxScanConnector, type KtxScanContext, type KtxScanInput, type KtxSchemaColumn, type KtxSchemaSnapshot, type KtxSchemaTable, type KtxTableRef, type KtxTableSampleInput, type KtxTableListEntry, type KtxTableSampleResult } from '../../context/scan/types.js';
 import { scopedTableNames } from '../../context/scan/table-ref.js';
+import { KtxQueryError } from '../../errors.js';
 import { resolveStringReference } from '../shared/string-reference.js';
 import { Agent as HttpsAgent } from 'node:https';
 
@@ -158,6 +159,12 @@ function isClickHouseTimeoutError(error: unknown): boolean {
   }
   const message = (error as { message?: unknown }).message;
   return typeof message === 'string' && (/\bCode:\s*159\b/.test(message) || message.includes('TIMEOUT_EXCEEDED'));
+}
+
+// Error code 164 also covers writes and attempts to change `readonly` itself,
+// which readonly = 2 refuses too.
+function isClickHouseSettingRefusedError(error: unknown): boolean {
+  return error instanceof Error && /Cannot modify '(?!readonly')\w+' setting in readonly mode/.test(error.message);
 }
 
 function parseClickHouseUrl(url: string): Partial<KtxClickHouseConnectionConfig> {
@@ -624,34 +631,47 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
   }
 
   private async queryEachRow<T>(sql: string, params?: Record<string, unknown>): Promise<T[]> {
-    const client = await this.clientForQuery();
-    const resultSet = await client.query({
-      query: assertReadOnlySql(sql),
-      format: 'JSONEachRow',
-      ...(params ? { query_params: params } : {}),
-    });
-    return (await resultSet.json()) as T[];
+    return (await this.queryJson(sql, 'JSONEachRow', params)) as T[];
   }
 
   private async query(sql: string, params?: Record<string, unknown>): Promise<Omit<KtxQueryResult, 'rowCount'>> {
+    const response = (await this.queryJson(sql, 'JSONCompact', params)) as ClickHouseCompactResponse;
+    const meta = response.meta ?? [];
+    return {
+      headers: meta.map((field) => field.name),
+      headerTypes: meta.map((field) => field.type),
+      rows: response.data ?? [],
+      totalRows: response.rows ?? response.data?.length ?? 0,
+    };
+  }
+
+  private async queryJson(
+    sql: string,
+    format: 'JSONEachRow' | 'JSONCompact',
+    params?: Record<string, unknown>,
+  ): Promise<unknown> {
     const client = await this.clientForQuery();
     try {
       const resultSet = await client.query({
         query: assertReadOnlySql(sql),
-        format: 'JSONCompact',
+        format,
         ...(params ? { query_params: params } : {}),
       });
-      const response = (await resultSet.json()) as ClickHouseCompactResponse;
-      const meta = response.meta ?? [];
-      return {
-        headers: meta.map((field) => field.name),
-        headerTypes: meta.map((field) => field.type),
-        rows: response.data ?? [],
-        totalRows: response.rows ?? response.data?.length ?? 0,
-      };
+      return await resultSet.json();
     } catch (error) {
       if (isClickHouseTimeoutError(error)) {
         throw queryDeadlineExceededError(this.deadlineMs, { cause: error });
+      }
+      if (isClickHouseSettingRefusedError(error)) {
+        throw new KtxQueryError(
+          `ClickHouse user "${this.clientConfig.username}" has readonly = 1, which refuses the query settings ktx needs. ` +
+            'Set readonly = 2 for this user: it still blocks writes, but allows settings.',
+          { cause: error },
+        );
+      }
+      // The server returned this error; a dropped connection is a plain Error.
+      if (error instanceof ClickHouseError) {
+        throw new KtxQueryError(error.message, { cause: error });
       }
       throw error;
     }

@@ -12,6 +12,7 @@ import {
 } from '../../../src/context/scan/local-enrichment-artifacts.js';
 import { runLocalScanEnrichment, type KtxLocalScanEnrichmentResult } from '../../../src/context/scan/local-enrichment.js';
 import { SqliteLocalScanEnrichmentStateStore } from '../../../src/context/scan/sqlite-local-enrichment-state-store.js';
+import { tableRefKey } from '../../../src/context/scan/table-ref.js';
 import { createKtxConnectorCapabilities, type KtxScanConnector, type KtxSchemaSnapshot } from '../../../src/context/scan/types.js';
 
 const PROGRESS_PATH = 'raw-sources/warehouse/live-database/enrichment-progress/descriptions.json';
@@ -255,7 +256,7 @@ describe('descriptions stage incremental persistence + resume', () => {
       descriptionUpdates: [
         { table: { catalog: null, db: 'sales', name: 'customers' }, tableDescription: 'desc', columnDescriptions: {} },
       ],
-      onlyChangedTableNames: new Set(['customers']),
+      onlyChangedTables: new Set([tableRefKey({ catalog: null, db: 'sales', name: 'customers' })]),
     });
 
     expect(flushed.manifestShards).toHaveLength(1);

@@ -85,6 +85,9 @@ function fakePoolFactory(): KtxMysqlPoolFactory {
         [{ name: 'column_name' }, { name: 'estimated_cardinality' }],
       );
     }
+    if (sql === 'SELECT VERSION() AS version') {
+      return mysqlResult([{ version: '8.4.7' }], [{ name: 'version' }]);
+    }
     if (/^\s*SET SESSION max_execution_time/i.test(sql)) {
       return mysqlResult([], []);
     }
@@ -176,6 +179,9 @@ function multiSchemaMysqlPoolFactory(
       expect(params).toEqual(['analytics', 'mart']);
       return mysqlResult([], []);
     }
+    if (sql === 'SELECT VERSION() AS version') {
+      return mysqlResult([{ version: '8.4.7' }], [{ name: 'version' }]);
+    }
     if (/^\s*SET SESSION max_execution_time/i.test(sql)) {
       return mysqlResult([], []);
     }
@@ -227,6 +233,24 @@ describe('KtxMysqlScanConnector', () => {
       password: 'secret', // pragma: allowlist secret
       ssl: { rejectUnauthorized: false },
     });
+  });
+
+  it('keeps BIGINT values beyond 2^53 exact instead of rounding them', () => {
+    expect(
+      mysqlConnectionPoolConfigFromConfig({
+        connectionId: 'warehouse',
+        connection: { driver: 'mysql', host: 'db.example.test', database: 'analytics', username: 'reader' },
+      }),
+    ).toMatchObject({ supportBigNumbers: true, bigNumberStrings: false });
+  });
+
+  it('returns date and time values as text instead of shifting them to the local time zone', () => {
+    expect(
+      mysqlConnectionPoolConfigFromConfig({
+        connectionId: 'warehouse',
+        connection: { driver: 'mysql', host: 'db.example.test', database: 'analytics', username: 'reader' },
+      }),
+    ).toMatchObject({ dateStrings: true });
   });
 
   it('defaults and validates MySQL maxConnections', () => {
@@ -604,19 +628,32 @@ describe('KtxMysqlScanConnector', () => {
     });
   });
 
-  it('sets session max_execution_time to the resolved deadline and maps errno 3024 to KtxQueryError', async () => {
-    const issued: Array<{ sql: string; params?: unknown }> = [];
-    const timeoutError = Object.assign(new Error('Query execution was interrupted, maximum statement execution time exceeded'), {
+  it.each([
+    {
+      server: 'MySQL',
+      version: '8.4.7',
       errno: 3024,
-      code: 'ER_QUERY_TIMEOUT',
-    });
+      deadline: { sql: 'SET SESSION max_execution_time = ?', params: [5_000] },
+    },
+    {
+      server: 'MariaDB',
+      version: '11.4.9-MariaDB-ubu2404',
+      errno: 1969,
+      deadline: { sql: 'SET SESSION max_statement_time = ?', params: [5] },
+    },
+  ])('applies the resolved deadline on $server and maps errno $errno to KtxQueryError', async ({ version, errno, deadline }) => {
+    const issued: Array<{ sql: string; params?: unknown }> = [];
+    const timeoutError = Object.assign(new Error('Query execution was interrupted'), { errno });
     const poolFactory: KtxMysqlPoolFactory = {
       createPool: vi.fn(() => ({
         getConnection: vi.fn(async () => ({
           query: vi.fn(async (sql: string, params?: unknown) => {
             issued.push({ sql, params });
-            if (/^\s*SET SESSION max_execution_time/i.test(sql)) {
-              return [[], []] as [RowDataPacket[], FieldPacket[]];
+            if (sql === 'SELECT VERSION() AS version') {
+              return mysqlResult([{ version }], [{ name: 'version' }]);
+            }
+            if (sql.startsWith('SET SESSION')) {
+              return mysqlResult([], []);
             }
             throw timeoutError;
           }),
@@ -644,6 +681,42 @@ describe('KtxMysqlScanConnector', () => {
     );
     await expect(execution).rejects.toBeInstanceOf(KtxQueryError);
     await expect(execution).rejects.toThrow('query exceeded 5s');
-    expect(issued[0]).toEqual({ sql: 'SET SESSION max_execution_time = ?', params: [5_000] });
+    expect(issued.filter(({ sql }) => sql.startsWith('SET SESSION'))).toEqual([deadline]);
+  });
+
+  it.each([
+    { reason: 'a query the server rejects', fields: { errno: 1267, sqlState: 'HY000' }, rejected: true },
+    { reason: 'a server shutdown', fields: { errno: 1053, sqlState: '08S01' }, rejected: false },
+    { reason: 'a lost connection', fields: { code: 'PROTOCOL_CONNECTION_LOST' }, rejected: false },
+  ])('reports $reason as KtxQueryError: $rejected', async ({ fields, rejected }) => {
+    const driverError = Object.assign(new Error('driver message'), fields);
+    const connector = new KtxMysqlScanConnector({
+      connectionId: 'warehouse',
+      connection: { driver: 'mysql', host: 'db.example.test', database: 'analytics', username: 'reader' },
+      poolFactory: {
+        createPool: () => ({
+          getConnection: async () => ({
+            query: async (sql: string) => {
+              if (sql === 'SELECT VERSION() AS version') {
+                return mysqlResult([{ version: '8.4.7' }], [{ name: 'version' }]);
+              }
+              if (sql.startsWith('SET SESSION')) {
+                return mysqlResult([], []);
+              }
+              throw driverError;
+            },
+            release: () => undefined,
+          }),
+          end: async () => undefined,
+        }),
+      },
+    });
+
+    const error = await connector
+      .executeReadOnly({ connectionId: 'warehouse', sql: 'select 1' }, { runId: 'scan-run-1' })
+      .catch((caught: unknown) => caught);
+
+    expect(error instanceof KtxQueryError).toBe(rejected);
+    expect(error).toMatchObject({ message: 'driver message' });
   });
 });

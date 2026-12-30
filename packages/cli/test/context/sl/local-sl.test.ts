@@ -186,6 +186,36 @@ describe('local semantic-layer helpers', () => {
     });
   });
 
+  it('keeps every source readable when a manifest table has no columns', async () => {
+    await project.fileStore.writeFile(
+      'semantic-layer/shop/_schema/main.yaml',
+      `tables:
+  orders:
+    table: orders
+    columns:
+      - { name: id, type: number }
+  empty_table:
+    table: empty_table
+    columns: []
+`,
+      'ktx',
+      'ktx@example.com',
+      'Add manifest',
+    );
+    await project.fileStore.writeFile(
+      'semantic-layer/shop/empty_table.yaml',
+      'name: empty_table\ndescriptions:\n  user: Placeholder table\n',
+      'ktx',
+      'ktx@example.com',
+      'Describe the empty table',
+    );
+
+    await expect(listLocalSlSources(project, { connectionId: 'shop' })).resolves.toEqual([
+      expect.objectContaining({ name: 'empty_table', columnCount: 0, description: 'Placeholder table' }),
+      expect.objectContaining({ name: 'orders', columnCount: 1 }),
+    ]);
+  });
+
   it('validates table-backed sources against matching physical manifests when project context is provided', async () => {
     await project.fileStore.writeFile(
       'semantic-layer/postgres-warehouse/_schema/orbit_analytics.yaml',
@@ -217,6 +247,39 @@ describe('local semantic-layer helpers', () => {
     expect(result.valid).toBe(false);
     expect(result.errors.join('\n')).toContain('arr_cents');
     expect(result.errors.join('\n')).toContain('absent from physical table');
+  });
+
+  it('validates expressions on a dotted physical column with the quoting of the connection', async () => {
+    project.config.connections.warehouse = { driver: 'mysql' };
+    await project.fileStore.writeFile(
+      'semantic-layer/warehouse/_schema/public.yaml',
+      `tables:
+  sales:
+    table: public.sales
+    columns:
+      - { name: id, type: number }
+      - { name: net.amount, type: number }
+`,
+      'ktx',
+      'ktx@example.com',
+      'Add warehouse manifest',
+    );
+    const source = (column: string) =>
+      ['name: sales_checked', 'table: public.sales', 'grain: [id]', 'columns:', '  - { name: id, type: number }', column].join(
+        '\n',
+      );
+
+    await expect(
+      validateLocalSlSource(source("  - { name: net_amount, type: number, expr: '`net.amount`' }"), {
+        project,
+        connectionId: 'warehouse',
+      }),
+    ).resolves.toMatchObject({ valid: true, errors: [] });
+    const withoutExpr = await validateLocalSlSource(source('  - { name: net_amount, type: number }'), {
+      project,
+      connectionId: 'warehouse',
+    });
+    expect(withoutExpr.errors.join('\n')).toContain('net_amount (expr: `net.amount`)');
   });
 
   it('lists and reads manifest-backed scan sources as queryable sources', async () => {
@@ -600,6 +663,40 @@ describe('local semantic-layer helpers', () => {
         dictionaryMatches: [{ column: 'status', values: ['refunded'] }],
       }),
     ]);
+  });
+
+  it('keeps a column with many matching values from hiding other sources', async () => {
+    await seedSlSourceFile(project, { connectionId: 'warehouse', sourceName: 'orders', yaml: ORDERS_YAML });
+    await seedSlSourceFile(project, {
+      connectionId: 'warehouse',
+      sourceName: 'stores',
+      yaml: ORDERS_YAML.replaceAll('orders', 'stores'),
+    });
+    const column = (name: string, columnName: string, distinctValues: string[]) => ({
+      table: { catalog: null, db: 'public', name },
+      column: columnName,
+      normalizedType: 'text',
+      distinctCount: distinctValues.length,
+      distinctValues,
+    });
+    await project.fileStore.writeFile(
+      'raw-sources/warehouse/live-database/sync-1/enrichment/relationship-profile.json',
+      JSON.stringify({
+        connectionId: 'warehouse',
+        columns: {
+          'orders.city': column('orders', 'city', Array.from({ length: 150 }, (_, index) => `Zone ${index}`)),
+          'stores.area': column('stores', 'area', ['Zone reserved for wholesale partners']),
+        },
+      }),
+      'ktx',
+      'ktx@example.com',
+      'Seed dictionary profile',
+    );
+
+    const results = await searchLocalSlSources(project, { connectionId: 'warehouse', query: 'zone', limit: 5 });
+
+    expect(results.map((result) => result.name).sort()).toEqual(['orders', 'stores']);
+    expect(results.find((result) => result.name === 'orders')?.dictionaryMatches?.[0]?.values).toHaveLength(5);
   });
 
   it('adds the token lane alongside lexical matches for normalized query terms', async () => {

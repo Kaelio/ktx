@@ -400,6 +400,16 @@ export async function copyRuntimeWheelAssets(layout, pythonArtifacts) {
   return { assetDir, wheelPath, manifestPath };
 }
 
+// On Windows a process that outlives its killed parent keeps the directory locked.
+// Warn instead of throwing, so the check's own error stays visible.
+async function removeTempDir(path) {
+  try {
+    await rm(path, { recursive: true, force: true, maxRetries: 4, retryDelay: 500 });
+  } catch (error) {
+    process.stderr.write(`Could not remove ${path}: ${error.message}\n`);
+  }
+}
+
 function runCommand(command, args, options = {}) {
   const cwd = options.cwd ?? process.cwd();
   process.stdout.write(`$ ${command} ${args.join(' ')}\n`);
@@ -477,6 +487,8 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url);
+// Covers the first managed runtime install, which downloads Python packages.
+const COMMAND_TIMEOUT_MS = 300_000;
 
 function pnpmCommand(args) {
   if (process.platform === 'win32') {
@@ -491,14 +503,14 @@ async function run(command, args, options = {}) {
     const result = await execFileAsync(command, args, {
       cwd: options.cwd,
       encoding: 'utf8',
-      timeout: 30_000,
+      timeout: COMMAND_TIMEOUT_MS,
     });
     return { code: 0, stdout: result.stdout, stderr: result.stderr };
   } catch (error) {
     return {
       code: typeof error.code === 'number' ? error.code : 1,
       stdout: error.stdout ?? '',
-      stderr: error.stderr ?? error.message,
+      stderr: (error.stderr ?? error.message) + (error.killed ? '\\nTimed out after ' + COMMAND_TIMEOUT_MS + ' ms' : ''),
     };
   }
 }
@@ -569,20 +581,7 @@ function requireIncludes(values, expected, label) {
   assert.ok(values.includes(expected), label + ' did not include ' + expected + ': ' + values.join(', '));
 }
 
-async function rmWithRetry(path) {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await rm(path, { recursive: true, force: true });
-      return;
-    } catch (error) {
-      const code = typeof error?.code === 'string' ? error.code : '';
-      if (attempt >= 4 || !['EBUSY', 'ENOTEMPTY', 'EPERM'].includes(code)) {
-        throw error;
-      }
-      await delay(500);
-    }
-  }
-}
+${removeTempDir}
 
 async function writeSqliteWarehouse(projectDir) {
   const database = new DatabaseSync(join(projectDir, 'warehouse.db'));
@@ -881,7 +880,7 @@ try {
   } else {
     process.env.KTX_RUNTIME_ROOT = previousRuntimeRoot;
   }
-  await rmWithRetry(root);
+  await removeTempDir(root);
 }
 `;
 }
@@ -896,6 +895,8 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
+// Covers the first managed runtime install, which downloads Python packages.
+const COMMAND_TIMEOUT_MS = 300_000;
 
 function pnpmCommand(args) {
   if (process.platform === 'win32') {
@@ -911,14 +912,14 @@ async function run(command, args, options = {}) {
       cwd: options.cwd,
       env: options.env ?? process.env,
       encoding: 'utf8',
-      timeout: 45_000,
+      timeout: COMMAND_TIMEOUT_MS,
     });
     return { code: 0, stdout: result.stdout, stderr: result.stderr };
   } catch (error) {
     return {
       code: typeof error.code === 'number' ? error.code : 1,
       stdout: error.stdout ?? '',
-      stderr: error.stderr ?? error.message,
+      stderr: (error.stderr ?? error.message) + (error.killed ? '\\nTimed out after ' + COMMAND_TIMEOUT_MS + ' ms' : ''),
     };
   }
 }
@@ -934,6 +935,8 @@ function requireSuccess(label, result) {
 function requireStdout(label, result, pattern) {
   assert.match(result.stdout, pattern, label + ' stdout did not match ' + pattern);
 }
+
+${removeTempDir}
 
 const root = await mkdtemp(join(tmpdir(), 'ktx-cli-smoke-'));
 try {
@@ -955,10 +958,10 @@ try {
   requireStdout('ktx status setup', doctor, /ktx status/);
   requireStdout('ktx status setup', doctor, /No project here yet\\./);
   requireStdout('ktx status setup', doctor, /ktx setup/);
-  requireStdout('ktx status setup', doctor, /Node 22\\+/);
+  requireStdout('ktx status setup', doctor, /Node 22\\.22\\+/);
   assert.equal(doctor.stderr, '', 'ktx status setup wrote unexpected stderr');
 } finally {
-  await rm(root, { recursive: true, force: true });
+  await removeTempDir(root);
 }
 `;
 }
@@ -1051,7 +1054,7 @@ async function verifyArtifacts(layout) {
   try {
     await verifyNpmArtifacts(layout, tmpRoot);
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await removeTempDir(tmpRoot);
   }
 }
 
@@ -1062,7 +1065,7 @@ async function verifyCliArtifacts(layout) {
   try {
     await verifyNpmCliArtifacts(layout, tmpRoot);
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await removeTempDir(tmpRoot);
   }
 }
 

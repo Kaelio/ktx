@@ -1,4 +1,5 @@
 import pLimit from 'p-limit';
+import { getKtxCliPackageInfo } from '../../cli-runtime.js';
 import type { KtxLlmRuntimePort } from '../../context/llm/runtime-port.js';
 import { getSqlDialectForDriver } from '../connections/dialects.js';
 import { buildDefaultKtxProjectConfig, type KtxScanRelationshipConfig } from '../project/config.js';
@@ -18,7 +19,8 @@ import {
 } from './enrichment-state.js';
 import { skippedKtxScanEnrichmentSummary } from './enrichment-summary.js';
 import type { KtxScanDescriptionResumeStore } from './local-enrichment-artifacts.js';
-import { tableRefKey } from './table-ref.js';
+import { foreignKeyTarget, groupForeignKeyColumns } from './foreign-keys.js';
+import { type KtxTableRefKey, tableRefKey } from './table-ref.js';
 import type {
   KtxEmbeddingUpdate,
   KtxEnrichedColumn,
@@ -45,7 +47,6 @@ import type {
   KtxScanRelationshipSummary,
   KtxScanWarning,
   KtxSchemaColumn,
-  KtxSchemaForeignKey,
   KtxSchemaSnapshot,
   KtxSchemaTable,
   KtxTableRef,
@@ -132,7 +133,7 @@ function tableId(table: KtxSchemaTable): string {
   return [table.catalog, table.db, table.name].filter((value): value is string => Boolean(value)).join('.');
 }
 
-function columnId(table: KtxSchemaTable, column: KtxSchemaColumn): string {
+export function columnId(table: KtxSchemaTable, column: KtxSchemaColumn): string {
   return `${tableId(table)}.${column.name}`;
 }
 
@@ -144,25 +145,21 @@ function tableRef(table: KtxSchemaTable): KtxTableRef {
   };
 }
 
-function endpoint(table: KtxEnrichedTable, column: KtxEnrichedColumn): KtxRelationshipEndpoint {
+function endpoint(table: KtxEnrichedTable, columnNames: readonly string[]): KtxRelationshipEndpoint | null {
+  const columns = columnNames.flatMap((name) => table.columns.find((column) => column.name === name) ?? []);
+  if (columns.length !== columnNames.length) {
+    return null;
+  }
   return {
     tableId: table.id,
-    columnIds: [column.id],
+    columnIds: columns.map((column) => column.id),
     table: table.ref,
-    columns: [column.name],
+    columns: columns.map((column) => column.name),
   };
 }
 
 function relationshipId(from: KtxRelationshipEndpoint, to: KtxRelationshipEndpoint): string {
   return `${from.tableId}:(${from.columnIds.join(',')})->${to.tableId}:(${to.columnIds.join(',')})`;
-}
-
-function targetMatchesForeignKey(table: KtxEnrichedTable, foreignKey: KtxSchemaForeignKey): boolean {
-  return (
-    table.ref.name === foreignKey.toTable &&
-    (foreignKey.toCatalog === null || table.ref.catalog === foreignKey.toCatalog) &&
-    (foreignKey.toDb === null || table.ref.db === foreignKey.toDb)
-  );
 }
 
 function assertConnectorDriverMatchesSnapshot(input: {
@@ -190,16 +187,15 @@ function formalRelationshipsFromSnapshot(
       continue;
     }
 
-    for (const foreignKey of sourceTableSnapshot.foreignKeys) {
-      const sourceColumn = sourceTable.columns.find((column) => column.name === foreignKey.fromColumn);
-      const targetTable = tables.find((table) => targetMatchesForeignKey(table, foreignKey));
-      const targetColumn = targetTable?.columns.find((column) => column.name === foreignKey.toColumn);
-      if (!sourceColumn || !targetTable || !targetColumn) {
+    for (const foreignKey of groupForeignKeyColumns(sourceTableSnapshot.foreignKeys)) {
+      const target = foreignKeyTarget(snapshot.tables, sourceTableSnapshot, foreignKey);
+      const targetTable = target && tableById.get(tableId(target));
+      const from = endpoint(sourceTable, foreignKey.fromColumns);
+      const to = targetTable ? endpoint(targetTable, foreignKey.toColumns) : null;
+      if (!from || !to) {
         continue;
       }
 
-      const from = endpoint(sourceTable, sourceColumn);
-      const to = endpoint(targetTable, targetColumn);
       relationships.push({
         id: relationshipId(from, to),
         source: 'formal',
@@ -399,7 +395,7 @@ async function generateDescriptions(input: {
     );
   }
 
-  const pendingChanged = new Set<string>();
+  const pendingChanged = new Set<KtxTableRefKey>();
   let sinceFlush = 0;
   let flushing = false;
   const flush = async (force: boolean): Promise<void> => {
@@ -410,7 +406,7 @@ async function generateDescriptions(input: {
       return;
     }
     flushing = true;
-    const changedTableNames = new Set(pendingChanged);
+    const changedTables = new Set(pendingChanged);
     pendingChanged.clear();
     sinceFlush = 0;
     try {
@@ -418,7 +414,7 @@ async function generateDescriptions(input: {
         inputHash: input.inputHash,
         snapshot: input.snapshot,
         descriptionUpdates: [...enrichedById.values()],
-        changedTableNames,
+        changedTables,
       });
     } finally {
       flushing = false;
@@ -483,7 +479,7 @@ async function generateDescriptions(input: {
         }
         if (isEnrichedDescriptionUpdate(update)) {
           enrichedById.set(tableRefKey(tableRef(table)), update);
-          pendingChanged.add(table.name);
+          pendingChanged.add(tableRefKey(tableRef(table)));
           sinceFlush += 1;
           await flush(false);
         }
@@ -491,7 +487,20 @@ async function generateDescriptions(input: {
     ),
   );
   await flush(true);
-  await input.progress?.update(1, `Generated descriptions for ${totalTables} tables`);
+  if (enrichedById.size === 0) {
+    const firstFailure = warningSink?.find(
+      (warning) => warning.code === 'enrichment_failed' || warning.code === 'enrichment_timeout',
+    );
+    throw new Error(
+      `no descriptions were generated for any of ${totalTables} tables.${firstFailure ? ` First failure: ${firstFailure.message}` : ''}`,
+    );
+  }
+  await input.progress?.update(
+    1,
+    enrichedById.size === totalTables
+      ? `Generated descriptions for ${totalTables} tables`
+      : `Generated descriptions for ${enrichedById.size} of ${totalTables} tables`,
+  );
   // Full set in snapshot order: recovered + freshly enriched, null for any still-failed.
   return input.snapshot.tables.map((table) => enrichedById.get(tableRefKey(tableRef(table))) ?? nullDescriptionUpdate(table));
 }
@@ -590,6 +599,8 @@ async function runEnrichmentStage<TOutput>(input: {
    * spec-20 per-table resume record.
    */
   forceRecompute?: boolean;
+  /** A completed row whose output fails this check is a miss, so an incomplete result is retried, not replayed. */
+  reusable?: (output: TOutput) => boolean;
   compute: () => Promise<TOutput>;
 }): Promise<TOutput> {
   if (!input.forceRecompute) {
@@ -598,7 +609,7 @@ async function runEnrichmentStage<TOutput>(input: {
       stage: input.stage,
       inputHash: input.inputHash,
     });
-    if (existing) {
+    if (existing && (input.reusable?.(existing.output) ?? true)) {
       input.resumedStages.push(input.stage);
       input.completedStages.push(input.stage);
       return existing.output;
@@ -676,7 +687,12 @@ export async function runLocalScanEnrichment(
     batchSize: null,
   };
   const descriptionsHash = computeKtxDescriptionsStageHash({ snapshot, llmIdentity });
-  const relationshipsHash = computeKtxRelationshipsStageHash({ snapshot, relationshipSettings, llmIdentity });
+  const relationshipsHash = computeKtxRelationshipsStageHash({
+    snapshot,
+    relationshipSettings,
+    llmIdentity,
+    cliVersion: getKtxCliPackageInfo().version,
+  });
   const warnings: KtxScanWarning[] = [];
   const selectedStages = input.stages;
   const runsStage = (stage: KtxScanEnrichmentStage): boolean =>
@@ -746,6 +762,7 @@ export async function runLocalScanEnrichment(
         inputHash: descriptionsHash,
         now,
         forceRecompute: forcesStage('descriptions'),
+        reusable: (output) => output.every(isEnrichedDescriptionUpdate),
         resumedStages: state.resumedStages,
         completedStages: state.completedStages,
         failedStages: state.failedStages,
@@ -857,6 +874,18 @@ export async function runLocalScanEnrichment(
       resumedStages: state.resumedStages,
       completedStages: state.completedStages,
       failedStages: state.failedStages,
+      // A run with a gap is retried. A spent budget is replayed until the budget, which is hashed, is raised.
+      reusable: ({ partial, llmRelationshipValidation, relationshipProfile, resolvedRelationships, warnings }) => {
+        const queryFailed =
+          relationshipProfile.warnings.length > 0 ||
+          warnings.some((warning) => warning.code === 'relationship_validation_failed') ||
+          resolvedRelationships.some(({ validation }) => validation.reasons.includes('validation_query_failed'));
+        return (
+          partial?.reason !== 'aborted' &&
+          llmRelationshipValidation !== 'failed' &&
+          !(relationshipProfile.sqlAvailable && queryFailed)
+        );
+      },
       compute: async () => {
         await relationshipProgress?.update(0, 'Detecting relationships');
         const detection = await discoverKtxRelationships({

@@ -114,10 +114,10 @@ describe('SqliteSlSourcesIndex', () => {
       { sourceName: 'invoices', searchText: 'invoices revenue paid', embedding: null },
     ]);
     await index.replaceDictionaryEntries('warehouse', [
-      { connectionId: 'warehouse', sourceName: 'orders', columnName: 'status', value: 'paid', cardinality: 1 },
+      { connectionId: 'warehouse', sourceName: 'orders', columnName: 'status', value: 'paid', cardinality: 1, complete: false },
     ]);
     await index.replaceDictionaryEntries('finance', [
-      { connectionId: 'finance', sourceName: 'invoices', columnName: 'status', value: 'paid', cardinality: 1 },
+      { connectionId: 'finance', sourceName: 'invoices', columnName: 'status', value: 'paid', cardinality: 1, complete: false },
     ]);
 
     await expect(index.clear('warehouse')).resolves.toBe(1);
@@ -162,15 +162,15 @@ describe('SqliteSlSourcesIndex', () => {
     const index = new SqliteSlSourcesIndex({ dbPath });
 
     await index.replaceDictionaryEntries('warehouse', [
-      { connectionId: 'warehouse', sourceName: 'orders', columnName: 'status', value: 'paid', cardinality: 3 },
-      { connectionId: 'warehouse', sourceName: 'orders', columnName: 'status', value: 'refunded', cardinality: 3 },
-      { connectionId: 'warehouse', sourceName: 'orders', columnName: 'channel', value: 'paid search', cardinality: 4 },
+      { connectionId: 'warehouse', sourceName: 'orders', columnName: 'status', value: 'paid', cardinality: 3, complete: false },
+      { connectionId: 'warehouse', sourceName: 'orders', columnName: 'status', value: 'refunded', cardinality: 3, complete: false },
+      { connectionId: 'warehouse', sourceName: 'orders', columnName: 'channel', value: 'paid search', cardinality: 4, complete: false },
       {
         connectionId: 'warehouse',
         sourceName: 'tickets',
         columnName: 'priority',
         value: 'paid support',
-        cardinality: 5,
+        cardinality: 5, complete: false,
       },
     ]);
 

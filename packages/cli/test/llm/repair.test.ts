@@ -14,6 +14,7 @@ describe('createKtxToolCallRepairHandler', () => {
 
     await expect(
       handler({
+        instructions: undefined,
         system: undefined,
         messages: [],
         toolCall: { type: 'tool-call', toolName: 'missing', toolCallId: 'tc_1', input: '{}' },
@@ -34,6 +35,7 @@ describe('createKtxToolCallRepairHandler', () => {
 
     await expect(
       handler({
+        instructions: undefined,
         system: undefined,
         messages: [],
         toolCall: {
@@ -65,6 +67,7 @@ describe('createKtxToolCallRepairHandler', () => {
 
     await expect(
       handler({
+        instructions: undefined,
         system: undefined,
         messages: [],
         toolCall: {
