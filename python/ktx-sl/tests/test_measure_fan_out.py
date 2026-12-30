@@ -104,16 +104,23 @@ def test_rejects_a_measure_next_to_one_that_repeats_its_rows(measure):
         _run(["orders.hw_orders", measure])
 
 
-def test_joins_a_source_that_has_one_row_per_key():
+@pytest.mark.parametrize(
+    "on",
+    [
+        "customer_id = customers.id",
+        "customer_id = customers.id and tenant = customers.tenant",
+    ],
+)
+def test_joins_a_source_that_has_one_row_per_key(on):
     sources = {
-        "customers": _source("customers", ["segment"]),
+        "customers": _source("customers", ["tenant"]),
         "scores": {
-            **_source("scores", ["customer_id", "score"]),
+            **_source("scores", ["customer_id", "tenant", "score"]),
             "grain": ["customer_id"],
             "joins": [
                 {
                     "to": "customers",
-                    "on": "customer_id = customers.id",
+                    "on": on,
                     "relationship": "many_to_one",
                 }
             ],

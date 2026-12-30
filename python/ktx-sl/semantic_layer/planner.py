@@ -1286,11 +1286,7 @@ class QueryPlanner:
                 )
 
     def _reject_measure_fan_out(self, measures: list[ResolvedMeasure]) -> None:
-        """Reject measures that would read a row again for each row of a joined source.
-
-        The sources that one measure joins repeat the rows of every measure in
-        the query, because all of them read the same join.
-        """
+        """Reject measures whose rows are repeated by a source that any measure joins."""
         joined = [
             (ref, m)
             for m in measures
@@ -1331,13 +1327,14 @@ class QueryPlanner:
         path = self.graph.find_path(source, joined)
         return bool(path) and any(
             edge.relationship == "one_to_many"
-            and not self._is_grain(edge.to_source, edge.to_key_columns)
+            and not self._identifies_row(edge.to_source, edge.to_key_columns)
             for edge in path.edges
         )
 
-    def _is_grain(self, source_name: str, columns: Sequence[str]) -> bool:
+    def _identifies_row(self, source_name: str, columns: Sequence[str]) -> bool:
         source = self.sources.get(self.graph.alias_map.get(source_name, source_name))
-        return bool(source) and set(columns) == {c.strip() for c in source.grain}
+        grain = {c.strip() for c in source.grain} if source else set()
+        return bool(grain) and grain <= set(columns)
 
     def _repeatable_aggregates(self, m: ResolvedMeasure) -> list[set[str]]:
         """The sources that each aggregate reads, leaving out those that ignore repeats."""
@@ -1388,7 +1385,7 @@ class QueryPlanner:
         def _edge_is_grain_safe(edge) -> bool:
             if edge.relationship == "one_to_one":
                 return True
-            return edge.relationship == "many_to_one" and self._is_grain(
+            return edge.relationship == "many_to_one" and self._identifies_row(
                 edge.from_source, edge.from_key_columns
             )
 
