@@ -246,6 +246,21 @@ Ingest writes joins like this one by itself when the IDs match only after
 removing punctuation or spaces, or ignoring case. It skips a rewrite that would
 turn two IDs of the target table into one.
 
+For the joins it finds or reads from foreign keys, ingest also records how many
+rows have no match, so agents can tell when an inner join would drop rows:
+
+```yaml
+joins:
+  - to: customers
+    on: orders.customer_id = customers.customer_id
+    relationship: many_to_one
+    unmatched_row_share: 0.15
+```
+
+Here 15% of the orders match no customer, because their `customer_id` is empty
+or isn't in `customers`. The number is as of the last scan that detected joins.
+**ktx** writes it to `_schema/` files; don't add it to your own joins.
+
 ### Tables with the same name in two schemas
 
 A scanned table becomes a source with the table's name. When two schemas both

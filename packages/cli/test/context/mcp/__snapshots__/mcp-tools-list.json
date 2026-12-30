@@ -277,7 +277,7 @@
   {
     "name": "sl_read_source",
     "title": "Semantic Layer Read Source",
-    "description": "Read a semantic-layer YAML source by connection id and source name. Example: sl_read_source({ connectionId: \"warehouse\", sourceName: \"orders\" }).",
+    "description": "Read a semantic-layer YAML source by connection id and source name. On a join, unmatched_row_share is the share of this source's rows that match no row in `to` as of the last scan: an inner join drops them. Example: sl_read_source({ connectionId: \"warehouse\", sourceName: \"orders\" }).",
     "inputSchema": {
       "type": "object",
       "properties": {

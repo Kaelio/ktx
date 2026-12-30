@@ -985,6 +985,7 @@ describe('local scan enrichment', () => {
     { reason: 'could not profile a table', failedQuery: /column_name/ },
     { reason: 'could not check a join', failedQuery: /child_values\.value/ },
     { reason: 'could not look for a composite key', failedQuery: /tuple_values/ },
+    { reason: 'could not count unmatched rows', failedQuery: /matched_rows/ },
   ])('does not replay a relationship stage that $reason', async ({ signal, llmError, failedQuery }) => {
     const executor = new InMemorySqliteExecutor();
     try {

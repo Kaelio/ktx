@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import YAML from 'yaml';
 import { initKtxProject, type KtxLocalProject } from '../../../src/context/project/project.js';
+import type { LiveDatabaseManifestShard } from '../../../src/context/ingest/adapters/live-database/manifest.js';
 import type { KtxLocalScanEnrichmentResult } from '../../../src/context/scan/local-enrichment.js';
 import {
   loadOnDiskDescriptionUpdates,
@@ -735,6 +736,67 @@ describe('writeLocalScanEnrichmentArtifacts', () => {
         }),
       ]),
     );
+  });
+
+  it('keeps measured unmatched row shares until the join is measured again', async () => {
+    const write = (relationshipUpdate?: KtxLocalScanEnrichmentResult['relationshipUpdate']) =>
+      writeLocalScanManifestShards({
+        project,
+        connectionId: 'warehouse',
+        syncId: 'sync-share',
+        driver: 'postgres',
+        snapshot,
+        dryRun: false,
+        relationshipUpdate,
+      });
+    const readShares = async () => {
+      const { content } = await project.fileStore.readFile('semantic-layer/warehouse/_schema/public.yaml');
+      const { tables } = YAML.parse(content) as LiveDatabaseManifestShard;
+      return [tables.orders, tables.customers].map((table) => table?.joins?.map((join) => join.unmatched_row_share));
+    };
+
+    const measured = (
+      source: 'formal' | 'manual',
+      unmatchedRowShare: { from: number | null; to: number | null },
+    ): KtxLocalScanEnrichmentResult['relationshipUpdate'] => ({
+      connectionId: 'warehouse',
+      accepted: [
+        {
+          id: 'orders->customers',
+          source,
+          from: {
+            tableId: 'public.orders',
+            columnIds: ['public.orders.customer_id'],
+            table: { catalog: null, db: 'public', name: 'orders' },
+            columns: ['customer_id'],
+          },
+          to: {
+            tableId: 'public.customers',
+            columnIds: ['public.customers.id'],
+            table: { catalog: null, db: 'public', name: 'customers' },
+            columns: ['id'],
+          },
+          relationshipType: 'many_to_one',
+          confidence: 1,
+          isPrimaryKeyReference: true,
+          unmatchedRowShare,
+        },
+      ],
+      rejected: [],
+      skipped: [],
+    });
+
+    for (const source of ['formal', 'manual'] as const) {
+      await write(measured(source, { from: 0.15, to: 0 }));
+      expect(await readShares()).toEqual([[0.15], [0]]);
+
+      await write();
+      expect(await readShares()).toEqual([[0.15], [0]]);
+
+      // The orders table is empty now, so its old share no longer holds.
+      await write(measured(source, { from: null, to: 1 }));
+      expect(await readShares()).toEqual([[undefined], [1]]);
+    }
   });
 
   it('writes manually applied relationship joins with manual source', async () => {

@@ -92,7 +92,7 @@ export function toResolvedWire(source: SemanticLayerSource): ResolvedSemanticLay
   const stripped = {
     ...source,
     columns: source.columns.map((column) => ({ ...column })),
-    joins: source.joins.map(({ source: _source, ...join }) => join),
+    joins: source.joins.map(({ source: _source, unmatched_row_share: _share, ...join }) => join),
   } as Record<string, unknown>;
   delete stripped.inherits_columns_from;
   delete stripped.usage;
@@ -1150,6 +1150,7 @@ interface ManifestJoinEntry {
   on: string;
   relationship: string;
   source?: string;
+  unmatched_row_share?: number;
 }
 
 export interface ManifestTableEntry {
@@ -1280,7 +1281,12 @@ export function projectManifestEntry(
     columns,
     joins: (entry.joins ?? [])
       .filter((j) => !joinsOnDottedColumn(j, name))
-      .map((j) => ({ to: j.to, on: j.on, relationship: j.relationship })),
+      .map((j) => ({
+        to: j.to,
+        on: j.on,
+        relationship: j.relationship,
+        ...(j.unmatched_row_share === undefined ? {} : { unmatched_row_share: j.unmatched_row_share }),
+      })),
     measures: [],
     ...(entry.tags?.dbt?.length ? { tags: entry.tags } : {}),
     ...(entry.freshness?.dbt ? { freshness: entry.freshness } : {}),
