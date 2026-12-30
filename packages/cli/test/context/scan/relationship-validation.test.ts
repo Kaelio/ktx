@@ -712,14 +712,19 @@ describe('relationship validation', () => {
     });
   });
 
-  async function validateOrders(input: { parent: string; missingCustomers: number; ordersPerMissing: number }) {
+  async function validateOrders(input: {
+    parent: string;
+    missingCustomers: number;
+    ordersPerMissing: number;
+    matchedOrders?: number;
+  }) {
     executor = new InMemorySqliteExecutor();
     executor.db.exec(`
       CREATE TABLE ${input.parent} (id INTEGER);
       CREATE TABLE orders (order_no INTEGER, customer_id INTEGER);
       WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
         INSERT INTO ${input.parent} SELECT i FROM n;
-      WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 999)
+      WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < ${(input.matchedOrders ?? 1000) - 1})
         INSERT INTO orders SELECT i, 1 + i % 100 FROM n;
       WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < ${input.missingCustomers * input.ordersPerMissing - 1})
         INSERT INTO orders SELECT 2000 + i, 9000 + i % ${input.missingCustomers} FROM n;
@@ -749,6 +754,16 @@ describe('relationship validation', () => {
     const candidate = await validateOrders({ parent: 'customers', missingCustomers: 8, ordersPerMissing: 1 });
     expect(candidate).toMatchObject({ status: 'accepted', validation: { violationCount: 8 } });
     expect(candidate?.validation.reasons).toEqual(['few_unmatched_rows', 'validation_passed']);
+  });
+
+  it('accepts a join when exactly the allowed share of rows is unmatched', async () => {
+    const candidate = await validateOrders({
+      parent: 'customers',
+      missingCustomers: 5,
+      ordersPerMissing: 10,
+      matchedOrders: 950,
+    });
+    expect(candidate?.status).toBe('accepted');
   });
 
   it.each([

@@ -260,7 +260,7 @@ async function unmatchedRowRatio(input: {
     1,
   );
   const keyRows = numberAt(result, 'key_rows');
-  return keyRows === 0 ? 1 : 1 - numberAt(result, 'matched_rows') / keyRows;
+  return keyRows === 0 ? 1 : (keyRows - numberAt(result, 'matched_rows')) / keyRows;
 }
 
 interface FormattedKeyMatch {
