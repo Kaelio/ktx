@@ -1,0 +1,2 @@
+Add-Type -Name K -Namespace W -MemberDefinition '[DllImport("kernel32.dll")] public static extern System.IntPtr GetStdHandle(int n); [DllImport("kernel32.dll")] public static extern bool GetConsoleMode(System.IntPtr h, out uint m);'
+$m=[uint32]0; $ok=[W.K]::GetConsoleMode([W.K]::GetStdHandle(-10),[ref]$m); $c = if ($m -band 1) {'Ctrl-C on'} else {'Ctrl-C off'}; Write-Output ("0x{0:X4} {1} ok={2}" -f $m,$c,$ok)
