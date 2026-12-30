@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { parseMetricflowFiles, translateMetricflowJinjaFilter } from '../../../../../src/context/ingest/adapters/metricflow/deep-parse.js';
+import { mapSemanticModelToSource } from '../../../../../src/context/ingest/adapters/metricflow/semantic-models.js';
 
 function yaml(strings: TemplateStringsArray, ...values: unknown[]): string {
   return String.raw(strings, ...values);
@@ -195,70 +196,97 @@ semantic_models:
       ]);
     });
 
-    it('maps sum_boolean to sum', () => {
-      const result = parseOne(yaml`
-semantic_models:
-  - name: users
-    model: ref('users')
-    dimensions: []
-    measures:
-      - name: active_users
-        agg: sum_boolean
-        expr: is_active
-`,
-      );
-
-      const m = result.semanticModels[0].measures[0];
-      expect(m.type).toBe('simple');
-      if (m.type === 'simple') {
-        expect(m.aggregation).toBe('sum');
-      }
-    });
-
-    it('maps percentile p50 to median', () => {
-      const result = parseOne(yaml`
-semantic_models:
+    function importedMeasureExprs(measuresYaml: string, metricsYaml = ''): Record<string, string> {
+      const result = parseOne(`semantic_models:
   - name: orders
     model: ref('orders')
     dimensions: []
     measures:
-      - name: median_delivery_time
+${measuresYaml}
+${metricsYaml}`);
+      const source = mapSemanticModelToSource(result.semanticModels[0]);
+      return Object.fromEntries(source.measures.map((m) => [m.name, m.expr]));
+    }
+
+    it('imports sum_boolean as a sum of a case expression', () => {
+      expect(
+        importedMeasureExprs(`      - name: active_users
+        agg: sum_boolean
+        expr: is_active
+      - name: paid_orders
+        agg: sum_boolean
+        expr: status = 'paid'`),
+      ).toEqual({
+        active_users: 'sum(case when is_active then 1 else 0 end)',
+        paid_orders: "sum(case when status = 'paid' then 1 else 0 end)",
+      });
+    });
+
+    it('imports percentiles with the exact percentile from the YAML', () => {
+      expect(
+        importedMeasureExprs(`      - name: median_delivery_time
         agg: percentile
         expr: delivery_hours
         agg_params:
           percentile: 0.5
-`,
-      );
-
-      const m = result.semanticModels[0].measures[0];
-      expect(m.type).toBe('simple');
-      if (m.type === 'simple') {
-        expect(m.aggregation).toBe('median');
-        expect(m.column).toBe('delivery_hours');
-      }
-    });
-
-    it('maps percentile p95 to none with label', () => {
-      const result = parseOne(yaml`
-semantic_models:
-  - name: orders
-    model: ref('orders')
-    dimensions: []
-    measures:
       - name: p95_delivery_time
         agg: percentile
         expr: delivery_hours
         agg_params:
           percentile: 0.95
-`,
-      );
+      - name: p999_delivery_time
+        agg: percentile
+        expr: delivery_hours
+        agg_params:
+          percentile: 0.999
+      - name: discrete_median
+        agg: percentile
+        expr: delivery_hours
+        agg_params:
+          percentile: 0.5
+          use_discrete_percentile: true
+      - name: discrete_p90
+        agg: percentile
+        expr: delivery_hours
+        agg_params:
+          percentile: 0.9
+          use_discrete_percentile: true`),
+      ).toEqual({
+        median_delivery_time: 'median(delivery_hours)',
+        p95_delivery_time: 'percentile(delivery_hours, 0.95)',
+        p999_delivery_time: 'percentile(delivery_hours, 0.999)',
+        discrete_median: 'percentile_disc(0.5) within group (order by delivery_hours)',
+        discrete_p90: 'percentile_disc(0.9) within group (order by delivery_hours)',
+      });
+    });
 
-      const m = result.semanticModels[0].measures[0];
-      expect(m.type).toBe('simple');
-      if (m.type === 'simple') {
-        expect(m.aggregation).toBe('none');
-        expect(m.label).toBe('P95 Delivery Time (p95)');
-      }
+    it('keeps the aggregation of a percentile or sum_boolean measure in a filtered simple metric', () => {
+      expect(
+        importedMeasureExprs(
+          `      - name: p95_delivery_time
+        agg: percentile
+        expr: delivery_hours
+        agg_params:
+          percentile: 0.95
+      - name: active_users
+        agg: sum_boolean
+        expr: is_active`,
+          `metrics:
+  - name: web_p95_delivery_time
+    type: simple
+    type_params:
+      measure: p95_delivery_time
+    filter: "{{ Dimension('orders__channel') }} = 'web'"
+  - name: web_active_users
+    type: simple
+    type_params:
+      measure: active_users
+    filter: "{{ Dimension('orders__channel') }} = 'web'"`,
+        ),
+      ).toMatchObject({
+        web_p95_delivery_time: 'percentile(delivery_hours, 0.95)',
+        web_active_users: 'sum(case when is_active then 1 else 0 end)',
+      });
     });
 
     it('skips unsupported aggregation types', () => {
@@ -1512,7 +1540,7 @@ metrics:
       expect(result.warnings[0]).toContain('signup_conversion');
     });
 
-    it('collects warning for non-median percentile', () => {
+    it('imports a non-median percentile without warnings', () => {
       const result = parseOne(yaml`
 semantic_models:
   - name: orders
@@ -1527,9 +1555,7 @@ semantic_models:
 `,
       );
 
-      expect(result.warnings).toHaveLength(1);
-      expect(result.warnings[0]).toContain("aggregation 'none'");
-      expect(result.warnings[0]).toContain('p95');
+      expect(result.warnings).toEqual([]);
     });
 
     it('collects warning for unparseable YAML', () => {

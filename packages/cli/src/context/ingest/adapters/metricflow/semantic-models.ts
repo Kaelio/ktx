@@ -25,6 +25,21 @@ export type MetricflowSemanticModelJoin = SemanticLayerSource['joins'][number];
 export type MetricflowWritableSemanticLayerSource = Pick<SemanticLayerSource, 'name'> &
   Partial<Omit<SemanticLayerSource, 'name'>>;
 
+type ParsedSimpleMeasure = Extract<ParsedSemanticModel['measures'][number], { type: 'simple' }>;
+
+function simpleMeasureExpr(measure: ParsedSimpleMeasure): string {
+  switch (measure.aggregation) {
+    case 'sum_boolean':
+      return `sum(case when ${measure.column} then 1 else 0 end)`;
+    case 'percentile':
+      return `percentile(${measure.column}, ${measure.percentile})`;
+    case 'percentile_disc':
+      return `percentile_disc(${measure.percentile}) within group (order by ${measure.column})`;
+    default:
+      return `${measure.aggregation}(${measure.column})`;
+  }
+}
+
 /** @internal */
 export function toKebabCaseMetricflowName(str: string): string {
   return str
@@ -48,7 +63,7 @@ export function mapSemanticModelToSource(model: ParsedSemanticModel, tableRef?: 
       if (m.type === 'simple') {
         return {
           name: m.name,
-          expr: `${m.aggregation}(${m.column})`,
+          expr: simpleMeasureExpr(m),
           ...(m.description ? { description: m.description } : {}),
           ...(m.filter ? { filter: m.filter } : {}),
         };
@@ -185,7 +200,7 @@ function buildMetricflowMeasures(model: ParsedSemanticModel): SemanticLayerSourc
     if (measure.type === 'simple') {
       return {
         name: measure.name,
-        expr: `${measure.aggregation}(${measure.column})`,
+        expr: simpleMeasureExpr(measure),
         ...(measure.description ? { description: measure.description } : {}),
         ...(measure.filter ? { filter: measure.filter } : {}),
       };
