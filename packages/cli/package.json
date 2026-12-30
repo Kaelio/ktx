@@ -1,6 +1,6 @@
 {
   "name": "@kaelio/ktx",
-  "version": "0.18.11",
+  "version": "0.18.12",
   "description": "Standalone ktx context layer for data agents",
   "author": {
     "name": "Kaelio",
