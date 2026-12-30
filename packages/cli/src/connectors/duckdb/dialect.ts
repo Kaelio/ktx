@@ -36,6 +36,7 @@ export class KtxDuckDbDialect implements KtxSqlDialect {
     VARCHAR: 'string',
     CHAR: 'string',
     TEXT: 'string',
+    ENUM: 'string',
     BLOB: 'string',
     UUID: 'string',
     BOOLEAN: 'boolean',

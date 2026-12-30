@@ -135,6 +135,24 @@ describe('KtxDuckDbScanConnector', () => {
     await c.cleanup();
   });
 
+  it('reads inline and named enums as strings', async () => {
+    const enumPath = join(dir, 'enums.duckdb');
+    const instance = await DuckDBInstance.create(enumPath);
+    const connection = await instance.connect();
+    await connection.run("CREATE TYPE priority AS ENUM ('low', 'high')");
+    await connection.run("CREATE TABLE tickets (id INTEGER, status ENUM('new', 'paid'), priority priority)");
+    connection.closeSync();
+    instance.closeSync();
+    const c = connector({ driver: 'duckdb', path: enumPath });
+    const snapshot = await c.introspect({ connectionId: 'warehouse', driver: 'duckdb' }, { runId: 't' });
+    expect(snapshot.tables[0]?.columns.map((column) => [column.name, column.nativeType, column.dimensionType])).toEqual([
+      ['id', 'INTEGER', 'number'],
+      ['status', "ENUM('new', 'paid')", 'string'],
+      ['priority', "ENUM('low', 'high')", 'string'],
+    ]);
+    await c.cleanup();
+  });
+
   it('maps a composite foreign key column-for-column to the referenced table', async () => {
     const c = connector();
     const snapshot = await c.introspect({ connectionId: 'warehouse', driver: 'duckdb' }, { runId: 't' });
