@@ -80,15 +80,18 @@ function deepReadyProject(
         provider: { backend: 'gateway', gateway: { api_key: 'env:KTX_GATEWAY_API_KEY' } }, // pragma: allowlist secret
         models: { default: 'gpt-test' },
       },
+      ingest: {
+        ...config.ingest,
+        embeddings: {
+          backend: 'openai',
+          model: 'text-embedding-3-small',
+          dimensions: 1536,
+        },
+      },
       scan: {
         ...config.scan,
         enrichment: {
           mode: 'llm',
-          embeddings: {
-            backend: 'openai',
-            model: 'text-embedding-3-small',
-            dimensions: 1536,
-          },
         },
         relationships: {
           ...config.scan.relationships,
@@ -346,7 +349,7 @@ describe('buildPublicIngestPlan', () => {
     expect(plan.targets[0]).toMatchObject({
       connectionId: 'warehouse',
       preflightFailure:
-        'warehouse cannot be ingested: enrichment is not configured (model configuration, scan enrichment mode, scan embeddings). Run ktx setup to configure a model and embeddings.',
+        'warehouse cannot be ingested: enrichment is not configured (model configuration, scan enrichment mode, ingest.embeddings). Run ktx setup to configure a model and embeddings.',
     });
   });
 

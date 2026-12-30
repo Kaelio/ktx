@@ -1117,15 +1117,18 @@ describe('runContextBuild', () => {
           provider: { backend: 'gateway', gateway: { api_key: 'env:KTX_GATEWAY_API_KEY' } }, // pragma: allowlist secret
           models: { default: 'gpt-test' },
         },
+        ingest: {
+          ...projectWithConnections({ warehouse: { driver: 'postgres' } }).config.ingest,
+          embeddings: {
+            backend: 'openai',
+            model: 'text-embedding-3-small',
+            dimensions: 1536,
+          },
+        },
         scan: {
           ...projectWithConnections({ warehouse: { driver: 'postgres' } }).config.scan,
           enrichment: {
             mode: 'llm',
-            embeddings: {
-              backend: 'openai',
-              model: 'text-embedding-3-small',
-              dimensions: 1536,
-            },
           },
         },
       },

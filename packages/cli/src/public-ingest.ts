@@ -437,9 +437,9 @@ function enrichmentReadinessGaps(config: KtxProjectConfig): string[] {
     gaps.push('scan enrichment mode');
   }
 
-  const embeddings = config.scan.enrichment.embeddings;
-  if (!embeddings || embeddings.backend === 'none' || !embeddings.model || embeddings.dimensions <= 0) {
-    gaps.push('scan embeddings');
+  const embeddings = config.ingest.embeddings;
+  if (embeddings.backend === 'none' || !embeddings.model || embeddings.dimensions <= 0) {
+    gaps.push('ingest.embeddings');
   }
 
   return gaps;

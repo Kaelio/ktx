@@ -7,7 +7,7 @@ import type { SourceAdapter } from '../../context/ingest/types.js';
 import { createLocalKtxLlmRuntimeFromConfig } from '../../context/llm/local-config.js';
 import { KtxScanEmbeddingPortAdapter } from '../../context/llm/embedding-port.js';
 import { resolveKtxConfigReference } from '../core/config-reference.js';
-import type { KtxProjectLlmConfig, KtxScanEnrichmentConfig } from '../project/config.js';
+import type { KtxProjectEmbeddingConfig, KtxProjectLlmConfig, KtxScanEnrichmentConfig } from '../project/config.js';
 import type { KtxLocalProject } from '../../context/project/project.js';
 import { ktxLocalStateDbPath } from '../project/local-state-db.js';
 import { redactKtxScanReport } from './credentials.js';
@@ -61,7 +61,7 @@ function enrichmentResolutionWarning(
     return {
       code: 'embedding_unavailable',
       message:
-        'scan.enrichment.mode is "llm" but scan.enrichment.embeddings is not configured; embedding enrichment was skipped.',
+        'scan.enrichment.mode is "llm" but ingest.embeddings is not configured; embedding enrichment was skipped.',
       recoverable: true,
       metadata: { reason: status },
     };
@@ -69,7 +69,7 @@ function enrichmentResolutionWarning(
   return {
     code: 'embedding_unavailable',
     message:
-      'scan.enrichment.mode is "llm" but the embedding provider could not be resolved from scan.enrichment.embeddings config; embedding enrichment was skipped.',
+      'scan.enrichment.mode is "llm" but the embedding provider could not be resolved from ingest.embeddings config; embedding enrichment was skipped.',
     recoverable: true,
     metadata: { reason: status },
   };
@@ -206,6 +206,7 @@ type LocalScanEnrichmentProviderResolution =
 
 function resolveLocalScanEnrichmentProviders(
   config: KtxScanEnrichmentConfig,
+  embeddings: KtxProjectEmbeddingConfig,
   llmConfig: KtxProjectLlmConfig,
   deps: LocalScanEnrichmentProviderDeps = {},
 ): LocalScanEnrichmentProviderResolution {
@@ -215,7 +216,7 @@ function resolveLocalScanEnrichmentProviders(
   if (config.mode !== 'llm') {
     return { status: 'disabled' };
   }
-  if (!config.embeddings) {
+  if (embeddings.backend === 'none') {
     return { status: 'missing-embeddings-config' };
   }
 
@@ -258,11 +259,14 @@ function localScanLlmIdentity(llmConfig: KtxProjectLlmConfig): KtxScanLlmIdentit
   };
 }
 
-function localScanEmbeddingIdentity(config: KtxScanEnrichmentConfig): KtxScanEmbeddingIdentity {
+function localScanEmbeddingIdentity(embeddings: KtxProjectEmbeddingConfig): KtxScanEmbeddingIdentity {
+  if (embeddings.backend === 'none') {
+    return { model: null, dimensions: null, batchSize: null };
+  }
   return {
-    model: config.embeddings?.model ?? null,
-    dimensions: config.embeddings?.dimensions ?? null,
-    batchSize: config.embeddings?.batchSize ?? null,
+    model: embeddings.model ?? null,
+    dimensions: embeddings.dimensions,
+    batchSize: embeddings.batchSize ?? null,
   };
 }
 
@@ -427,6 +431,7 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
         : (() => {
             enrichmentResolution = resolveLocalScanEnrichmentProviders(
               options.project.config.scan.enrichment,
+              options.project.config.ingest.embeddings,
               options.project.config.llm,
               {
                 projectDir: options.project.projectDir,
@@ -553,7 +558,7 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
         ...(enrichmentProviders && options.project.config.scan.enrichment.mode === 'llm'
           ? { llmIdentity: localScanLlmIdentity(options.project.config.llm) }
           : {}),
-        embeddingIdentity: localScanEmbeddingIdentity(options.project.config.scan.enrichment),
+        embeddingIdentity: localScanEmbeddingIdentity(options.project.config.ingest.embeddings),
         relationshipSettings: options.project.config.scan.relationships,
         now: options.now,
         onCheckpoint: async (checkpoint) => {

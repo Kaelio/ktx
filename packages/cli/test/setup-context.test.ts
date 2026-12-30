@@ -68,11 +68,6 @@ async function writeReadyProject(projectDir: string, overrides: ReadyProjectOver
       ...defaults.scan,
       enrichment: {
         mode: 'llm',
-        embeddings: {
-          backend: 'openai',
-          model: 'text-embedding-3-small',
-          dimensions: 1536,
-        },
       },
     },
   };

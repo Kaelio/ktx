@@ -588,7 +588,7 @@ async function writeEnrichmentDescriptionArtifacts(input: {
     await writeJsonArtifact(
       input.project,
       embeddingsArtifact,
-      columnEmbeddingsArtifact(input.project.config.scan.enrichment, input.enrichment.embeddingUpdates),
+      columnEmbeddingsArtifact(input.project.config, input.enrichment.embeddingUpdates),
       `scan(${LIVE_DATABASE_ADAPTER}): write enrichment embeddings syncId=${input.syncId}`,
     );
   }

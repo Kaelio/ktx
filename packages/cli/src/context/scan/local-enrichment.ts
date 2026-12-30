@@ -233,7 +233,7 @@ function stagePrerequisiteReason(stage: KtxScanEnrichmentStage): string {
     case 'descriptions':
       return 'LLM enrichment is not configured (set scan.enrichment.mode and an LLM provider)';
     case 'embeddings':
-      return 'no embedding provider is configured (set scan.enrichment.embeddings)';
+      return 'no embedding provider is configured (set ingest.embeddings)';
     case 'relationships':
       return 'relationship discovery is disabled (scan.relationships.enabled is false)';
   }

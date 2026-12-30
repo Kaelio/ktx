@@ -34,7 +34,6 @@ function withEmbeddings(
   return {
     ...config,
     ingest: { ...config.ingest, embeddings },
-    scan: { ...config.scan, enrichment: { ...config.scan.enrichment, embeddings } },
   };
 }
 
