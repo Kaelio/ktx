@@ -19,8 +19,8 @@ import {
 } from './enrichment-state.js';
 import { skippedKtxScanEnrichmentSummary } from './enrichment-summary.js';
 import type { KtxScanDescriptionResumeStore } from './local-enrichment-artifacts.js';
-import { groupForeignKeyColumns, type KtxForeignKeyConstraint } from './foreign-keys.js';
-import { tableRefKey } from './table-ref.js';
+import { foreignKeyTarget, groupForeignKeyColumns } from './foreign-keys.js';
+import { type KtxTableRefKey, tableRefKey } from './table-ref.js';
 import type {
   KtxEmbeddingUpdate,
   KtxEnrichedColumn,
@@ -162,14 +162,6 @@ function relationshipId(from: KtxRelationshipEndpoint, to: KtxRelationshipEndpoi
   return `${from.tableId}:(${from.columnIds.join(',')})->${to.tableId}:(${to.columnIds.join(',')})`;
 }
 
-function targetMatchesForeignKey(table: KtxEnrichedTable, foreignKey: KtxForeignKeyConstraint): boolean {
-  return (
-    table.ref.name === foreignKey.toTable &&
-    (foreignKey.toCatalog === null || table.ref.catalog === foreignKey.toCatalog) &&
-    (foreignKey.toDb === null || table.ref.db === foreignKey.toDb)
-  );
-}
-
 function assertConnectorDriverMatchesSnapshot(input: {
   connector: KtxScanConnector;
   snapshot: KtxSchemaSnapshot;
@@ -196,7 +188,8 @@ function formalRelationshipsFromSnapshot(
     }
 
     for (const foreignKey of groupForeignKeyColumns(sourceTableSnapshot.foreignKeys)) {
-      const targetTable = tables.find((table) => targetMatchesForeignKey(table, foreignKey));
+      const target = foreignKeyTarget(snapshot.tables, sourceTableSnapshot, foreignKey);
+      const targetTable = target && tableById.get(tableId(target));
       const from = endpoint(sourceTable, foreignKey.fromColumns);
       const to = targetTable ? endpoint(targetTable, foreignKey.toColumns) : null;
       if (!from || !to) {
@@ -402,7 +395,7 @@ async function generateDescriptions(input: {
     );
   }
 
-  const pendingChanged = new Set<string>();
+  const pendingChanged = new Set<KtxTableRefKey>();
   let sinceFlush = 0;
   let flushing = false;
   const flush = async (force: boolean): Promise<void> => {
@@ -413,7 +406,7 @@ async function generateDescriptions(input: {
       return;
     }
     flushing = true;
-    const changedTableNames = new Set(pendingChanged);
+    const changedTables = new Set(pendingChanged);
     pendingChanged.clear();
     sinceFlush = 0;
     try {
@@ -421,7 +414,7 @@ async function generateDescriptions(input: {
         inputHash: input.inputHash,
         snapshot: input.snapshot,
         descriptionUpdates: [...enrichedById.values()],
-        changedTableNames,
+        changedTables,
       });
     } finally {
       flushing = false;
@@ -486,7 +479,7 @@ async function generateDescriptions(input: {
         }
         if (isEnrichedDescriptionUpdate(update)) {
           enrichedById.set(tableRefKey(tableRef(table)), update);
-          pendingChanged.add(table.name);
+          pendingChanged.add(tableRefKey(tableRef(table)));
           sinceFlush += 1;
           await flush(false);
         }

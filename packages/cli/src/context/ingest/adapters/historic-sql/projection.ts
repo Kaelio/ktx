@@ -83,8 +83,9 @@ async function writeYamlAtomic(path: string, value: unknown): Promise<void> {
   await rename(tmp, path);
 }
 
-function tableSourceName(tableRef: string): string {
-  return tableRef.split('.').filter(Boolean).at(-1) ?? tableRef;
+/** Query history can name a table with fewer or more qualifiers than the scan does. */
+function isSameTable(left: string, right: string): boolean {
+  return left === right || left.endsWith(`.${right}`) || right.endsWith(`.${left}`);
 }
 
 function staleUsage(fetchedAt: string) {
@@ -257,17 +258,16 @@ export async function projectHistoricSqlEvidence(input: HistoricSqlProjectionInp
     const before = await readFile(path, 'utf-8');
     const shard = (YAML.parse(before) ?? {}) as ManifestShard;
     if (!shard.tables) continue;
-    for (const [tableName, entry] of Object.entries(shard.tables)) {
-      const tableRef = entry.table ?? tableName;
-      const matchingEvidence = tableEvidence.find(
-        (candidate) => candidate.table === tableRef || tableSourceName(candidate.table) === tableName,
-      );
+    for (const [sourceName, entry] of Object.entries(shard.tables)) {
+      const tableRef = entry.table ?? sourceName;
+      const matchingEvidence =
+        tableEvidence.find((candidate) => candidate.table === tableRef) ??
+        tableEvidence.find((candidate) => isSameTable(candidate.table, tableRef));
       if (matchingEvidence) {
         const merged = mergeUsagePreservingExternal(entry.usage as TableUsageOutput | undefined, matchingEvidence.usage);
         if (JSON.stringify(entry.usage ?? null) !== JSON.stringify(merged ?? null)) {
           entry.usage = merged as Record<string, unknown>;
           result.tableUsageMerged += 1;
-          const sourceName = tableSourceName(matchingEvidence.table);
           const key = `${input.connectionId}:${sourceName}`;
           if (!touchedKeys.has(key)) {
             touchedKeys.add(key);
@@ -287,7 +287,6 @@ export async function projectHistoricSqlEvidence(input: HistoricSqlProjectionInp
         if (JSON.stringify(entry.usage ?? null) !== JSON.stringify(merged ?? null)) {
           entry.usage = merged as Record<string, unknown>;
           result.staleTablesMarked += 1;
-          const sourceName = tableSourceName(tableRef);
           const key = `${input.connectionId}:${sourceName}`;
           if (!touchedKeys.has(key)) {
             touchedKeys.add(key);

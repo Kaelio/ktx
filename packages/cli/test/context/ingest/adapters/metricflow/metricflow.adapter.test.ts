@@ -199,6 +199,7 @@ describe('MetricflowSourceAdapter', () => {
       },
     });
     const scoped = {
+      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn().mockResolvedValue(null),
       isManifestBacked: vi.fn().mockResolvedValue(false),
       loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [] }),
@@ -207,6 +208,7 @@ describe('MetricflowSourceAdapter', () => {
     };
     const semanticLayerService = {
       forWorktree: vi.fn().mockReturnValue(scoped),
+      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn(),
       isManifestBacked: vi.fn(),
       loadAllSources: vi.fn(),

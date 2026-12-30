@@ -246,6 +246,14 @@ Ingest writes joins like this one by itself when the IDs match only after
 removing punctuation or spaces, or ignoring case. It skips a rewrite that would
 turn two IDs of the target table into one.
 
+### Tables with the same name in two schemas
+
+A scanned table becomes a source with the table's name. When two schemas both
+have a `notes` table, ingest adds the schema: `crm.notes` becomes `crm_notes` and
+`ops.notes` becomes `ops_notes`. A name that is already in use stays: if you add
+the `crm` schema later, `ops.notes` is still `notes`, and `crm.notes` becomes
+`crm_notes`. Run `ktx sl` to list the names.
+
 ### Remove a wrong auto-detected join
 
 Joins that **ktx** detects during ingest live in the schema manifest under

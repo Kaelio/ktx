@@ -1,6 +1,7 @@
 import type { SemanticLayerService } from '../../../../context/sl/semantic-layer.service.js';
 import type { SemanticLayerSource } from '../../../../context/sl/types.js';
 import { addTouchedSlSource, createTouchedSlSources, listTouchedSlSources, type TouchedSlSource } from '../../../../context/tools/touched-sl-sources.js';
+import { buildTableRef } from '../live-database/manifest.js';
 import type { MetricFlowParseResult } from './deep-parse.js';
 import {
   buildMetricflowJoinsForModel,
@@ -27,7 +28,7 @@ export interface MetricFlowImportResult {
 
 type MetricflowSemanticLayerWriter = Pick<
   SemanticLayerService,
-  'getManifestEntry' | 'isManifestBacked' | 'loadAllSources' | 'loadSource' | 'writeSource'
+  'findManifestEntryByTableRef' | 'getManifestEntry' | 'isManifestBacked' | 'loadAllSources' | 'loadSource' | 'writeSource'
 >;
 
 type MetricflowSemanticLayerService = MetricflowSemanticLayerWriter & {
@@ -76,12 +77,14 @@ export async function importMetricflowSemanticModels(
 
   for (const semanticModel of input.parseResult.semanticModels) {
     const matchedTable = findMatchingMetricflowTable(semanticModel.modelRef, input.hostTables, input.targetSchema);
-    const sourceName = resolveMetricflowSemanticModelSourceName(semanticModel, matchedTable);
+    const renamedSource = await findRenamedManifestSource(semanticLayerService, input.connectionId, matchedTable);
+    const sourceName = renamedSource?.name ?? resolveMetricflowSemanticModelSourceName(semanticModel, matchedTable);
     sourceNameByModelRef.set(semanticModel.modelRef, sourceName);
     if (matchedTable) {
-      sourceNameByManifestName.set(matchedTable.name, sourceName);
+      sourceNameByManifestName.set(renamedSource?.name ?? matchedTable.name, sourceName);
     }
-    const manifestSource = await resolveManifestSource(semanticLayerService, input.connectionId, sourceName, matchedTable);
+    const manifestSource =
+      renamedSource ?? (await resolveManifestSource(semanticLayerService, input.connectionId, sourceName, matchedTable));
     const context = {
       model: semanticModel,
       matchedTable,
@@ -197,6 +200,20 @@ export async function importMetricflowSemanticModels(
     errors,
     touchedSources: listTouchedSlSources(touched),
   };
+}
+
+/** A table that shares its name with one in another schema has a source with another name than the table. */
+async function findRenamedManifestSource(
+  semanticLayerService: MetricflowSemanticLayerWriter,
+  connectionId: string,
+  matchedTable: MetricflowHostTable | undefined,
+) {
+  if (!matchedTable?.db) {
+    return null;
+  }
+  const ref = buildTableRef(matchedTable.name, null, matchedTable.db);
+  const source = await semanticLayerService.findManifestEntryByTableRef(connectionId, ref);
+  return source && source.name.toLowerCase() !== matchedTable.name.toLowerCase() ? source : null;
 }
 
 async function resolveManifestSource(

@@ -36,6 +36,7 @@ function parseResult(): MetricFlowParseResult {
 describe('importMetricflowSemanticModels', () => {
   it('writes semantic models through a worktree-scoped semantic layer service and returns touched sources', async () => {
     const scoped = {
+      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn().mockResolvedValue(null),
       isManifestBacked: vi.fn().mockResolvedValue(false),
       loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [] }),
@@ -44,6 +45,7 @@ describe('importMetricflowSemanticModels', () => {
     };
     const semanticLayerService = {
       forWorktree: vi.fn().mockReturnValue(scoped),
+      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn(),
       isManifestBacked: vi.fn(),
       loadAllSources: vi.fn(),
@@ -102,6 +104,7 @@ describe('importMetricflowSemanticModels', () => {
 
   it('updates count when an existing semantic model source exists', async () => {
     const scoped = {
+      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn().mockResolvedValue(null),
       isManifestBacked: vi.fn().mockResolvedValue(false),
       loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [] }),
@@ -112,6 +115,7 @@ describe('importMetricflowSemanticModels', () => {
     };
     const semanticLayerService = {
       forWorktree: vi.fn().mockReturnValue(scoped),
+      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn(),
       isManifestBacked: vi.fn(),
       loadAllSources: vi.fn(),
@@ -135,8 +139,38 @@ describe('importMetricflowSemanticModels', () => {
     expect(result.crossModelSourcesCreated).toBe(0);
   });
 
+  it('writes to the renamed source of a table that shares its name with another schema', async () => {
+    const crmOrders = { name: 'crm_orders', table: 'crm.orders', grain: ['id'], columns: [], joins: [], measures: [] };
+    const service = {
+      findManifestEntryByTableRef: vi.fn(async (_connectionId: string, ref: string) =>
+        ref === 'crm.orders' ? crmOrders : null,
+      ),
+      getManifestEntry: vi.fn().mockResolvedValue({ ...crmOrders, name: 'orders', table: 'ops.orders' }),
+      isManifestBacked: vi.fn().mockResolvedValue(true),
+      loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [] }),
+      loadSource: vi.fn().mockResolvedValue(null),
+      writeSource: vi.fn().mockResolvedValue({ warnings: [] }),
+    };
+
+    await importMetricflowSemanticModels(
+      { semanticLayerService: { ...service, forWorktree: () => service } },
+      {
+        connectionId: 'warehouse-1',
+        parseResult: { ...parseResult(), crossModelMetrics: [], relationships: [] },
+        targetSchema: 'crm',
+        hostTables: ['ops', 'crm'].map((db) => ({ id: `${db}-orders`, name: 'orders', catalog: null, db, columns: [] })),
+        workdir: '/tmp/session-worktree',
+      },
+    );
+
+    const written = service.writeSource.mock.calls.map(([, source]) => source);
+    expect(written).toEqual([expect.objectContaining({ name: 'crm_orders' })]);
+    expect(written[0]).not.toHaveProperty('table');
+  });
+
   it('keeps domain write failures structured and continues processing', async () => {
     const scoped = {
+      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn().mockResolvedValue(null),
       isManifestBacked: vi.fn().mockResolvedValue(false),
       loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [] }),
@@ -145,6 +179,7 @@ describe('importMetricflowSemanticModels', () => {
     };
     const semanticLayerService = {
       forWorktree: vi.fn().mockReturnValue(scoped),
+      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn(),
       isManifestBacked: vi.fn(),
       loadAllSources: vi.fn(),
@@ -184,6 +219,7 @@ describe('importMetricflowSemanticModels', () => {
     };
     const written: Array<{ name: string; table?: string; columns?: unknown[]; joins?: unknown[] }> = [];
     const scoped = {
+      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn().mockImplementation(async (_connectionId: string, sourceName: string) => {
         return sourceName === 'orders' ? manifestOrders : null;
       }),
@@ -199,6 +235,7 @@ describe('importMetricflowSemanticModels', () => {
     };
     const semanticLayerService = {
       forWorktree: vi.fn().mockReturnValue(scoped),
+      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn(),
       isManifestBacked: vi.fn(),
       loadAllSources: vi.fn(),
@@ -257,6 +294,7 @@ describe('importMetricflowSemanticModels', () => {
 
   it('drops joins whose keys are absent from manifest-backed source columns', async () => {
     const scoped = {
+      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn().mockResolvedValue({
         name: 'orders',
         table: 'analytics.orders',
@@ -274,6 +312,7 @@ describe('importMetricflowSemanticModels', () => {
     };
     const semanticLayerService = {
       forWorktree: vi.fn().mockReturnValue(scoped),
+      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn(),
       isManifestBacked: vi.fn(),
       loadAllSources: vi.fn(),
@@ -309,6 +348,7 @@ describe('importMetricflowSemanticModels', () => {
   it('repairs earlier sources when a later related model fails to write', async () => {
     const written: Array<{ name: string; joins?: unknown[] }> = [];
     const scoped = {
+      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn().mockResolvedValue(null),
       isManifestBacked: vi.fn().mockResolvedValue(false),
       loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [] }),
@@ -327,6 +367,7 @@ describe('importMetricflowSemanticModels', () => {
     };
     const semanticLayerService = {
       forWorktree: vi.fn().mockReturnValue(scoped),
+      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn(),
       isManifestBacked: vi.fn(),
       loadAllSources: vi.fn(),

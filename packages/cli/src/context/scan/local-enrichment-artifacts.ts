@@ -1,13 +1,14 @@
 import YAML from 'yaml';
 import { joinConditionColumns } from '../../context/sl/join-key-format.js';
-import { buildJoinsByTable, buildLiveDatabaseManifestShards, buildTableRef, type LiveDatabaseManifestExistingDescriptions, type LiveDatabaseManifestJoinData, type LiveDatabaseManifestJoinEntry, type LiveDatabaseManifestShard, type LiveDatabaseManifestTableData } from '../../context/ingest/adapters/live-database/manifest.js';
+import { assignSourceNames, buildJoinsBySource, buildLiveDatabaseManifestShards, buildTableRef, type LiveDatabaseManifestExistingDescriptions, type LiveDatabaseManifestJoinData, type LiveDatabaseManifestJoinEntry, type LiveDatabaseManifestShard, type LiveDatabaseManifestTableData } from '../../context/ingest/adapters/live-database/manifest.js';
 import type { TableUsageOutput } from '../../context/ingest/adapters/historic-sql/skill-schemas.js';
 import type { KtxScanRelationshipConfig } from '../project/config.js';
 import type { KtxLocalProject } from '../../context/project/project.js';
-import { isSlYamlPath } from '../../context/sl/source-files.js';
+import { isOverlaySource } from '../../context/sl/schemas.js';
+import { isSlYamlPath, listSlSourceFiles, slSourceNameForFile } from '../../context/sl/source-files.js';
 import { deriveFederatedConnection } from '../connections/federation.js';
-import { groupForeignKeyColumns } from './foreign-keys.js';
-import { tableRefKey } from './table-ref.js';
+import { foreignKeyTarget, groupForeignKeyColumns } from './foreign-keys.js';
+import { type KtxTableRefKey, tableRefFromKey, tableRefKey } from './table-ref.js';
 import type { KtxLocalScanEnrichmentResult } from './local-enrichment.js';
 import {
   buildKtxRelationshipArtifacts,
@@ -15,7 +16,7 @@ import {
   emptyKtxRelationshipProfileArtifact,
 } from './relationship-diagnostics.js';
 import { wasKtxRelationshipChecked } from './relationship-validation.js';
-import type { KtxConnectionDriver, KtxSchemaColumn, KtxSchemaSnapshot, KtxSchemaTable } from './types.js';
+import type { KtxConnectionDriver, KtxSchemaColumn, KtxSchemaSnapshot, KtxSchemaTable, KtxTableRef } from './types.js';
 
 const LIVE_DATABASE_ADAPTER = 'live-database';
 const LOCAL_AUTHOR = 'ktx';
@@ -39,7 +40,7 @@ export interface WriteLocalScanManifestShardsInput {
    * are still built (so merging preserves prior content); the unlisted shards are
    * left untouched on disk. Used by the incremental flush to bound git commits.
    */
-  onlyChangedTableNames?: ReadonlySet<string>;
+  onlyChangedTables?: ReadonlySet<KtxTableRefKey>;
 }
 
 export interface WriteLocalScanManifestShardsResult {
@@ -62,7 +63,9 @@ export interface WriteLocalScanEnrichmentArtifactsResult extends WriteLocalScanM
 }
 
 interface ExistingManifestState {
+  sourceNames: Map<string, string>;
   descriptions: Map<string, LiveDatabaseManifestExistingDescriptions>;
+  /** Keyed by source name; descriptions and usage are keyed by table ref. */
   preservedJoins: Map<string, LiveDatabaseManifestJoinEntry[]>;
   usage: Map<string, TableUsageOutput>;
 }
@@ -139,14 +142,22 @@ function snapshotTablesToManifestData(
   });
 }
 
+function tableRefText({ name, catalog, db }: KtxTableRef): string {
+  return buildTableRef(name, catalog, db);
+}
+
 function formalJoins(snapshot: KtxSchemaSnapshot): LiveDatabaseManifestJoinData[] {
   const joins: LiveDatabaseManifestJoinData[] = [];
   for (const table of snapshot.tables) {
     for (const foreignKey of groupForeignKeyColumns(table.foreignKeys)) {
+      const target = foreignKeyTarget(snapshot.tables, table, foreignKey);
+      if (!target) {
+        continue;
+      }
       joins.push({
-        fromTable: table.name,
+        fromTable: tableRefText(table),
         fromColumns: foreignKey.fromColumns,
-        toTable: foreignKey.toTable,
+        toTable: tableRefText(target),
         toColumns: foreignKey.toColumns,
         relationship: 'many_to_one',
         source: 'formal',
@@ -160,9 +171,9 @@ function acceptedRelationshipJoins(
   relationshipUpdate: KtxLocalScanEnrichmentResult['relationshipUpdate'] | undefined,
 ): LiveDatabaseManifestJoinData[] {
   return (relationshipUpdate?.accepted ?? []).map((relationship) => ({
-    fromTable: relationship.from.table.name,
+    fromTable: tableRefText(relationship.from.table),
     fromColumns: relationship.from.columns,
-    toTable: relationship.to.table.name,
+    toTable: tableRefText(relationship.to.table),
     toColumns: relationship.to.columns,
     relationship: relationship.relationshipType,
     source: relationship.source,
@@ -174,17 +185,17 @@ function refusedJoins(enrichment: KtxLocalScanEnrichmentResult): LiveDatabaseMan
   return [...(enrichment.resolvedRelationships ?? []), ...(enrichment.compositeRelationships ?? [])]
     .filter((candidate) => candidate.status !== 'accepted' && wasKtxRelationshipChecked(candidate))
     .map((candidate) => ({
-      fromTable: candidate.from.table.name,
+      fromTable: tableRefText(candidate.from.table),
       fromColumns: candidate.from.columns,
-      toTable: candidate.to.table.name,
+      toTable: tableRefText(candidate.to.table),
       toColumns: candidate.to.columns,
       relationship: candidate.relationshipType,
       source: 'inferred',
     }));
 }
 
-function joinKey(tableName: string, join: LiveDatabaseManifestJoinEntry): string {
-  return JSON.stringify([tableName, join.to, join.relationship, joinConditionColumns(join.on)]);
+function joinKey(sourceName: string, join: LiveDatabaseManifestJoinEntry): string {
+  return JSON.stringify([sourceName, join.to, join.relationship, joinConditionColumns(join.on)]);
 }
 
 function relationshipJoins(
@@ -197,13 +208,38 @@ function relationshipJoins(
   return [...manual, ...formalJoins(snapshot), ...generated];
 }
 
-function validColumns(snapshot: KtxSchemaSnapshot): Map<string, Set<string>> {
-  return new Map(snapshot.tables.map((table) => [table.name, new Set(table.columns.map((column) => column.name))]));
+function columnsBySourceName(
+  snapshot: KtxSchemaSnapshot,
+  sourceNames: ReadonlyMap<string, string>,
+): Map<string, Set<string>> {
+  return new Map(
+    snapshot.tables.map((table) => [
+      sourceNames.get(tableRefText(table)) ?? table.name,
+      new Set(table.columns.map((column) => column.name)),
+    ]),
+  );
+}
+
+async function standaloneSourceNames(project: KtxLocalProject, connectionId: string): Promise<Set<string>> {
+  const files = await listSlSourceFiles(project.fileStore, connectionId);
+  const standalone = files.filter(({ content }) => {
+    try {
+      return !isOverlaySource((YAML.parse(content) ?? {}) as Record<string, unknown>);
+    } catch {
+      return true;
+    }
+  });
+  return new Set(standalone.map(({ path, content }) => slSourceNameForFile(path, content)));
+}
+
+function renameQualifier(on: string, from: string, to: string): string {
+  const escaped = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return on.replace(new RegExp(`(?<![\\w.])${escaped}(?=\\.)`, 'gu'), () => to);
 }
 
 function joinReferencesExistingColumns(
   join: LiveDatabaseManifestJoinEntry,
-  columnsByTable: Map<string, Set<string>>,
+  columnsBySource: Map<string, Set<string>>,
 ): boolean {
   const terms = joinConditionColumns(join.on).split(/\s+AND\s+/iu);
   for (const term of terms) {
@@ -218,8 +254,8 @@ function joinReferencesExistingColumns(
     if (!leftTable || !leftColumn || !rightTable || !rightColumn) {
       return true;
     }
-    const leftColumns = columnsByTable.get(leftTable);
-    const rightColumns = columnsByTable.get(rightTable);
+    const leftColumns = columnsBySource.get(leftTable);
+    const rightColumns = columnsBySource.get(rightTable);
     if ((leftColumns && !leftColumns.has(leftColumn)) || (rightColumns && !rightColumns.has(rightColumn))) {
       return false;
     }
@@ -269,66 +305,73 @@ async function loadExistingManifestState(
   const descriptions = new Map<string, LiveDatabaseManifestExistingDescriptions>();
   const preservedJoins = new Map<string, LiveDatabaseManifestJoinEntry[]>();
   const usage = new Map<string, TableUsageOutput>();
-  const validTableNames = new Set(snapshot.tables.map((table) => table.name));
-  const columnsByTable = validColumns(snapshot);
-  const refusedKeys = new Set(
-    refused.flatMap((join) =>
-      [...buildJoinsByTable(validTableNames, [join], new Map())].flatMap(([tableName, entries]) =>
-        entries.map((entry) => joinKey(tableName, entry)),
-      ),
-    ),
-  );
-
-  let files: string[];
-  try {
-    files = (await project.fileStore.listFiles(schemaDir(connectionId))).files.filter(isSlYamlPath);
-  } catch {
-    return { descriptions, preservedJoins, usage };
-  }
-
-  for (const file of files) {
+  const entries: Array<[string, LiveDatabaseManifestShard['tables'][string]]> = [];
+  const listed = await project.fileStore.listFiles(schemaDir(connectionId)).catch(() => ({ files: [] }));
+  for (const file of listed.files.filter(isSlYamlPath).sort()) {
     try {
       const { content } = await project.fileStore.readFile(file);
-      const shard = YAML.parse(content) as LiveDatabaseManifestShard | null;
-      if (!shard?.tables) {
-        continue;
-      }
-      for (const [tableName, entry] of Object.entries(shard.tables)) {
-        if (!validTableNames.has(tableName)) {
-          continue;
-        }
-        // Descriptions/usage key on the fully-qualified `entry.table` ref so two
-        // same-named tables across schemas stay distinct; joins remain keyed by
-        // bare name to match the bare-name join graph.
-        descriptions.set(entry.table, {
-          table: entry.descriptions ? { ...entry.descriptions } : undefined,
-          columns: new Map(
-            (entry.columns ?? []).flatMap((column) =>
-              column.descriptions ? ([[column.name, { ...column.descriptions }]] as const) : [],
-            ),
-          ),
-        });
-        if (entry.usage) {
-          usage.set(entry.table, { ...entry.usage });
-        }
-        const joins = (entry.joins ?? []).filter((join) => {
-          return (
-            (join.source === 'manual' ||
-              (join.source === 'inferred' && !refusedKeys.has(joinKey(tableName, join)))) &&
-            (validTableNames.has(join.to) || siblingTargets.has(join.to)) &&
-            joinReferencesExistingColumns(join, columnsByTable)
-          );
-        });
-        if (joins.length > 0) {
-          preservedJoins.set(tableName, joins);
-        }
-      }
+      entries.push(...Object.entries((YAML.parse(content) as LiveDatabaseManifestShard | null)?.tables ?? {}));
     } catch {
       continue;
     }
   }
 
-  return { descriptions, preservedJoins, usage };
+  // Where two entries share a name, sources load from the last one, so that table keeps the name.
+  const tableByName = new Map(entries.map(([name, entry]) => [name, entry.table]));
+  const sharedNames = new Set(entries.filter(([name, entry]) => tableByName.get(name) !== entry.table).map(([name]) => name));
+  const sourceNames = assignSourceNames(
+    snapshot.tables,
+    new Map([...tableByName].map(([name, table]) => [table, name])),
+    await standaloneSourceNames(project, connectionId),
+  );
+  const columnsBySource = columnsBySourceName(snapshot, sourceNames);
+  const refusedKeys = new Set(
+    refused.flatMap((join) =>
+      [...buildJoinsBySource(sourceNames, [join], new Map())].flatMap(([sourceName, sourceJoins]) =>
+        sourceJoins.map((entry) => joinKey(sourceName, entry)),
+      ),
+    ),
+  );
+
+  for (const [name, entry] of entries) {
+    descriptions.set(entry.table, {
+      table: entry.descriptions ? { ...entry.descriptions } : undefined,
+      columns: new Map(
+        (entry.columns ?? []).flatMap((column) =>
+          column.descriptions ? ([[column.name, { ...column.descriptions }]] as const) : [],
+        ),
+      ),
+    });
+    if (entry.usage) {
+      usage.set(entry.table, { ...entry.usage });
+    }
+    const sourceName = sourceNames.get(entry.table) ?? (sharedNames.has(name) ? undefined : name);
+    if (sourceName === undefined || !columnsBySource.has(sourceName)) {
+      continue;
+    }
+    const joins = (entry.joins ?? [])
+      .map((join) =>
+        sourceName === name
+          ? join
+          : { ...join, to: join.to === name ? sourceName : join.to, on: renameQualifier(join.on, name, sourceName) },
+      )
+      .filter(
+        (join) =>
+          (join.source === 'manual' ||
+            // An inferred join on a shared name may have been found for the other table.
+            (join.source === 'inferred' &&
+              !sharedNames.has(name) &&
+              !sharedNames.has(join.to) &&
+              !refusedKeys.has(joinKey(sourceName, join)))) &&
+          (columnsBySource.has(join.to) || siblingTargets.has(join.to)) &&
+          joinReferencesExistingColumns(join, columnsBySource),
+      );
+    if (joins.length > 0) {
+      preservedJoins.set(sourceName, joins);
+    }
+  }
+
+  return { sourceNames, descriptions, preservedJoins, usage };
 }
 
 /**
@@ -380,7 +423,7 @@ export interface KtxScanDescriptionResumeStore {
     inputHash: string;
     snapshot: KtxSchemaSnapshot;
     descriptionUpdates: LocalDescriptionUpdates;
-    changedTableNames: ReadonlySet<string>;
+    changedTables: ReadonlySet<KtxTableRefKey>;
   }): Promise<void>;
 }
 
@@ -411,7 +454,7 @@ export function createKtxScanDescriptionResumeStore(deps: {
         return null;
       }
     },
-    async flush({ inputHash, snapshot, descriptionUpdates, changedTableNames }) {
+    async flush({ inputHash, snapshot, descriptionUpdates, changedTables }) {
       const record: DescriptionsProgressRecord = { inputHash, descriptions: descriptionUpdates };
       await writeJsonArtifact(
         deps.project,
@@ -427,7 +470,7 @@ export function createKtxScanDescriptionResumeStore(deps: {
         snapshot,
         descriptionUpdates,
         dryRun: false,
-        onlyChangedTableNames: changedTableNames,
+        onlyChangedTables: changedTables,
       });
     },
   };
@@ -469,6 +512,7 @@ export async function writeLocalScanManifestShards(
   const { shards } = buildLiveDatabaseManifestShards({
     connectionType: input.driver.toUpperCase(),
     tables: snapshotTablesToManifestData(input.snapshot, input.descriptionUpdates),
+    sourceNames: existing.sourceNames,
     joins: relationshipJoins(input.snapshot, input.relationshipUpdate),
     existingDescriptions: existing.descriptions,
     existingPreservedJoins: existing.preservedJoins,
@@ -477,9 +521,11 @@ export async function writeLocalScanManifestShards(
     mapColumnType: (dimensionType) => dimensionType,
   });
 
+  const changedRefs =
+    input.onlyChangedTables && new Set([...input.onlyChangedTables].map((key) => tableRefText(tableRefFromKey(key))));
   const manifestShards: string[] = [];
   for (const [shardKey, shard] of [...shards.entries()].sort(([left], [right]) => left.localeCompare(right))) {
-    if (input.onlyChangedTableNames && !Object.keys(shard.tables).some((table) => input.onlyChangedTableNames!.has(table))) {
+    if (changedRefs && !Object.values(shard.tables).some((entry) => changedRefs.has(entry.table))) {
       continue;
     }
     const path = `${schemaDir(input.connectionId)}/${shardKey}.yaml`;
