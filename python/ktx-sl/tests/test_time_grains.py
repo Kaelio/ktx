@@ -37,3 +37,43 @@ def test_grain_case_gives_one_column():
     assert "ts_Month" not in sql
     # once in SELECT, once in GROUP BY
     assert sql.count("DATE_TRUNC('month', events.ts)") == 2
+
+
+ROWS = [
+    (1, "2026-01-05 09:10:12"),
+    (2, "2026-01-05 09:10:12"),
+    (3, "2026-01-05 09:10:48"),
+    (4, "2026-01-05 09:11:30"),
+]
+
+
+def _run_sqlite(grain: str) -> list[tuple]:
+    db = sqlite3.connect(":memory:")
+    db.execute("create table events(id integer, ts text)")
+    db.executemany("insert into events values (?, ?)", ROWS)
+    return db.execute(_sql("sqlite", grain)).fetchall()
+
+
+def test_sqlite_minute_buckets():
+    assert _run_sqlite("minute") == [
+        ("2026-01-05 09:10:00", 3),
+        ("2026-01-05 09:11:00", 1),
+    ]
+
+
+def test_sqlite_second_buckets():
+    assert _run_sqlite("second") == [
+        ("2026-01-05 09:10:12", 2),
+        ("2026-01-05 09:10:48", 1),
+        ("2026-01-05 09:11:30", 1),
+    ]
+
+
+def test_mysql_minute_and_second_keep_time_of_day():
+    # CI has no MySQL; the PR shows the same SQL run on MySQL 8.
+    minute = _sql("mysql", "minute")
+    second = _sql("mysql", "second")
+    assert "DATE_FORMAT(events.ts, '%Y-%m-%d %H:%i:00')" in minute
+    # sqlglot writes %H:%i:%s as the equivalent %T
+    assert "DATE_FORMAT(events.ts, '%Y-%m-%d %T')" in second
+    assert "DATE(DATE_FORMAT" not in minute + second

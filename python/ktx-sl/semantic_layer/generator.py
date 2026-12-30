@@ -1040,6 +1040,8 @@ class SqlGenerator:
         "month": "%Y-%m-01",
         "day": "%Y-%m-%d",
         "hour": "%Y-%m-%d %H:00:00",
+        "minute": "%Y-%m-%d %H:%M:00",
+        "second": "%Y-%m-%d %H:%M:%S",
         "quarter": None,
         "week": None,
     }
@@ -1102,6 +1104,8 @@ class SqlGenerator:
         "week": "%Y-%m-%d",
         "day": "%Y-%m-%d",
         "hour": "%Y-%m-%d %H:00:00",
+        "minute": "%Y-%m-%d %H:%i:00",
+        "second": "%Y-%m-%d %H:%i:%s",
     }
 
     def _mysql_time_trunc(self, granularity: str, field: str) -> str:
@@ -1116,8 +1120,10 @@ class SqlGenerator:
         fmt = self._MYSQL_DATE_FORMAT.get(granularity)
         if fmt is not None:
             formatted = f"DATE_FORMAT({field}, '{fmt}')"
-            # DATE() would drop the hour.
-            return formatted if granularity == "hour" else f"DATE({formatted})"
+            # DATE() would drop the time of day.
+            if granularity in ("hour", "minute", "second"):
+                return formatted
+            return f"DATE({formatted})"
         logger.warning(
             "Unsupported MySQL granularity '%s', returning raw field", granularity
         )
