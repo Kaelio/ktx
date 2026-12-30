@@ -738,7 +738,7 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
     if (!primaryKeysResult.ok) {
       snapshotWarnings.push(primaryKeysResult.warning);
     }
-    // A foreign key to a partitioned table is also stored once per partition; only the declared one counts.
+    // A foreign key to a partitioned table is also stored once per partition; those copies are left out.
     // Pairing conkey/confkey by ordinality keeps composite keys column-aligned.
     const foreignKeysResult = await tryConstraintQuery(
       { schema, kind: 'foreign_key', isDeniedError },
@@ -762,7 +762,15 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
       JOIN pg_catalog.pg_attribute fa ON fa.attrelid = con.confrelid AND fa.attnum = k.fattnum
       WHERE con.contype = 'f'
         AND n.nspname = $1
-        AND NOT ${isPartition('con.confrelid')}
+        AND NOT EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_inherits inh
+          JOIN pg_catalog.pg_constraint declared ON declared.confrelid = inh.inhparent
+          WHERE inh.inhrelid = con.confrelid
+            AND declared.contype = 'f'
+            AND declared.conrelid = con.conrelid
+            AND declared.conkey = con.conkey
+        )
         ${pgCatalogScopeClause}
       ORDER BY c.relname, a.attname
       `,

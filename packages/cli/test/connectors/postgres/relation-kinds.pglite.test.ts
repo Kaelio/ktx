@@ -18,6 +18,10 @@ describe('KtxPostgresScanConnector relation kinds', () => {
         event_id int, event_day date,
         CONSTRAINT clicks_event_fkey FOREIGN KEY (event_id, event_day) REFERENCES events (id, day)
       );
+      CREATE TABLE clicks_2024 (
+        event_id int, event_day date,
+        CONSTRAINT clicks_2024_event_fkey FOREIGN KEY (event_id, event_day) REFERENCES events_2024 (id, day)
+      );
       CREATE TABLE base (id int);
       CREATE TABLE inherited (extra int) INHERITS (base);
       CREATE MATERIALIZED VIEW daily AS SELECT day, count(*) AS n FROM events GROUP BY day;
@@ -44,6 +48,7 @@ describe('KtxPostgresScanConnector relation kinds', () => {
     expect(snapshot.tables.map((table) => [table.name, table.kind, table.estimatedRows])).toEqual([
       ['base', 'table', null],
       ['clicks', 'table', null],
+      ['clicks_2024', 'table', null],
       ['daily', 'view', null],
       ['events', 'table', null],
       ['inherited', 'table', null],
@@ -58,13 +63,18 @@ describe('KtxPostgresScanConnector relation kinds', () => {
     );
   });
 
-  it('keeps one foreign key to a partitioned table', async () => {
+  it('reads the declared foreign keys to a partitioned table and to a partition, without generated copies', async () => {
     const snapshot = await introspect();
     expect(
-      snapshot.tables
-        .find((table) => table.name === 'clicks')
-        ?.foreignKeys.map((key) => `${key.constraintName}: ${key.fromColumn} -> ${key.toTable}.${key.toColumn}`),
-    ).toEqual(['clicks_event_fkey: event_day -> events.day', 'clicks_event_fkey: event_id -> events.id']);
+      snapshot.tables.flatMap((table) =>
+        table.foreignKeys.map((key) => `${table.name}.${key.fromColumn} -> ${key.toTable}.${key.toColumn}`),
+      ),
+    ).toEqual([
+      'clicks.event_day -> events.day',
+      'clicks.event_id -> events.id',
+      'clicks_2024.event_day -> events_2024.day',
+      'clicks_2024.event_id -> events_2024.id',
+    ]);
   });
 
   it('reads a partition that the scope names', async () => {
