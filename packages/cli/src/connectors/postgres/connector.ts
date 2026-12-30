@@ -20,6 +20,7 @@ import {
   type KtxScanInput,
   type KtxScanWarning,
   type KtxSchemaColumn,
+  type KtxSchemaDimensionType,
   type KtxSchemaForeignKey,
   type KtxSchemaSnapshot,
   type KtxSchemaTable,
@@ -179,8 +180,25 @@ interface PostgresColumnRow {
   table_name: string;
   column_name: string;
   data_type: string;
+  type_category: string | null;
   is_nullable: boolean;
   column_comment: string | null;
+}
+
+// pg_type.typcategory is authoritative where the type name is not: a user-named
+// enum like `candidate_status` is category 'E', not the 'date' its name suggests.
+function dimensionTypeFromCategory(category: string): KtxSchemaDimensionType {
+  switch (category) {
+    case 'N':
+      return 'number';
+    case 'D':
+      return 'time';
+    case 'B':
+      return 'boolean';
+    default:
+      // E enum, S string, A array, G geometric, T timespan, U/C/R/V/I/X/P: not a numeric or date dimension.
+      return 'string';
+  }
 }
 
 interface PostgresPrimaryKeyRow {
@@ -709,11 +727,13 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
         c.relname AS table_name,
         a.attname AS column_name,
         format_type(a.atttypid, a.atttypmod) AS data_type,
+        t.typcategory AS type_category,
         NOT a.attnotnull AS is_nullable,
         d.description AS column_comment
       FROM pg_catalog.pg_attribute a
       JOIN pg_catalog.pg_class c ON a.attrelid = c.oid
       JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
+      JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
       LEFT JOIN pg_catalog.pg_description d
         ON d.objoid = c.oid AND d.objsubid = a.attnum
       WHERE n.nspname = $1
@@ -834,7 +854,9 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
       name: column.column_name,
       nativeType: column.data_type,
       normalizedType: this.dialect.mapDataType(column.data_type),
-      dimensionType: this.dialect.mapToDimensionType(column.data_type),
+      dimensionType: column.type_category
+        ? dimensionTypeFromCategory(column.type_category)
+        : this.dialect.mapToDimensionType(column.data_type),
       nullable: column.is_nullable,
       primaryKey: primaryKeys.has(column.column_name),
       comment: column.column_comment || null,
