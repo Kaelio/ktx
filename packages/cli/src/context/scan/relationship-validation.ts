@@ -49,6 +49,19 @@ export interface KtxValidatedRelationshipDiscoveryCandidate
   keyFormat?: JoinKeyFormat;
 }
 
+const UNCHECKED_REASONS = new Set([
+  'validation_unavailable',
+  'profile_unavailable',
+  'validation_unattempted',
+  'validation_query_failed',
+  'key_format_query_failed',
+]);
+
+/** Whether the data decided the candidate's status, rather than a check that could not run. */
+export function wasKtxRelationshipChecked(candidate: { validation: { reasons: readonly string[] } }): boolean {
+  return !candidate.validation.reasons.some((reason) => UNCHECKED_REASONS.has(reason));
+}
+
 export interface ValidateKtxRelationshipDiscoveryCandidatesInput {
   connectionId: string;
   dialect: KtxSqlDialect | null;
@@ -136,6 +149,7 @@ function keyValuesSql(input: KeyValuesSqlInput): string {
   const parentTable = input.dialect.formatTableName(input.parentTable);
   const childColumn = input.dialect.quoteIdentifier(input.childColumn);
   const parentColumn = input.dialect.quoteIdentifier(input.parentColumn);
+  const parentKey = joinKeySql(parentColumn, input.keyFormat);
   const limit = sqlSuffix(input.dialect.getLimitOffsetClause(input.maxDistinctSourceValues));
   const top = input.dialect.getTopClause(input.maxDistinctSourceValues);
 
@@ -143,7 +157,7 @@ function keyValuesSql(input: KeyValuesSqlInput): string {
     'WITH child_values AS (',
     `SELECT DISTINCT${top ? ` ${top}` : ''} ${joinKeySql(childColumn, input.keyFormat)} AS value FROM ${childTable} WHERE ${childColumn} IS NOT NULL${limit}`,
     '), parent_values AS (',
-    `SELECT DISTINCT ${joinKeySql(parentColumn, input.keyFormat)} AS value, 1 AS matched FROM ${parentTable} WHERE ${parentColumn} IS NOT NULL`,
+    `SELECT ${parentKey} AS value, 1 AS matched, COUNT(*) AS key_rows FROM ${parentTable} WHERE ${parentColumn} IS NOT NULL GROUP BY ${parentKey}`,
     ')',
   ].join(' ');
 }
@@ -155,6 +169,7 @@ function buildCoverageSql(input: KeyValuesSqlInput): string {
     'SELECT',
     '(SELECT COUNT(*) FROM child_values) AS child_distinct,',
     '(SELECT COUNT(*) FROM parent_values) AS parent_distinct,',
+    '(SELECT SUM(key_rows) FROM parent_values) AS parent_rows,',
     ...(input.keyFormat ? [`MAX(CASE WHEN parent_values.matched = 1 THEN ${keyLength} END) AS matched_key_length,`] : []),
     // ClickHouse fills unmatched rows with defaults instead of NULL, so a marker tells them apart.
     'SUM(CASE WHEN parent_values.matched = 1 THEN 1 ELSE 0 END) AS overlap,',
@@ -186,6 +201,7 @@ function buildUnmatchedKeysSql(input: KeyValuesSqlInput): string {
 interface KeyCoverage {
   childDistinct: number;
   parentDistinct: number;
+  parentRows: number;
   overlap: number;
   violationCount: number;
   sourceCoverage: number;
@@ -200,6 +216,7 @@ function keyCoverage(result: KtxQueryResult): KeyCoverage {
   return {
     childDistinct,
     parentDistinct: numberAt(result, 'parent_distinct'),
+    parentRows: numberAt(result, 'parent_rows'),
     overlap,
     violationCount,
     sourceCoverage: childDistinct === 0 ? 0 : overlap / childDistinct,
@@ -305,7 +322,11 @@ function statusFor(input: {
   ) {
     return 'rejected';
   }
-  if (input.score >= input.settings.acceptThreshold && !input.reasons.includes('weak_key_evidence')) {
+  if (
+    input.score >= input.settings.acceptThreshold &&
+    !input.reasons.includes('weak_key_evidence') &&
+    !input.reasons.includes('repeated_target_keys')
+  ) {
     return 'accepted';
   }
   if (input.score >= input.settings.reviewThreshold) {
@@ -399,7 +420,12 @@ export async function validateKtxRelationshipDiscoveryCandidates(
       return reviewWithoutValidation(candidate, input.profiles, 'validation_query_failed');
     }
 
-    const targetUniqueness = targetProfile.uniquenessRatio;
+    // Profiles can cover only a sample, where a key that repeats further on still looks unique.
+    const targetUniqueness = Math.min(
+      targetProfile.uniquenessRatio,
+      coverage.parentRows === 0 ? 0 : coverage.parentDistinct / coverage.parentRows,
+    );
+    const targetRepeats = coverage.parentRows > coverage.parentDistinct;
     const reasons: string[] = [];
     let match: FormattedKeyMatch | null = null;
     if (
@@ -426,6 +452,9 @@ export async function validateKtxRelationshipDiscoveryCandidates(
     if (targetUniqueness < settings.minTargetUniqueness) {
       reasons.push('low_target_uniqueness');
     }
+    if (targetRepeats) {
+      reasons.push('repeated_target_keys');
+    }
     if (match?.weakEvidence) {
       reasons.push('weak_key_evidence');
     }
@@ -435,7 +464,12 @@ export async function validateKtxRelationshipDiscoveryCandidates(
     if (violationRatio > settings.maxViolationRatio) {
       reasons.push('excessive_violations');
     }
-    if (targetUniqueness >= settings.minTargetUniqueness && isCovered(coverage, settings) && !match?.weakEvidence) {
+    if (
+      targetUniqueness >= settings.minTargetUniqueness &&
+      !targetRepeats &&
+      isCovered(coverage, settings) &&
+      !match?.weakEvidence
+    ) {
       reasons.push('validation_passed');
     }
 
