@@ -498,16 +498,21 @@ function hydrate(
     }
   }
 
-  // Lanes hold different things, so their ranks alone can't tell a page about the
-  // query from a column that shares one word with it. Refs the query names go first.
+  // Lanes hold different things, so their ranks can't tell a page about the query
+  // from a column that shares one word with it. A name that makes up half the
+  // query goes first; one mentioned in a longer question only settles equal ranks.
   const shares = namedShares(query, all);
   const maxFused = Math.max(...fused.map((candidate) => candidate.score), 0);
   const ranked = fused
     .flatMap((candidate) => {
       const hit = byId.get(candidate.id);
-      return hit ? [{ hit, score: shares.has(hit) ? 1 + shares.get(hit)! : candidate.score / maxFused }] : [];
+      if (!hit) {
+        return [];
+      }
+      const share = shares.get(hit) ?? 0;
+      return [{ hit, share, score: share >= 0.5 ? 1 + share : candidate.score / maxFused }];
     })
-    .sort((left, right) => right.score - left.score);
+    .sort((left, right) => right.score - left.score || right.share - left.share);
   const maxScore = ranked[0]?.score ?? 0;
   const listed = new Set<CandidateRecord>();
   const refs: KtxDiscoverDataRef[] = [];

@@ -343,6 +343,20 @@ describe('createKtxDiscoverDataService', () => {
       expect(scores).toEqual([...scores].sort((left, right) => right - left));
     });
 
+    it('does not favor a table that a question only mentions', async () => {
+      await seedLibrary();
+
+      const results = await createKtxDiscoverDataService(project).search({
+        query: 'which shelf loss index input includes overdue loans',
+        connectionId: 'warehouse',
+        kinds: ['sl_source', 'sl_dimension'],
+      });
+
+      const ids = results.map((result) => result.id);
+      expect(ids).toContain('overdue_loans');
+      expect(ids[0]).toBe('shelves.loss_total');
+    });
+
     it('does not favor a column name that several tables share', async () => {
       await seedLibrary();
 
