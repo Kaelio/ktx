@@ -582,8 +582,10 @@ metrics:
 `,
       );
 
-      const measure = result.semanticModels[0].measures[0];
-      expect(measure.label).toBe('Revenue (Filtered)');
+      const [total, revenue] = result.semanticModels[0].measures;
+      expect(total).toMatchObject({ name: 'total_revenue', label: 'Total Revenue' });
+      expect(total).not.toHaveProperty('filter');
+      expect(revenue).toMatchObject({ name: 'revenue', label: 'Revenue (Filtered)', filter: "status = 'completed'" });
     });
 
     it('applies metric-level filter to measure with Jinja translation', () => {
@@ -1139,6 +1141,139 @@ metrics:
       // all_orders resolves to order_count (unfiltered metric → base measure)
       expect(derived.dependsOn).toEqual(['large_orders', 'order_count']);
       expect(derived.expr).toBe('large_orders / order_count');
+    });
+  });
+
+  describe('parseFiles — filters of ratio and derived metrics', () => {
+    const orders = yaml`
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    dimensions: []
+    measures:
+      - name: order_total
+        agg: sum
+        expr: amount
+      - name: order_count
+        agg: count
+        expr: id
+metrics:
+  - name: revenue
+    type: simple
+    type_params:
+      measure: order_total
+  - name: order_total
+    type: simple
+    type_params:
+      measure: order_count
+`;
+
+    function parseMetrics(metrics: string) {
+      const { semanticModels, warnings } = parseOne(orders + metrics);
+      expect(warnings).toEqual([]);
+      return semanticModels[0].measures.slice(2).map((measure) => ({
+        name: measure.name,
+        ...(measure.type === 'derived' ? { expr: measure.expr, dependsOn: measure.dependsOn } : {}),
+        ...(measure.filter ? { filter: measure.filter } : {}),
+      }));
+    }
+
+    it('gives a filtered numerator a measure of its own', () => {
+      expect(
+        parseMetrics(yaml`
+  - name: paid_share
+    type: ratio
+    type_params:
+      numerator:
+        name: revenue
+        filter: "{{ Dimension('order__channel') }} = 'paid'"
+      denominator: { name: revenue }
+`),
+      ).toEqual([
+        { name: 'paid_share__numerator', expr: 'order_total', dependsOn: ['order_total'], filter: "channel = 'paid'" },
+        {
+          name: 'paid_share',
+          expr: 'paid_share__numerator / NULLIF(order_total, 0)',
+          dependsOn: ['paid_share__numerator', 'order_total'],
+        },
+      ]);
+    });
+
+    it('filters each input of a derived metric on its own', () => {
+      expect(
+        parseMetrics(yaml`
+  - name: paid_less_organic
+    type: derived
+    type_params:
+      expr: paid - organic + revenue
+      metrics:
+        - { name: revenue, alias: paid, filter: "channel = 'paid'" }
+        - { name: revenue, alias: organic, filter: ["channel = 'organic' OR channel IS NULL", "amount > 0"] }
+        - { name: revenue }
+`),
+      ).toEqual([
+        {
+          name: 'paid_less_organic__paid',
+          expr: 'order_total',
+          dependsOn: ['order_total'],
+          filter: "channel = 'paid'",
+        },
+        {
+          name: 'paid_less_organic__organic',
+          expr: 'order_total',
+          dependsOn: ['order_total'],
+          filter: "(channel = 'organic' OR channel IS NULL) AND amount > 0",
+        },
+        {
+          name: 'paid_less_organic',
+          expr: 'paid_less_organic__paid - paid_less_organic__organic + order_total',
+          dependsOn: ['paid_less_organic__paid', 'paid_less_organic__organic', 'order_total'],
+        },
+      ]);
+    });
+
+    it('keeps the filter of the metric itself', () => {
+      expect(
+        parseMetrics(yaml`
+  - name: paid_order_value
+    type: ratio
+    type_params:
+      numerator: { name: revenue }
+      denominator: { name: order_total }
+    filter: "{{ Dimension('order__channel') }} = 'paid'"
+`),
+      ).toEqual([
+        {
+          name: 'paid_order_value',
+          expr: 'order_total / NULLIF(order_count, 0)',
+          dependsOn: ['order_total', 'order_count'],
+          filter: "channel = 'paid'",
+        },
+      ]);
+    });
+
+    it('combines the filters of a simple metric and its measure', () => {
+      expect(
+        parseMetrics(yaml`
+  - name: large_paid_revenue
+    type: simple
+    type_params:
+      measure: { name: order_total, filter: "amount >= 1000" }
+    filter: "channel = 'paid'"
+`),
+      ).toEqual([{ name: 'large_paid_revenue', filter: "amount >= 1000 AND channel = 'paid'" }]);
+    });
+
+    it('replaces input names all at once when a measure has the name of another metric', () => {
+      expect(
+        parseMetrics(yaml`
+  - name: order_value
+    type: derived
+    type_params:
+      expr: revenue / order_total
+      metrics: [{ name: revenue }, { name: order_total }]
+`),
+      ).toEqual([{ name: 'order_value', expr: 'order_total / order_count', dependsOn: ['order_total', 'order_count'] }]);
     });
   });
 
