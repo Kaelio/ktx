@@ -507,6 +507,7 @@ describe('createKtxMcpServer', () => {
             display: 'public.orders',
             kind: 'table',
             comment: 'Customer orders',
+            description: null,
             estimatedRows: 12,
             columns: [
               {
@@ -517,6 +518,7 @@ describe('createKtxMcpServer', () => {
                 nullable: false,
                 primaryKey: true,
                 comment: null,
+                description: null,
               },
             ],
             foreignKeys: [],
