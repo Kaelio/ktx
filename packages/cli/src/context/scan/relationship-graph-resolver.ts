@@ -4,7 +4,7 @@ import type {
   KtxEnrichedTable,
   KtxRelationshipEndpoint,
 } from './enrichment-types.js';
-import { normalizeKtxRelationshipName } from './relationship-candidates.js';
+import { isWholePrimaryKey, normalizeKtxRelationshipName } from './relationship-candidates.js';
 import { columnProfile, type KtxRelationshipProfileArtifact } from './relationship-profiling.js';
 import type { KtxTableRef } from './types.js';
 import { scoreKtxRelationshipCandidate } from './relationship-scoring.js';
@@ -134,7 +134,7 @@ function candidateIsValidationUnavailable(candidate: KtxValidatedRelationshipDis
 function declaredPrimaryKeys(schema: KtxEnrichedSchema): Map<string, KtxResolvedRelationshipPk> {
   const pks = new Map<string, KtxResolvedRelationshipPk>();
   for (const table of schema.tables.filter((candidate) => candidate.enabled)) {
-    for (const column of table.columns.filter((candidate) => candidate.primaryKey)) {
+    for (const column of table.columns.filter((candidate) => isWholePrimaryKey(table, candidate))) {
       pks.set(targetKey(table.id, column.name), {
         table: table.ref.name,
         columns: [column.name],
@@ -447,21 +447,22 @@ export function resolveKtxRelationshipGraph(
   for (const item of schemaTargetColumns(input.schema)) {
     const key = targetKey(item.table.id, item.column.name);
     const incoming = incomingByTarget.get(key) ?? [];
+    const declared = declaredByKey.get(key);
     const profileOnly =
-      incoming.length === 0 && !item.column.primaryKey
+      incoming.length === 0 && !declared
         ? profileOnlyPkEvidence({
             profiles: input.profiles,
             table: item.table.ref,
             columnName: item.column.name,
           })
         : null;
-    if (incoming.length === 0 && !item.column.primaryKey && !profileOnly) {
+    if (incoming.length === 0 && !declared && !profileOnly) {
       continue;
     }
     const pk = resolveTargetPk({
       table: item.table.ref,
       column: item.column.name,
-      declared: declaredByKey.get(key),
+      declared,
       profiles: input.profiles,
       incoming,
       settings,
