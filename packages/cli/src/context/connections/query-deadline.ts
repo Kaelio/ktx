@@ -35,11 +35,14 @@ export function resolveQueryDeadlineMs(connection: QueryTimeoutConnectionConfig 
   return raw;
 }
 
+/** A statement stopped by the read-query deadline, as opposed to one the database refused. */
+export class KtxQueryDeadlineError extends KtxQueryError {}
+
 /**
  * The canonical, driver-independent timeout error an agent sees regardless of
  * which connector enforced the deadline. Reads in whole seconds. Remote
  * connectors pass the driver's own timeout error as `cause`.
  */
-export function queryDeadlineExceededError(deadlineMs: number, options?: ErrorOptions): KtxQueryError {
-  return new KtxQueryError(`query exceeded ${Math.round(deadlineMs / 1000)}s`, options);
+export function queryDeadlineExceededError(deadlineMs: number, options?: ErrorOptions): KtxQueryDeadlineError {
+  return new KtxQueryDeadlineError(`query exceeded ${Math.round(deadlineMs / 1000)}s`, options);
 }

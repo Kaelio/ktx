@@ -106,7 +106,7 @@ describe('federatedAttachTarget', () => {
       }),
       {},
     );
-    expect(target.secret?.options).toContain('search_path=analytics');
+    expect(target.secret?.options).toContain('search_path="analytics"');
   });
 
   it('emits ssl_mode=REQUIRED for a mysql member with ssl', () => {

@@ -3,7 +3,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 # ── Source Definition Models ──────────────────────────────────────────
@@ -158,6 +158,12 @@ class QueryDimension(BaseModel):
 
     field: str
     granularity: str | None = None
+
+    @field_validator("granularity")
+    @classmethod
+    def _lowercase_granularity(cls, value: str | None) -> str | None:
+        # "Month" and "month" must give the same column, not two.
+        return value.lower() if value else value
 
 
 class SemanticQuery(BaseModel):
