@@ -278,6 +278,28 @@ describe('createKtxEntityDetailsService', () => {
     ]);
   });
 
+  it('applies a corrected description to a column whose name has a dot', async () => {
+    const table = ordersTable();
+    table.columns[1]!.name = 'net.amount';
+    await seedScan({ syncId: 'sync-1', runId: 'scan-1', tables: [table] });
+    for (const [path, content] of Object.entries({
+      '_schema/public.yaml':
+        'tables: { orders: { table: public.orders, columns: [{ name: net.amount, type: string, descriptions: { ai: Gross total } }] } }',
+      'orders.yaml':
+        'name: orders\ncolumn_overrides: [{ name: net_amount, descriptions: { user: Total after refunds } }]',
+    })) {
+      const target = `semantic-layer/warehouse/${path}`;
+      await project.fileStore.writeFile(target, content, 'ktx', 'ktx@example.com', 'seed descriptions');
+    }
+
+    const { results } = await createKtxEntityDetailsService(project).read({
+      connectionId: 'warehouse',
+      entities: [{ table: 'public.orders', columns: ['net.amount'] }],
+    });
+
+    expect(results).toMatchObject([{ columns: [{ name: 'net.amount', description: 'Total after refunds' }] }]);
+  });
+
   it('filters requested columns while keeping full-table foreign keys', async () => {
     await seedScan({ syncId: 'sync-1', runId: 'scan-1' });
     const service = createKtxEntityDetailsService(project);

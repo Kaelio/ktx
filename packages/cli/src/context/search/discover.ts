@@ -1,9 +1,11 @@
 import type { KtxEmbeddingPort } from '../../context/core/embedding.js';
+import { buildTableRef } from '../../context/ingest/adapters/live-database/manifest.js';
 import type { KtxLocalProject } from '../../context/project/project.js';
 import type { KtxScanReport, KtxSchemaTable, KtxTableRef } from '../../context/scan/types.js';
 import { DEFAULT_PRIORITY, resolveDescription } from '../../context/sl/descriptions.js';
 import { loadLocalSlSourceRecords } from '../../context/sl/local-sl.js';
-import { loadTableDescriptions, physicalTableKey, type TableDescriptions } from '../../context/sl/table-descriptions.js';
+import { manifestColumnRenames } from '../../context/sl/semantic-layer.service.js';
+import { loadTableDescriptions, type TableDescriptions } from '../../context/sl/table-descriptions.js';
 import { readLocalKnowledgePage, searchLocalKnowledgePages } from '../wiki/local-knowledge.js';
 import { HybridSearchCore } from '../../context/search/hybrid-search-core.js';
 import type { FusedSearchCandidate, SearchCandidateGenerator } from '../../context/search/types.js';
@@ -122,8 +124,12 @@ function tableRef(table: KtxSchemaTable): KtxTableRef {
   return { catalog: table.catalog, db: table.db, name: table.name };
 }
 
-function physicalKey(connectionId: string, table: string | KtxTableRef, column?: string): string {
-  return JSON.stringify([connectionId, physicalTableKey(table), column ?? null]);
+function physicalKey(connectionId: string, table: string, column?: string): string {
+  return JSON.stringify([connectionId, table, column ?? null]);
+}
+
+function withoutQuotes(table: string): string {
+  return table.replace(/(^|\.)["`[](.+?)["`\]](?=\.|$)/g, '$1$2');
 }
 
 async function readJson<T>(project: KtxLocalProject, path: string): Promise<T> {
@@ -210,7 +216,7 @@ async function slCandidates(
     const sources = await loadLocalSlSourceRecords(project, { connectionId });
     for (const sourceRecord of sources) {
       const source = sourceRecord.source;
-      const table = source.table;
+      const table = source.table && withoutQuotes(source.table);
       if (hasKind(kinds, 'sl_source')) {
         const description = resolveDescription(source.descriptions, { priority: DEFAULT_PRIORITY });
         const matched = bestField(
@@ -335,7 +341,7 @@ async function rawCandidates(
         if (matched) {
           records.push({
             rankScore: matched.score,
-            physicalKey: physicalKey(connectionId, ref),
+            physicalKey: physicalKey(connectionId, buildTableRef(ref.name, ref.catalog, ref.db)),
             ref: {
               kind: 'table',
               id: display,
@@ -353,6 +359,7 @@ async function rawCandidates(
       }
 
       if (hasKind(kinds, 'column')) {
+        const aliases = manifestColumnRenames(table.columns.map((column) => column.name));
         for (const column of table.columns) {
           const columnDescription = scan.descriptions.column(ref, column.name);
           const matched = bestField(
@@ -367,7 +374,7 @@ async function rawCandidates(
           if (matched) {
             records.push({
               rankScore: matched.score,
-              physicalKey: physicalKey(connectionId, ref, column.name),
+              physicalKey: physicalKey(connectionId, buildTableRef(ref.name, ref.catalog, ref.db), aliases.get(column.name) ?? column.name),
               ref: {
                 kind: 'column',
                 id: `${display}.${column.name}`,

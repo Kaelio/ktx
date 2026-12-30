@@ -1,7 +1,9 @@
 import YAML from 'yaml';
 import type { KtxFileStorePort } from '../core/file-store.js';
+import { buildTableRef } from '../ingest/adapters/live-database/manifest.js';
 import type { KtxTableRef } from '../scan/types.js';
 import { DEFAULT_PRIORITY, resolveDescription } from './descriptions.js';
+import { manifestColumnRenames } from './semantic-layer.service.js';
 import { isSlYamlPath, slSourceNameForFile } from './source-files.js';
 
 type Descriptions = Record<string, string>;
@@ -9,6 +11,8 @@ type Descriptions = Record<string, string>;
 interface DescribedEntry {
   descriptions?: Descriptions;
   columns: Map<string, Descriptions>;
+  /** Names the semantic layer gives to columns whose physical name has a dot. */
+  aliases: Map<string, string>;
 }
 
 interface DescribedYaml {
@@ -27,13 +31,6 @@ interface DescribedColumn {
 export interface TableDescriptions {
   table(ref: KtxTableRef): string | null;
   column(ref: KtxTableRef, column: string): string | null;
-}
-
-/** Physical table name without identifier quotes. Case is kept: "Orders" and orders can both exist. */
-export function physicalTableKey(table: string | KtxTableRef): string {
-  const name =
-    typeof table === 'string' ? table : [table.catalog, table.db, table.name].filter((part) => Boolean(part)).join('.');
-  return name.replace(/["`[\]]/g, '');
 }
 
 function withoutNativeComment(descriptions: Descriptions | undefined): string | null {
@@ -64,11 +61,15 @@ export async function loadTableDescriptions(
       throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`);
     }
     for (const [name, table] of Object.entries(shard?.tables ?? {})) {
-      const entry: DescribedEntry = { descriptions: table.descriptions, columns: new Map() };
+      const entry: DescribedEntry = {
+        descriptions: table.descriptions,
+        columns: new Map(),
+        aliases: manifestColumnRenames((table.columns ?? []).map((column) => column.name)),
+      };
       for (const column of table.columns ?? []) {
         entry.columns.set(column.name, column.descriptions ?? {});
       }
-      byTable.set(physicalTableKey(table.table), entry);
+      byTable.set(table.table, entry);
       bySourceName.set(name, entry);
     }
   }
@@ -88,9 +89,8 @@ export async function loadTableDescriptions(
     }
     entry.descriptions = { ...entry.descriptions, ...overlay.descriptions };
     for (const column of overlay.column_overrides ?? []) {
-      const key = entry.columns.has(column.name)
-        ? column.name
-        : [...entry.columns.keys()].find((name) => name.toLowerCase() === column.name.toLowerCase());
+      const wanted = column.name.toLowerCase();
+      const key = [...entry.columns.keys()].find((name) => (entry.aliases.get(name) ?? name).toLowerCase() === wanted);
       if (key === undefined) {
         continue;
       }
@@ -99,7 +99,7 @@ export async function loadTableDescriptions(
   }
 
   return {
-    table: (ref) => withoutNativeComment(byTable.get(physicalTableKey(ref))?.descriptions),
-    column: (ref, column) => withoutNativeComment(byTable.get(physicalTableKey(ref))?.columns.get(column)),
+    table: (ref) => withoutNativeComment(byTable.get(buildTableRef(ref.name, ref.catalog, ref.db))?.descriptions),
+    column: (ref, column) => withoutNativeComment(byTable.get(buildTableRef(ref.name, ref.catalog, ref.db))?.columns.get(column)),
   };
 }

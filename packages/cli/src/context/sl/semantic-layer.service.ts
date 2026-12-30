@@ -1218,7 +1218,7 @@ function manifestColumnExpr(name: string, quoter: ManifestIdentifierQuoter | nul
 // A physical column name may contain '.', but the contract reads a dot in `name`
 // as a table qualification (#337), so dotted names get a deterministic '_' alias.
 // Aliases are unique ignoring case, because overlays look columns up that way.
-function manifestColumnRenames(physicalNames: readonly string[]): Map<string, string> {
+export function manifestColumnRenames(physicalNames: readonly string[]): Map<string, string> {
   const renames = new Map<string, string>();
   const taken = new Set(physicalNames.filter((name) => !name.includes('.')).map((name) => name.toLowerCase()));
   for (const name of physicalNames) {
