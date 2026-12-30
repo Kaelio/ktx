@@ -251,6 +251,17 @@ async function latestScan(project: KtxLocalProject, connectionId: string): Promi
   return { report, rawSourcesDir, tables, descriptions: await loadTableDescriptions(project.fileStore, connectionId) };
 }
 
+/** Pages and sources are compared with the same query, so the provider embeds it once. */
+function embeddingOnce(service: KtxEmbeddingPort, query: string): KtxEmbeddingPort {
+  let embedding: Promise<number[]> | undefined;
+  return {
+    maxBatchSize: service.maxBatchSize,
+    computeEmbedding: (text) =>
+      text === query ? (embedding ??= service.computeEmbedding(query)) : service.computeEmbedding(text),
+    computeEmbeddingsBulk: (texts) => service.computeEmbeddingsBulk(texts),
+  };
+}
+
 function configuredConnectionIds(project: KtxLocalProject, connectionId?: string): string[] {
   return connectionId ? [connectionId] : Object.keys(project.config.connections).sort();
 }
@@ -562,13 +573,16 @@ export function createKtxDiscoverDataService(
       }
       const kinds = new Set(input.kinds ?? ALL_KINDS);
       const terms = queryTerms(query);
-      const wiki = hasKind(kinds, 'wiki') ? await wikiItems(project, input, options, terms) : [];
+      const scope = { ...input, query };
+      const { userId, embeddingService } = options;
+      const lookup = { userId, embeddingService: embeddingService ? embeddingOnce(embeddingService, query) : null };
+      const wiki = hasKind(kinds, 'wiki') ? await wikiItems(project, scope, lookup, terms) : [];
       const semanticLayer =
         hasKind(kinds, 'sl_source') || hasKind(kinds, 'sl_measure') || hasKind(kinds, 'sl_dimension')
-          ? await slItems(project, input, options, kinds, terms)
+          ? await slItems(project, scope, lookup, kinds, terms)
           : [];
       const rawSchema =
-        hasKind(kinds, 'table') || hasKind(kinds, 'column') ? await rawItems(project, input, kinds, terms) : [];
+        hasKind(kinds, 'table') || hasKind(kinds, 'column') ? await rawItems(project, scope, kinds, terms) : [];
       return rankItems(query, terms, [...wiki, ...mergePhysical(semanticLayer, rawSchema)]).slice(0, limit);
     },
   };

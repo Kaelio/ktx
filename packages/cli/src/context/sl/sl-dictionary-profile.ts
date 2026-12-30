@@ -1,7 +1,7 @@
-import YAML from 'yaml';
 import type { KtxLocalProject } from '../../context/project/project.js';
 import { buildTableRef, type LiveDatabaseManifestShard } from '../ingest/adapters/live-database/manifest.js';
 import { isKtxDataDictionaryCandidate, KTX_DATA_DICTIONARY_MAX_DISTINCT_VALUES } from '../../context/scan/data-dictionary.js';
+import { parseStoredYaml } from './parsed-yaml.js';
 import { isSlYamlPath } from './source-files.js';
 
 export interface SlDictionaryEntry {
@@ -61,7 +61,7 @@ async function loadManifestSourceNames(project: KtxLocalProject, connectionId: s
   for (const path of files.filter(isSlYamlPath)) {
     const { content } = await project.fileStore.readFile(path);
     try {
-      const shard = YAML.parse(content) as LiveDatabaseManifestShard | null;
+      const shard = parseStoredYaml(project.fileStore, path, content) as LiveDatabaseManifestShard | null;
       for (const [name, entry] of Object.entries(shard?.tables ?? {})) {
         names.set(entry.table, name);
       }

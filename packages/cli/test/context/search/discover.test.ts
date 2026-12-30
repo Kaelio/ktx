@@ -446,6 +446,23 @@ describe('createKtxDiscoverDataService', () => {
       expect(Number(second?.[1])).toBeLessThan(0.6);
     });
 
+    it('embeds the query once for pages and sources', async () => {
+      await seedLibrary();
+      const embedded: string[] = [];
+      const embeddingService = {
+        maxBatchSize: 8,
+        computeEmbedding: async (text: string) => {
+          embedded.push(text);
+          return [1, 0];
+        },
+        computeEmbeddingsBulk: async (texts: string[]) => texts.map(() => [1, 0]),
+      };
+
+      await createKtxDiscoverDataService(project, { embeddingService }).search({ query: 'refund window' });
+
+      expect(embedded.filter((text) => text === 'refund window')).toHaveLength(1);
+    });
+
     it('does not favor a column name that several tables share', async () => {
       await seedLibrary();
 
@@ -527,6 +544,35 @@ describe('createKtxDiscoverDataService', () => {
     await expect(
       createKtxDiscoverDataService(project).search({ query: 'orders', connectionId: 'warehouse' }),
     ).rejects.toThrow('semantic-layer/warehouse/_schema/public.yaml');
+  });
+
+  it('sees an edited semantic-layer file in the next search', async () => {
+    const write = (description: string) =>
+      project.fileStore.writeFile(
+        'semantic-layer/warehouse/_schema/public.yaml',
+        [
+          'tables:',
+          '  parcels:',
+          '    table: public.parcels',
+          '    descriptions:',
+          `      ai: ${description}`,
+          '    columns:',
+          '      - name: id',
+          '        type: number',
+          '',
+        ].join('\n'),
+        'ktx',
+        'ktx@example.com',
+        'Seed schema',
+      );
+    const service = createKtxDiscoverDataService(project);
+    const summaries = async () =>
+      (await service.search({ query: 'parcels', kinds: ['sl_source'] })).map((ref) => ref.summary);
+
+    await write('Boxes in transit');
+    await expect(summaries()).resolves.toEqual(['Boxes in transit']);
+    await write('Boxes at the depot');
+    await expect(summaries()).resolves.toEqual(['Boxes at the depot']);
   });
 
   it('re-reads the latest scan artifacts on each call', async () => {
