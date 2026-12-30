@@ -502,15 +502,15 @@ class TestFiltersWithOr:
 class TestFilterOnSharedTable:
     """A filter applies to every measure, even if nothing else uses its table."""
 
-    PAID_OR_US = "orders.status = 'paid' OR customers.region = 'us'"
+    FIRST_OR_US = "customers.id = 1 OR customers.region = 'us'"
 
     @pytest.mark.parametrize(
         "filters, expected",
         [
             (["customers.region = 'eu'"], (160, 1)),
-            (["customers.region = 'eu'", "orders.status = 'paid'"], (100, 1)),
-            (["customers.region = 'eu'", PAID_OR_US], (100, 1)),
-            ([PAID_OR_US, "customers.region = 'eu'"], (100, 1)),
+            (["customers.region = 'us'", "customers.id = 1"], (None, 0)),
+            (["customers.region = 'eu'", FIRST_OR_US], (160, 1)),
+            ([FIRST_OR_US, "customers.region = 'eu'"], (160, 1)),
         ],
     )
     def test_two_facts_without_dimensions(self, filters, expected):
@@ -521,6 +521,17 @@ class TestFilterOnSharedTable:
             }
         )
         assert rows == [expected]
+
+    def test_condition_for_one_fact_goes_inside_its_measure(self):
+        rows = _run_on_sales_data(
+            {
+                "measures": [
+                    "sum(case when orders.status = 'paid' then orders.amount end)",
+                    "count(tickets.id)",
+                ],
+            }
+        )
+        assert rows == [(340, 3)]
 
 
 class TestGlobalAggregates:

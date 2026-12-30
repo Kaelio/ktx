@@ -55,7 +55,7 @@ grain, the SQL shape, and the dialect.
 |-------|---------|
 | `measures` | Names of pre-defined measures, or inline expressions like `sum(orders.amount)` |
 | `dimensions` | Columns to group by, optionally with a `granularity` for time fields |
-| `filters` | Predicates on columns or measures, classified into `WHERE` or `HAVING` at planning time. A pre-defined measure used only in a filter is added to the result |
+| `filters` | Predicates on columns or measures, classified into `WHERE` or `HAVING` at planning time. A pre-defined measure used only in a filter is added to the result. A column filter must apply to every measure in the query; otherwise the query is rejected |
 | `segments` | Named filter sets defined on a source, applied as additional predicates |
 | `order_by` | Sort fields with optional direction |
 | `limit` | Row cap on the result |
