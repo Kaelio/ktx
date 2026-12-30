@@ -211,8 +211,11 @@ describe('ktx daemon lifecycle', () => {
   });
 
   it('sanitizes IPv6 CIDR entries from child NO_PROXY env', async () => {
-    vi.stubEnv('NO_PROXY', 'localhost,fd07:b51a:cc66:f0::/64,127.0.0.0/8');
-    vi.stubEnv('no_proxy', '::1,fd00::/8,*.orb.local');
+    // Same value for both names: Windows env vars are case-insensitive, so the
+    // second stub replaces the first there. proxy-env.test.ts covers merging them.
+    const noProxy = 'localhost,fd07:b51a:cc66:f0::/64,127.0.0.0/8,::1,fd00::/8,*.orb.local';
+    vi.stubEnv('NO_PROXY', noProxy);
+    vi.stubEnv('no_proxy', noProxy);
     const spawnDaemon = makeSpawn(5555);
 
     await startManagedPythonDaemon({
