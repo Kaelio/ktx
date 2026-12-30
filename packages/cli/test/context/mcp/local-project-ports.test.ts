@@ -687,9 +687,8 @@ describe('createLocalProjectMcpContextPorts', () => {
         {
           connectionId: 'warehouse',
           coverage: {
-            sampledRows: null,
-            valuesPerColumn: null,
             profiledColumns: 0,
+            fullyListedColumns: 0,
             syncId: null,
             profiledAt: null,
           },
@@ -700,6 +699,7 @@ describe('createLocalProjectMcpContextPorts', () => {
         {
           value: 'paid',
           matches: [],
+          matchCount: 0,
           misses: [{ connectionId: 'warehouse', reason: 'no_profile_artifact' }],
         },
       ],

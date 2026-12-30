@@ -104,9 +104,35 @@ describe('loadLatestSlDictionaryEntries', () => {
     );
 
     await expect(loadLatestSlDictionaryEntries(project, ['warehouse'])).resolves.toEqual([
-      { connectionId: 'warehouse', sourceName: 'orders', columnName: 'status', value: 'settled', cardinality: 2 },
-      { connectionId: 'warehouse', sourceName: 'orders', columnName: 'status', value: 'voided', cardinality: 2 },
+      { connectionId: 'warehouse', sourceName: 'orders', columnName: 'status', value: 'settled', cardinality: 2, complete: false },
+      { connectionId: 'warehouse', sourceName: 'orders', columnName: 'status', value: 'voided', cardinality: 2, complete: false },
     ]);
+  });
+
+  it('prefers the full value list and keeps values that differ only in case', async () => {
+    await project.fileStore.writeFile(
+      'raw-sources/warehouse/live-database/sync-1/enrichment/relationship-profile.json',
+      JSON.stringify({
+        connectionId: 'warehouse',
+        columns: {
+          'orders.status': {
+            table: { catalog: null, db: 'public', name: 'orders' },
+            column: 'status',
+            normalizedType: 'text',
+            distinctCount: 1,
+            sampleValues: ['paid'],
+            distinctValues: ['PAID', 'paid', 'voided'],
+          },
+        },
+      }),
+      'ktx',
+      'ktx@example.com',
+      'Seed profile',
+    );
+
+    const entries = await loadLatestSlDictionaryEntries(project, ['warehouse']);
+    expect(entries.map((entry) => entry.value).sort()).toEqual(['PAID', 'paid', 'voided']);
+    expect(entries.every((entry) => entry.complete && entry.cardinality === 3)).toBe(true);
   });
 
   it('returns an empty list when no relationship profile exists', async () => {

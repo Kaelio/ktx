@@ -46,7 +46,7 @@ describe('createKtxDictionarySearchService', () => {
     );
   }
 
-  it('returns matches and non-authoritative misses across configured connections', async () => {
+  it('returns matches and misses across configured connections', async () => {
     await seedProfile({
       connectionId: 'warehouse',
       syncId: 'sync-1',
@@ -82,9 +82,8 @@ describe('createKtxDictionarySearchService', () => {
         {
           connectionId: 'billing',
           coverage: {
-            sampledRows: null,
-            valuesPerColumn: null,
             profiledColumns: 1,
+            fullyListedColumns: 0,
             syncId: 'sync-2',
             profiledAt: null,
           },
@@ -93,9 +92,8 @@ describe('createKtxDictionarySearchService', () => {
         {
           connectionId: 'warehouse',
           coverage: {
-            sampledRows: null,
-            valuesPerColumn: null,
             profiledColumns: 1,
+            fullyListedColumns: 0,
             syncId: 'sync-1',
             profiledAt: null,
           },
@@ -114,18 +112,46 @@ describe('createKtxDictionarySearchService', () => {
               cardinality: 3,
             },
           ],
-          misses: [{ connectionId: 'billing', reason: 'value_not_in_sample' }],
+          matchCount: 1,
+          misses: [{ connectionId: 'billing', reason: 'value_not_found' }],
         },
         {
           value: 'missing',
           matches: [],
+          matchCount: 0,
           misses: [
-            { connectionId: 'billing', reason: 'value_not_in_sample' },
-            { connectionId: 'warehouse', reason: 'value_not_in_sample' },
+            { connectionId: 'billing', reason: 'value_not_found' },
+            { connectionId: 'warehouse', reason: 'value_not_found' },
           ],
         },
       ],
     });
+  });
+
+  it('returns exact matches first and caps partial ones', async () => {
+    await seedProfile({
+      connectionId: 'warehouse',
+      syncId: 'sync-1',
+      columns: {
+        'orders.city': {
+          table: { catalog: null, db: 'public', name: 'orders' },
+          column: 'city',
+          normalizedType: 'text',
+          distinctCount: 100,
+          distinctValues: [...Array.from({ length: 99 }, (_, index) => `A town ${index}`), 'Town'],
+        },
+      },
+    });
+
+    const response = await createKtxDictionarySearchService(project).search({
+      values: ['town'],
+      connectionId: 'warehouse',
+    });
+
+    expect(response.searched[0]?.coverage).toMatchObject({ profiledColumns: 1, fullyListedColumns: 1 });
+    expect(response.results[0]?.matches[0]?.matchedValue).toBe('Town');
+    expect(response.results[0]?.matches).toHaveLength(50);
+    expect(response.results[0]?.matchCount).toBe(100);
   });
 
   it('distinguishes missing profile artifacts from profiles with no candidate columns', async () => {
@@ -150,9 +176,8 @@ describe('createKtxDictionarySearchService', () => {
         {
           connectionId: 'billing',
           coverage: {
-            sampledRows: null,
-            valuesPerColumn: null,
             profiledColumns: 0,
+            fullyListedColumns: 0,
             syncId: 'sync-empty',
             profiledAt: null,
           },
@@ -161,9 +186,8 @@ describe('createKtxDictionarySearchService', () => {
         {
           connectionId: 'warehouse',
           coverage: {
-            sampledRows: null,
-            valuesPerColumn: null,
             profiledColumns: 0,
+            fullyListedColumns: 0,
             syncId: null,
             profiledAt: null,
           },
@@ -174,6 +198,7 @@ describe('createKtxDictionarySearchService', () => {
         {
           value: 'Acme',
           matches: [],
+          matchCount: 0,
           misses: [
             { connectionId: 'billing', reason: 'no_candidate_columns' },
             { connectionId: 'warehouse', reason: 'no_profile_artifact' },

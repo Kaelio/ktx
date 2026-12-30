@@ -665,6 +665,40 @@ describe('local semantic-layer helpers', () => {
     ]);
   });
 
+  it('keeps a column with many matching values from hiding other sources', async () => {
+    await seedSlSourceFile(project, { connectionId: 'warehouse', sourceName: 'orders', yaml: ORDERS_YAML });
+    await seedSlSourceFile(project, {
+      connectionId: 'warehouse',
+      sourceName: 'stores',
+      yaml: ORDERS_YAML.replaceAll('orders', 'stores'),
+    });
+    const column = (name: string, columnName: string, distinctValues: string[]) => ({
+      table: { catalog: null, db: 'public', name },
+      column: columnName,
+      normalizedType: 'text',
+      distinctCount: distinctValues.length,
+      distinctValues,
+    });
+    await project.fileStore.writeFile(
+      'raw-sources/warehouse/live-database/sync-1/enrichment/relationship-profile.json',
+      JSON.stringify({
+        connectionId: 'warehouse',
+        columns: {
+          'orders.city': column('orders', 'city', Array.from({ length: 150 }, (_, index) => `Zone ${index}`)),
+          'stores.area': column('stores', 'area', ['Zone reserved for wholesale partners']),
+        },
+      }),
+      'ktx',
+      'ktx@example.com',
+      'Seed dictionary profile',
+    );
+
+    const results = await searchLocalSlSources(project, { connectionId: 'warehouse', query: 'zone', limit: 5 });
+
+    expect(results.map((result) => result.name).sort()).toEqual(['orders', 'stores']);
+    expect(results.find((result) => result.name === 'orders')?.dictionaryMatches?.[0]?.values).toHaveLength(5);
+  });
+
   it('adds the token lane alongside lexical matches for normalized query terms', async () => {
     await seedSlSourceFile(project, {
       connectionId: 'warehouse',

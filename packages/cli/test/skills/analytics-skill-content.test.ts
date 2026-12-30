@@ -92,7 +92,7 @@ describe('analytics SKILL.md SQL craft', () => {
     expect(skill).toContain('<rules>');
     expect(skill).toContain('<examples>');
     expect(skill).toContain('Always run `discover_data` before writing SQL.');
-    expect(skill).toContain('Treat a `dictionary_search` miss as non-authoritative.');
+    expect(skill).toContain('It covers text columns with up to 200 distinct values');
     expect(skill).toContain('ARR is reported in cents');
   });
 

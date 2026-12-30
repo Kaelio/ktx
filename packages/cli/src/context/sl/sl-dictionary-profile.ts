@@ -1,5 +1,5 @@
 import type { KtxLocalProject } from '../../context/project/project.js';
-import { defaultKtxDataDictionarySettings, isKtxDataDictionaryCandidate } from '../../context/scan/data-dictionary.js';
+import { isKtxDataDictionaryCandidate, KTX_DATA_DICTIONARY_MAX_DISTINCT_VALUES } from '../../context/scan/data-dictionary.js';
 
 export interface SlDictionaryEntry {
   connectionId: string;
@@ -7,6 +7,8 @@ export interface SlDictionaryEntry {
   columnName: string;
   value: string;
   cardinality: number | null;
+  /** True when the column's entries are all of its values. */
+  complete: boolean;
 }
 
 interface RelationshipProfileColumn {
@@ -16,6 +18,7 @@ interface RelationshipProfileColumn {
   normalizedType?: string;
   distinctCount?: number;
   sampleValues?: unknown[];
+  distinctValues?: unknown[];
 }
 
 interface RelationshipProfileArtifact {
@@ -39,12 +42,11 @@ function normalizedValues(values: unknown[] | undefined): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
   for (const value of values ?? []) {
-    const text = String(value).trim();
-    const key = text.toLowerCase();
-    if (text.length === 0 || seen.has(key)) {
+    const text = String(value);
+    if (text.trim().length === 0 || seen.has(text)) {
       continue;
     }
-    seen.add(key);
+    seen.add(text);
     result.push(text);
   }
   return result.sort((left, right) => left.localeCompare(right));
@@ -62,17 +64,19 @@ function columnEntries(connectionId: string, column: RelationshipProfileColumn):
     return [];
   }
 
-  const cardinality = typeof column.distinctCount === 'number' ? column.distinctCount : null;
-  if (cardinality !== null && cardinality > defaultKtxDataDictionarySettings.cardinalityThreshold) {
+  const sampledCount = typeof column.distinctCount === 'number' ? column.distinctCount : null;
+  const cardinality = column.distinctValues?.length ?? sampledCount;
+  if (cardinality !== null && cardinality > KTX_DATA_DICTIONARY_MAX_DISTINCT_VALUES) {
     return [];
   }
 
-  return normalizedValues(column.sampleValues).map((value) => ({
+  return normalizedValues(column.distinctValues ?? column.sampleValues).map((value) => ({
     connectionId,
     sourceName,
     columnName,
     value,
     cardinality,
+    complete: column.distinctValues !== undefined,
   }));
 }
 

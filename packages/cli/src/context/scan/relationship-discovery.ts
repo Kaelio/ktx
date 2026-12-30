@@ -1,6 +1,7 @@
 import type { KtxLlmRuntimePort } from '../../context/llm/runtime-port.js';
 import type { KtxSqlDialect } from '../connections/dialects.js';
 import type { KtxScanRelationshipConfig } from '../project/config.js';
+import { listKtxDistinctValues } from './distinct-values.js';
 import type { KtxEnrichedRelationship, KtxEnrichedSchema, KtxRelationshipUpdate } from './enrichment-types.js';
 import {
   generateKtxRelationshipDiscoveryCandidates,
@@ -322,6 +323,21 @@ export async function discoverKtxRelationships(
     ...(input.progress ? { progress: input.progress } : {}),
   });
   const compositeRelationships = detectedComposites.filter((candidate) => !formalMetadata.isDeclared(candidate));
+  const joinStopReason = budget.stopReason();
+  if (executor && input.dialect) {
+    // Last, so that a scan short on time finds joins first.
+    const valueWarnings = await listKtxDistinctValues({
+      dialect: input.dialect,
+      schema: input.schema,
+      profile,
+      executor,
+      ctx: input.context,
+      concurrency: input.settings.profileConcurrency,
+      budget,
+      ...(input.progress ? { progress: input.progress } : {}),
+    });
+    warnings.push(...valueWarnings);
+  }
   const inferredAccepted = graph.relationships
     .filter((candidate) => candidate.status === 'accepted')
     .map(relationshipFromResolved);
@@ -342,7 +358,7 @@ export async function discoverKtxRelationships(
     resolvedRelationships: graph.relationships,
   });
   const compositeCounts = compositeSummary(compositeRelationships);
-  const stopReason = budget.stopReason();
+  const stopReason = joinStopReason ?? (input.context.signal?.aborted ? 'aborted' : null);
 
   return {
     relationshipUpdate: {

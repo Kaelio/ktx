@@ -68,7 +68,7 @@ const toolDescriptions = {
   entity_details:
     'Read table and column metadata from the latest live-database scan snapshot. Example: entity_details({ connectionId: "warehouse", entities: [{ table: { catalog: null, db: "public", name: "orders" }, columns: ["id"] }] }).',
   dictionary_search:
-    'Search profile-sampled warehouse values to locate likely source columns for business values. Example: dictionary_search({ values: ["Acme Corp"], connectionId: "warehouse" }).',
+    'Search warehouse column values to find which columns hold a business value. Covers text columns with up to 200 distinct values as of the last scan; ID, date, contact, and free-text columns are left out. When fullyListedColumns equals profiledColumns, a miss means that none of the covered columns holds the value. Example: dictionary_search({ values: ["Acme Corp"], connectionId: "warehouse" }).',
   sl_read_source:
     'Read a semantic-layer YAML source by connection id and source name. Example: sl_read_source({ connectionId: "warehouse", sourceName: "orders" }).',
   sl_query:
@@ -370,9 +370,8 @@ const dictionarySearchOutputSchema = z.object({
     z.object({
       connectionId: z.string(),
       coverage: z.object({
-        sampledRows: z.number().nullable(),
-        valuesPerColumn: z.number().nullable(),
         profiledColumns: z.number(),
+        fullyListedColumns: z.number(),
         syncId: z.string().nullable(),
         profiledAt: z.string().nullable(),
       }),
@@ -391,10 +390,11 @@ const dictionarySearchOutputSchema = z.object({
           cardinality: z.number().nullable(),
         }),
       ),
+      matchCount: z.number(),
       misses: z.array(
         z.object({
           connectionId: z.string(),
-          reason: z.enum(['no_profile_artifact', 'no_candidate_columns', 'value_not_in_sample']),
+          reason: z.enum(['no_profile_artifact', 'no_candidate_columns', 'value_not_found']),
         }),
       ),
     }),
