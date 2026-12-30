@@ -376,6 +376,29 @@ describe('createKtxDiscoverDataService', () => {
       await expect(search('when is a copy written off after a loan')).resolves.toBe('write-off-policy');
     });
 
+    it('keeps the matching table in sight when many pages cover the subject', async () => {
+      await seedLibrary();
+      for (let index = 0; index < 12; index += 1) {
+        await writeLocalKnowledgePage(project, {
+          key: `renewal-rule-${index}`,
+          scope: 'GLOBAL',
+          summary: 'Renewed loans',
+          content: `# Renewal rule ${index}\n\nTimes a loan is renewed before it is overdue, case ${index}.`,
+        });
+      }
+
+      const results = await createKtxDiscoverDataService(project).search({
+        query: 'how many times was each loan renewed before it was overdue',
+        connectionId: 'warehouse',
+      });
+
+      const kinds = results.map((result) => result.kind);
+      expect(kinds.filter((kind) => kind === 'wiki').length).toBeGreaterThan(4);
+      expect(results.slice(0, 3).map((result) => result.id)).toContain('overdue_loans.renewal_count');
+      const scores = results.map((result) => result.score);
+      expect(scores).toEqual([...scores].sort((left, right) => right - left));
+    });
+
     it('ranks a source by the words of its physical table', async () => {
       for (const [name, table, description] of [
         ['activity', 'public.activity', 'Monthly activity'],

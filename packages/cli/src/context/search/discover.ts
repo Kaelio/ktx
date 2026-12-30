@@ -489,6 +489,30 @@ function mergePhysical(semanticLayer: readonly Item[], rawSchema: readonly Item[
   return [...merged, ...rawSchema.filter((item) => !covered.has(item))];
 }
 
+interface RankedRef {
+  ref: Omit<KtxDiscoverDataRef, 'score'>;
+  share: number;
+  score: number;
+}
+
+/**
+ * Keeps many pages on one subject from burying the table that answers, and the other
+ * way round: while both are left, at most two of one side follow each other.
+ */
+function mixSides(ranked: readonly RankedRef[]): RankedRef[] {
+  const pages = ranked.filter(({ ref }) => ref.kind === 'wiki');
+  const data = ranked.filter(({ ref }) => ref.kind !== 'wiki');
+  const mixed: RankedRef[] = [];
+  while (pages.length > 0 && data.length > 0) {
+    const better = pages[0]!.score > data[0]!.score ? pages : data;
+    const lastTwo = mixed.slice(-2).map(({ ref }) => (ref.kind === 'wiki' ? pages : data));
+    const repeated = lastTwo.length === 2 && lastTwo.every((side) => side === better);
+    const side = repeated ? (better === pages ? data : pages) : better;
+    mixed.push(side.shift()!);
+  }
+  return [...mixed, ...pages, ...data];
+}
+
 function rankItems(query: string, terms: readonly string[], items: readonly Item[]): KtxDiscoverDataRef[] {
   const queryWords = new Set(wordsOf(query));
   const relevance = wordRelevance(queryWords, items);
@@ -497,7 +521,7 @@ function rankItems(query: string, terms: readonly string[], items: readonly Item
   const topSimilarity = items.reduce((top, item) => Math.max(top, item.similarity ?? 0), 0) || 1;
 
   const ranked = items
-    .flatMap((item) => {
+    .flatMap((item): RankedRef[] => {
       // Similar meaning alone brings in pages; every column of a similar table would crowd out the rest.
       const match = bestField(item.fields, terms) ?? (item.kind === 'wiki' ? { matchedOn: 'body' as const, text: null } : null);
       if (!match) {
@@ -516,8 +540,13 @@ function rankItems(query: string, terms: readonly string[], items: readonly Item
         right.score - left.score || right.share - left.share || left.ref.id.localeCompare(right.ref.id),
     );
   const topScore = ranked[0]?.score || 1;
-  // 3 decimals is plenty for a relative-rank hint; 6 just spent bytes on noise.
-  return ranked.map(({ ref, score }) => ({ ...ref, score: Number((score / topScore).toFixed(3)) }));
+  const named = ranked.filter(({ score }) => score > 1);
+  let ceiling = 1;
+  return [...named, ...mixSides(ranked.slice(named.length))].map(({ ref, score }) => {
+    ceiling = Math.min(ceiling, score / topScore);
+    // 3 decimals is plenty for a relative-rank hint; 6 just spent bytes on noise.
+    return { ...ref, score: Number(ceiling.toFixed(3)) };
+  });
 }
 
 export function createKtxDiscoverDataService(
