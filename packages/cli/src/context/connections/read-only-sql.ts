@@ -1,8 +1,6 @@
 import { KtxQueryError } from '../../errors.js';
 
-const MUTATING_SQL =
-  /^\s*(insert|update|delete|merge|alter|drop|create|truncate|grant|revoke|copy|call|do|vacuum|analyze|refresh)\b/i;
-const READ_SQL = /^\s*(select|with)\b/i;
+const READ_SQL = /^(select|with)\b/i;
 
 // Agents (and the daemon's sqlglot validator, which ignores comments) routinely
 // emit read-only queries prefixed with `-- ...` or `/* ... */`. Strip leading
@@ -30,6 +28,16 @@ function stripLeadingSqlComments(sql: string): string {
     break;
   }
   return sql.slice(index);
+}
+
+// Only for finding the first keyword of `(select ...) union all (select ...)`:
+// the result is unbalanced and must not be executed.
+function stripLeadingParentheses(sql: string): string {
+  let rest = sql;
+  while (rest.startsWith('(')) {
+    rest = stripLeadingSqlComments(rest.slice(1));
+  }
+  return rest;
 }
 
 // Lexes past one string literal, quoted identifier, or comment starting at
@@ -90,7 +98,7 @@ function assertSingleSqlStatement(sql: string): void {
 
 export function assertReadOnlySql(sql: string): string {
   const trimmed = stripLeadingSqlComments(sql).trim();
-  if (!READ_SQL.test(trimmed) || MUTATING_SQL.test(trimmed)) {
+  if (!READ_SQL.test(stripLeadingParentheses(trimmed))) {
     throw new KtxQueryError('Only read-only SELECT/WITH queries can be executed locally.');
   }
   assertSingleSqlStatement(trimmed);
