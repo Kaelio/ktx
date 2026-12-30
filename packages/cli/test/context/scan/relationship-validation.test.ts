@@ -711,4 +711,68 @@ describe('relationship validation', () => {
       });
     });
   });
+
+  async function validateOrders(input: {
+    parent: string;
+    missingCustomers: number;
+    ordersPerMissing: number;
+    matchedOrders?: number;
+  }) {
+    executor = new InMemorySqliteExecutor();
+    executor.db.exec(`
+      CREATE TABLE ${input.parent} (id INTEGER);
+      CREATE TABLE orders (order_no INTEGER, customer_id INTEGER);
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+        INSERT INTO ${input.parent} SELECT i FROM n;
+      WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < ${(input.matchedOrders ?? 1000) - 1})
+        INSERT INTO orders SELECT i, 1 + i % 100 FROM n;
+      WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < ${input.missingCustomers * input.ordersPerMissing - 1})
+        INSERT INTO orders SELECT 2000 + i, 9000 + i % ${input.missingCustomers} FROM n;
+      INSERT INTO orders VALUES (5000, NULL);
+    `);
+    const testSchema = schema([
+      table(input.parent, [column(input.parent, 'id', { nullable: false })]),
+      table('orders', [column('orders', 'order_no'), column('orders', 'customer_id')]),
+    ]);
+    const shared = {
+      connectionId: 'warehouse',
+      dialect: getSqlDialectForDriver('sqlite'),
+      executor,
+      ctx: { runId: 'validate-test' },
+    };
+    const profiles = await profileKtxRelationshipSchema({ ...shared, driver: 'sqlite', schema: testSchema });
+    const validated = await validateKtxRelationshipDiscoveryCandidates({
+      ...shared,
+      candidates: generateKtxRelationshipDiscoveryCandidates(testSchema, { profiles }),
+      profiles,
+      tableCount: testSchema.tables.length,
+    });
+    return validated.find((candidate) => candidate.from.columns[0] === 'customer_id');
+  }
+
+  it('accepts a join when the keys the parent lacks are on few rows', async () => {
+    const candidate = await validateOrders({ parent: 'customers', missingCustomers: 8, ordersPerMissing: 1 });
+    expect(candidate).toMatchObject({ status: 'accepted', validation: { violationCount: 8 } });
+    expect(candidate?.validation.reasons).toEqual(['few_unmatched_rows', 'validation_passed']);
+  });
+
+  it('accepts a join when exactly the allowed share of rows is unmatched', async () => {
+    const candidate = await validateOrders({
+      parent: 'customers',
+      missingCustomers: 5,
+      ordersPerMissing: 10,
+      matchedOrders: 950,
+    });
+    expect(candidate?.status).toBe('accepted');
+  });
+
+  it.each([
+    ['many rows have no parent', { parent: 'customers', missingCustomers: 8, ordersPerMissing: 10 }],
+    ['many keys have no parent', { parent: 'customers', missingCustomers: 15, ordersPerMissing: 1 }],
+    ['the column names only part of the table name', { parent: 'old_customers', missingCustomers: 8, ordersPerMissing: 1 }],
+  ])('rejects a join with unmatched keys when %s', async (_name, input) => {
+    const candidate = await validateOrders(input);
+    expect(candidate?.status).toBe('rejected');
+    expect(candidate?.validation.reasons).toContain('excessive_violations');
+  });
 });

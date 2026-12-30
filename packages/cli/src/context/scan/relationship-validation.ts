@@ -13,6 +13,7 @@ import {
   type KtxRelationshipProfileArtifact,
   type KtxRelationshipReadOnlyExecutor,
 } from './relationship-profiling.js';
+import { matchedRowCountSql } from './unmatched-join-rows.js';
 import type { KtxProgressPort, KtxQueryResult, KtxScanContext, KtxTableRef } from './types.js';
 
 type KtxValidatedRelationshipStatus = 'accepted' | 'review' | 'rejected';
@@ -23,6 +24,7 @@ interface KtxRelationshipValidationSettings {
   minTargetUniqueness: number;
   minSourceCoverage: number;
   maxViolationRatio: number;
+  maxUnmatchedRowRatio: number;
   maxDistinctSourceValues: number;
   concurrency: number;
   validationBudget?: KtxRelationshipValidationBudget;
@@ -56,6 +58,7 @@ const UNCHECKED_REASONS = new Set([
   'validation_unattempted',
   'validation_query_failed',
   'key_format_query_failed',
+  'row_coverage_query_failed',
 ]);
 
 /** Whether the data decided the candidate's status, rather than a check that could not run. */
@@ -82,6 +85,7 @@ const DEFAULT_SETTINGS: KtxRelationshipValidationSettings = {
   minTargetUniqueness: 0.9,
   minSourceCoverage: 0.9,
   maxViolationRatio: 0.01,
+  maxUnmatchedRowRatio: 0.05,
   maxDistinctSourceValues: 10000,
   concurrency: 4,
 };
@@ -231,6 +235,32 @@ function isCovered(coverage: KeyCoverage, settings: KtxRelationshipValidationSet
 // UUID types are excluded because the database already compares them by value.
 function holdsText(dialect: KtxSqlDialect, profile: KtxRelationshipColumnProfile): boolean {
   return dialect.mapToDimensionType(profile.nativeType) === 'string' && !/uuid|uniqueidentifier/iu.test(profile.nativeType);
+}
+
+// A partly matching name, such as customer_id for old_customers, often points to a copy or to unrelated IDs.
+function namesTargetTable(candidate: KtxRelationshipDiscoveryCandidate): boolean {
+  const { reasons } = candidate.evidence;
+  return reasons.includes('normalized_table_name') || reasons.includes('self_reference');
+}
+
+/** The share of the child's rows with a key that the parent doesn't have. */
+async function unmatchedRowRatio(input: {
+  query: (sql: string, maxRows: number) => Promise<KtxQueryResult>;
+  dialect: KtxSqlDialect;
+  candidate: KtxRelationshipDiscoveryCandidate;
+}): Promise<number> {
+  const { dialect, candidate } = input;
+  const childTable = dialect.formatTableName(candidate.from.table);
+  const childColumn = dialect.quoteIdentifier(singleRelationshipColumn(candidate.from));
+  const result = await input.query(
+    [
+      `SELECT (SELECT COUNT(${childColumn}) FROM ${childTable}) AS key_rows,`,
+      `(${matchedRowCountSql(dialect, candidate.from, candidate.to)}) AS matched_rows`,
+    ].join(' '),
+    1,
+  );
+  const keyRows = numberAt(result, 'key_rows');
+  return keyRows === 0 ? 1 : (keyRows - numberAt(result, 'matched_rows')) / keyRows;
 }
 
 interface FormattedKeyMatch {
@@ -458,13 +488,31 @@ export async function validateKtxRelationshipDiscoveryCandidates(
     if (sourceCoverage < settings.minSourceCoverage) {
       reasons.push('low_source_coverage');
     }
-    if (violationRatio > settings.maxViolationRatio) {
+    // A few child rows can hold many of the keys the parent lacks, such as those of deleted customers.
+    let fewUnmatchedRows = false;
+    if (
+      violationRatio > settings.maxViolationRatio &&
+      sourceCoverage >= settings.minSourceCoverage &&
+      targetUniqueness >= settings.minTargetUniqueness &&
+      !targetRepeats &&
+      namesTargetTable(candidate)
+    ) {
+      try {
+        fewUnmatchedRows = (await unmatchedRowRatio({ query, dialect, candidate })) <= settings.maxUnmatchedRowRatio;
+      } catch (error) {
+        skipOnQueryError(error);
+        reasons.push('row_coverage_query_failed');
+      }
+    }
+    if (fewUnmatchedRows) {
+      reasons.push('few_unmatched_rows');
+    } else if (violationRatio > settings.maxViolationRatio) {
       reasons.push('excessive_violations');
     }
     if (
       targetUniqueness >= settings.minTargetUniqueness &&
       !targetRepeats &&
-      isCovered(coverage, settings) &&
+      (fewUnmatchedRows || isCovered(coverage, settings)) &&
       !match?.weakEvidence
     ) {
       reasons.push('validation_passed');

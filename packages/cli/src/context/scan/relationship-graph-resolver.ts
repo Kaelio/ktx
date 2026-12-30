@@ -388,6 +388,16 @@ function relationshipRank(
   );
 }
 
+// A parent that has all of the keys wins over one that lacks some, such as an old copy of the same table.
+function sourceConflictRank(
+  left: KtxResolvedRelationshipDiscoveryCandidate,
+  right: KtxResolvedRelationshipDiscoveryCandidate,
+): number {
+  const lacksKeys = (candidate: KtxResolvedRelationshipDiscoveryCandidate) =>
+    Number(candidate.validation.reasons.includes('few_unmatched_rows'));
+  return lacksKeys(left) - lacksKeys(right) || relationshipRank(left, right);
+}
+
 function applySourceConflicts(
   relationships: readonly KtxResolvedRelationshipDiscoveryCandidate[],
 ): KtxResolvedRelationshipDiscoveryCandidate[] {
@@ -399,7 +409,7 @@ function applySourceConflicts(
 
   const resolved: KtxResolvedRelationshipDiscoveryCandidate[] = [];
   for (const group of bySource.values()) {
-    const ranked = [...group].sort(relationshipRank);
+    const ranked = [...group].sort(sourceConflictRank);
     let acceptedSeen = false;
     ranked.forEach((relationship, index) => {
       const conflictRank = index + 1;
