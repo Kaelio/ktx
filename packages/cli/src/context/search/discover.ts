@@ -166,6 +166,7 @@ async function wikiCandidates(
   const searchResults = await searchLocalKnowledgePages(project, {
     query: input.query,
     userId: options.userId,
+    connectionId: input.connectionId,
     embeddingService: options.embeddingService ?? null,
     limit: Math.max(input.limit ?? 10, 25),
   });

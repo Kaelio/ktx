@@ -1174,7 +1174,7 @@
           "description": "Natural-language discovery query, e.g. \"monthly orders by customer\"."
         },
         "connectionId": {
-          "description": "Optional connection id. Pass it when user intent pins a specific warehouse.",
+          "description": "Optional connection id. Pass it when user intent pins a specific warehouse. Wiki pages tagged only with other connections are left out.",
           "type": "string",
           "minLength": 1
         },
