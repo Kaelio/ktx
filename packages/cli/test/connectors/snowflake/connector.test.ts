@@ -533,6 +533,38 @@ describe('KtxSnowflakeScanConnector', () => {
     expect(executedSql[0]).toBe('ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 5');
   });
 
+  it.each([
+    { reason: 'a value that does not convert', fields: { code: '100038', sqlState: '22018' }, rejected: true },
+    { reason: 'an object that is missing or not permitted', fields: { code: '002003', sqlState: '42S02' }, rejected: false },
+    { reason: 'a missing permission', fields: { code: '003001', sqlState: '42501' }, rejected: false },
+    { reason: 'a lost connection', fields: { code: 401002 }, rejected: false },
+  ])('reports $reason as KtxQueryError: $rejected', async ({ fields, rejected }) => {
+    createPool.mockReset();
+    createPool.mockReturnValue({
+      use: vi.fn().mockRejectedValue(Object.assign(new Error('driver message'), fields)),
+    });
+    const connector = new KtxSnowflakeScanConnector({
+      connectionId: 'warehouse',
+      connection: {
+        driver: 'snowflake',
+        authMethod: 'password',
+        account: 'acct',
+        warehouse: 'WH',
+        database: 'ANALYTICS',
+        schema_name: 'PUBLIC',
+        username: 'reader',
+        password: 'fixture-pass', // pragma: allowlist secret
+      },
+    });
+
+    const error = await connector
+      .executeReadOnly({ connectionId: 'warehouse', sql: 'select 1 AS one' }, { runId: 'scan-run-1' })
+      .catch((caught: unknown) => caught);
+
+    expect(error instanceof KtxQueryError).toBe(rejected);
+    expect(error).toMatchObject({ message: 'driver message' });
+  });
+
   it('introspects schema, primary keys, comments, row counts, and dimensions', async () => {
     const connector = new KtxSnowflakeScanConnector({
       connectionId: 'warehouse',

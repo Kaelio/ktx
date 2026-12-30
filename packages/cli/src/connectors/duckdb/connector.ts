@@ -29,6 +29,7 @@ import {
   type KtxTableSampleResult,
 } from '../../context/scan/types.js';
 import { scopedTableNames } from '../../context/scan/table-ref.js';
+import { KtxQueryError } from '../../errors.js';
 
 const MAIN_SCHEMA = 'main';
 
@@ -118,6 +119,11 @@ export function duckDbDatabasePathFromConfig(input: DuckDbDatabasePathInput): st
     throw new Error(`Native DuckDB connector requires connections.${input.connectionId}.path or url`);
   }
   return isAbsolute(configuredPath) ? configuredPath : resolve(input.projectDir ?? process.cwd(), configuredPath);
+}
+
+// DuckDB errors carry no code, only this prefix.
+function isDuckDbRejectedQuery(error: Error): boolean {
+  return /^(?:Binder|Catalog|Conversion|Invalid Input|Not implemented|Out of Range) Error:/u.test(error.message);
 }
 
 export class KtxDuckDbScanConnector implements KtxScanConnector {
@@ -292,7 +298,12 @@ export class KtxDuckDbScanConnector implements KtxScanConnector {
 
   private async query(sql: string): Promise<Omit<KtxQueryResult, 'rowCount'>> {
     const connection = await this.db();
-    const reader = await connection.runAndReadAll(assertReadOnlySql(sql));
+    const reader = await connection.runAndReadAll(assertReadOnlySql(sql)).catch((error: unknown) => {
+      if (error instanceof Error && isDuckDbRejectedQuery(error)) {
+        throw new KtxQueryError(error.message, { cause: error });
+      }
+      throw error;
+    });
     const rows = jsonSafeRows(reader);
     return {
       headers: reader.columnNames(),

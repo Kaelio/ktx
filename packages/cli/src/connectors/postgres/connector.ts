@@ -1,6 +1,7 @@
 import { resolveStringReference } from '../shared/string-reference.js';
 import { getSqlDialectForDriver } from '../../context/connections/dialects.js';
 import { resolveQueryDeadlineMs, queryDeadlineExceededError } from '../../context/connections/query-deadline.js';
+import { isRejectedQuerySqlState } from '../../context/connections/rejected-query.js';
 import { assertReadOnlySql, limitSqlForExecution } from '../../context/connections/read-only-sql.js';
 import { tryConstraintQuery } from '../../context/scan/constraint-discovery.js';
 import { scopedTableNames } from '../../context/scan/table-ref.js';
@@ -28,6 +29,7 @@ import {
   type KtxTableSampleResult,
 } from '../../context/scan/types.js';
 import { Pool, types as pgTypes, type CustomTypesConfig } from 'pg';
+import { KtxQueryError } from '../../errors.js';
 
 const PG_OID_TYPE_MAP: Record<number, string> = {
   16: 'boolean',
@@ -855,6 +857,9 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
     } catch (error) {
       if (isPostgresTimeoutError(error)) {
         throw queryDeadlineExceededError(this.deadlineMs, { cause: error });
+      }
+      if (error instanceof Error && isRejectedQuerySqlState((error as { code?: unknown }).code)) {
+        throw new KtxQueryError(error.message, { cause: error });
       }
       throw error;
     } finally {

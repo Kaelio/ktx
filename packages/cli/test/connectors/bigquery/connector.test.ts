@@ -772,6 +772,27 @@ describe('KtxBigQueryScanConnector', () => {
     });
   });
 
+  it.each([
+    { reason: 'invalidQuery', rejected: true },
+    { reason: 'accessDenied', rejected: false },
+    { reason: 'backendError', rejected: false },
+  ])('reports a $reason error as KtxQueryError: $rejected', async ({ reason, rejected }) => {
+    const driverError = Object.assign(new Error('driver message'), { errors: [{ reason, message: 'driver message' }] });
+    const client = fakeClientFactory().createClient({ projectId: 'project-1', credentials: {} });
+    const connector = new KtxBigQueryScanConnector({
+      connectionId: 'warehouse',
+      connection,
+      clientFactory: { createClient: () => ({ ...client, createQueryJob: vi.fn().mockRejectedValue(driverError) }) },
+    });
+
+    const error = await connector
+      .executeReadOnly({ connectionId: 'warehouse', sql: 'select 1 AS one' }, { runId: 'scan-run-1' })
+      .catch((caught: unknown) => caught);
+
+    expect(error instanceof KtxQueryError).toBe(rejected);
+    expect(error).toMatchObject({ message: 'driver message' });
+  });
+
   it('maps a BigQuery job timeout to KtxQueryError', async () => {
     const timeoutError = new Error('Job execution was cancelled: Job timed out after 5000ms');
     const clientFactory: KtxBigQueryClientFactory = {

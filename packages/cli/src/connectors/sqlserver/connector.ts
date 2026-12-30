@@ -28,6 +28,7 @@ import {
 } from '../../context/scan/types.js';
 import sql from 'mssql';
 import { resolveStringReference } from '../shared/string-reference.js';
+import { KtxQueryError } from '../../errors.js';
 
 export interface KtxSqlServerConnectionConfig {
   driver?: string;
@@ -275,6 +276,12 @@ function isDeniedError(error: unknown): boolean {
 // mssql raises a RequestError with code 'ETIMEOUT' once requestTimeout elapses.
 function isSqlServerTimeoutError(error: unknown): boolean {
   return Boolean(error) && typeof error === 'object' && (error as { code?: unknown }).code === 'ETIMEOUT';
+}
+
+// Severity 11, 15 and 16 are errors in the statement. 13 is a deadlock, 14 a missing permission, 17 and up
+// a server problem, and a lost connection has no severity.
+function isSqlServerRejectedQuery(error: unknown): boolean {
+  return [11, 15, 16].includes(Number((error as { class?: unknown } | null)?.class));
 }
 
 function limitSqlForSqlServerExecution(sqlText: string, maxRows: number | undefined): string {
@@ -821,6 +828,9 @@ export class KtxSqlServerScanConnector implements KtxScanConnector {
     } catch (error) {
       if (isSqlServerTimeoutError(error)) {
         throw queryDeadlineExceededError(this.deadlineMs, { cause: error });
+      }
+      if (error instanceof Error && isSqlServerRejectedQuery(error)) {
+        throw new KtxQueryError(error.message, { cause: error });
       }
       throw error;
     }

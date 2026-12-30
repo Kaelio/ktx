@@ -418,6 +418,33 @@ describe('KtxPostgresScanConnector', () => {
     ).toBe('-c search_path=public -c statement_timeout=5000');
   });
 
+  it.each([
+    { reason: 'key columns with different collations', code: '42P22', rejected: true },
+    { reason: 'a value that does not convert', code: '22P02', rejected: true },
+    { reason: 'a missing permission', code: '42501', rejected: false },
+    { reason: 'a server shutdown', code: '57P01', rejected: false },
+    { reason: 'a lost connection', code: 'ECONNRESET', rejected: false },
+  ])('reports $reason as KtxQueryError: $rejected', async ({ code, rejected }) => {
+    const driverError = Object.assign(new Error('driver message'), { code });
+    const connector = new KtxPostgresScanConnector({
+      connectionId: 'warehouse',
+      connection: { driver: 'postgres', host: 'db.example.test', database: 'analytics', username: 'reader' },
+      poolFactory: {
+        createPool: () => ({
+          connect: async () => ({ query: vi.fn().mockRejectedValue(driverError), release: vi.fn() }),
+          end: async () => undefined,
+        }),
+      },
+    });
+
+    const error = await connector
+      .executeReadOnly({ connectionId: 'warehouse', sql: 'select 1' }, { runId: 'scan-run-1' })
+      .catch((caught: unknown) => caught);
+
+    expect(error instanceof KtxQueryError).toBe(rejected);
+    expect(error).toMatchObject({ message: 'driver message' });
+  });
+
   it('maps a Postgres statement_timeout cancellation (57014) to a KtxQueryError', async () => {
     const timeoutError = Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' });
     const poolFactory: KtxPostgresPoolFactory = {

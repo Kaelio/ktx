@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { KtxQueryError } from '../../../src/errors.js';
 import {
   KtxDuckDbScanConnector,
   duckDbDatabasePathFromConfig,
@@ -170,6 +171,17 @@ describe('KtxDuckDbScanConnector', () => {
       { runId: 't' },
     );
     expect(result.rows[0][0]).toBe('9223372036854775807');
+    await c.cleanup();
+  });
+
+  it('reports a comparison DuckDB refuses as KtxQueryError', async () => {
+    const c = connector();
+    const execution = c.executeReadOnly(
+      { connectionId: 'warehouse', sql: "SELECT 1 AS one WHERE 1 = DATE '2020-01-01'" },
+      { runId: 't' },
+    );
+    await expect(execution).rejects.toBeInstanceOf(KtxQueryError);
+    await expect(execution).rejects.toThrow('Unimplemented type for cast');
     await c.cleanup();
   });
 

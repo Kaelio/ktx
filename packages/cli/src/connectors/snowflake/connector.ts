@@ -1,6 +1,7 @@
 import { createPrivateKey } from 'node:crypto';
 import { getSqlDialectForDriver } from '../../context/connections/dialects.js';
 import { resolveQueryDeadlineMs, queryDeadlineExceededError } from '../../context/connections/query-deadline.js';
+import { isRejectedQuerySqlState } from '../../context/connections/rejected-query.js';
 import { jsonSafeBigint } from '../shared/duckdb-json-safe.js';
 import { resolveStringReference } from '../shared/string-reference.js';
 import { assertReadOnlySql, limitSqlForExecution } from '../../context/connections/read-only-sql.js';
@@ -32,6 +33,7 @@ import snowflake from 'snowflake-sdk';
 import type { Bind, Binds, Connection, ConnectionOptions } from 'snowflake-sdk';
 import { assertSafeSnowflakeIdentifier, quoteSnowflakeIdentifier } from './identifiers.js';
 import { configureSnowflakeSdkLogger } from './sdk-logger.js';
+import { KtxQueryError } from '../../errors.js';
 
 export interface KtxSnowflakeConnectionConfig {
   driver?: string;
@@ -404,6 +406,9 @@ class SnowflakeSdkDriver implements KtxSnowflakeDriver {
     } catch (error) {
       if (isSnowflakeTimeoutError(error)) {
         throw queryDeadlineExceededError(this.resolved.deadlineMs, { cause: error });
+      }
+      if (error instanceof Error && isRejectedQuerySqlState((error as { sqlState?: unknown }).sqlState)) {
+        throw new KtxQueryError(error.message, { cause: error });
       }
       const message = error instanceof Error ? error.message : String(error);
       if (/timeout/i.test(message) && /pool|acquire/i.test(message)) {
