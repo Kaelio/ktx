@@ -2739,8 +2739,14 @@ export class IngestBundleRunner {
         await runTrace.event('debug', 'finalization', 'finalization_skipped', { sourceKey: job.sourceKey });
       }
 
+      // Include ALL connection IDs from the project, not just those touched in this run.
+      // Otherwise, refs to sources from other connections would be incorrectly removed as stale.
+      const allProjectConnectionIds = await this.deps.semanticLayerService
+        .forWorktree(sessionWorktree.workdir)
+        .listConnectionIds();
       const repairConnectionIds = [
         ...new Set([
+          ...allProjectConnectionIds,
           ...slConnectionIds,
           ...finalizationTouchedSources.map((source) => source.connectionId),
         ]),

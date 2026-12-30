@@ -188,6 +188,7 @@ const makeDeps = () => {
   };
   const semanticLayerService = {
     forWorktree: vi.fn(),
+    listConnectionIds: vi.fn().mockResolvedValue(['warehouse-2']),
     listFilesForConnection: vi
       .fn()
       .mockImplementation((connectionId: string) =>
