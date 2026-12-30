@@ -113,6 +113,7 @@ export async function importMetricflowSemanticModels(
     try {
       const joins = buildMetricflowJoinsForModel(context.model, validRelationships, sourceNameByModelRef);
       const source = buildMetricflowSemanticModelSource(context, joins, sourceNameByManifestName);
+      qualifyMetricflowCrossModelFilters(source, sourceNameByModelRef);
       const existing =
         preexistingSourceNames.has(context.sourceName) ||
         context.manifestSource?.name === context.sourceName ||
@@ -223,6 +224,25 @@ async function findRenamedManifestSource(
   return source && source.name.toLowerCase() !== matchedTable.name.toLowerCase() ? source : null;
 }
 
+// deep-parse emits a cross-model filter reference as `<modelRef>.<column>`; rewrite the model ref to
+// the joined source name so it matches the join target the semantic engine resolves against.
+function qualifyMetricflowCrossModelFilters(
+  source: { measures?: Array<{ filter?: string }> },
+  sourceNameByModelRef: Map<string, string>,
+): void {
+  for (const [modelRef, sourceName] of sourceNameByModelRef) {
+    if (modelRef === sourceName) {
+      continue;
+    }
+    const pattern = new RegExp(`\\b${modelRef.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.`, 'g');
+    for (const measure of source.measures ?? []) {
+      if (measure.filter) {
+        measure.filter = measure.filter.replace(pattern, `${sourceName}.`);
+      }
+    }
+  }
+}
+
 async function resolveManifestSource(
   semanticLayerService: MetricflowSemanticLayerWriter,
   connectionId: string,
@@ -269,6 +289,7 @@ async function repairSourcesAfterPartialImportFailures(input: {
       repairedJoins,
       input.sourceNameByManifestName,
     );
+    qualifyMetricflowCrossModelFilters(repairedSource, input.sourceNameByModelRef);
     await input.semanticLayerService.writeSource(
       input.connectionId,
       repairedSource as SemanticLayerSource,

@@ -312,7 +312,7 @@ semantic_models:
 
     it('translates TimeDimension references', () => {
       expect(translateMetricflowJinjaFilter("{{ TimeDimension('orders__created_at', 'day') }} > '2024-01-01'")).toBe(
-        "created_at > '2024-01-01'",
+        "DATE_TRUNC('day', created_at) > '2024-01-01'",
       );
     });
 
@@ -347,7 +347,9 @@ semantic_models:
     it('handles combined filter with multiple Jinja references', () => {
       const filter =
         "{{ Dimension('orders__status') }} = 'active' AND {{ TimeDimension('orders__created_at', 'day') }} >= '2024-01-01'";
-      expect(translateMetricflowJinjaFilter(filter)).toBe("status = 'active' AND created_at >= '2024-01-01'");
+      expect(translateMetricflowJinjaFilter(filter)).toBe(
+        "status = 'active' AND DATE_TRUNC('day', created_at) >= '2024-01-01'",
+      );
     });
 
     it('passes through plain SQL unchanged', () => {
@@ -1250,10 +1252,9 @@ metrics:
 
     it.each([
       ["{{ Dimension('order__channel') }} = 'paid'", "channel = 'paid'"],
-      ["{{ TimeDimension('order__ordered_at', 'day') }} >= '2026-12-01'", "created_at >= '2026-12-01'"],
+      ["{{ TimeDimension('order__ordered_at', 'day') }} >= '2026-12-01'", "DATE_TRUNC('day', created_at) >= '2026-12-01'"],
       ["{{ Dimension('order__size') }} = 'small'", "(case when amount >= 10 then '$&' else 'small' end) = 'small'"],
       ["{{ Entity('customer') }} = 7", 'customer_id = 7'],
-      ["{{ Dimension('customer__size') }} = 'small'", "size = 'small'"],
     ])('translates %s', (filter, expected) => {
       expect(parseFilter(filter)).toBe(expected);
     });
@@ -1620,6 +1621,52 @@ semantic_models:
 
       expect(result.relationships).toHaveLength(1);
       expect(result.relationships[0].description).toBeUndefined();
+    });
+  });
+
+  describe('parseFiles — cross-model filters', () => {
+    function twoModels(metricFilter: string) {
+      return parseOne(yaml`
+semantic_models:
+  - name: customers
+    model: ref('customers')
+    entities:
+      - { name: customer, type: primary, expr: id }
+    dimensions:
+      - { name: region, type: categorical }
+      - { name: size, type: categorical, expr: "case when revenue >= 1000 then 'big' else 'small' end" }
+    measures: []
+  - name: orders
+    model: ref('orders')
+    entities:
+      - { name: order, type: primary, expr: id }
+      - { name: customer, type: foreign, expr: customer_id }
+    dimensions: []
+    measures:
+      - { name: order_total, agg: sum, expr: amount }
+metrics:
+  - name: revenue
+    type: simple
+    type_params: { measure: order_total }
+  - name: filtered
+    type: simple
+    type_params: { measure: order_total }
+    filter: "${metricFilter}"
+`);
+    }
+
+    it('qualifies a plain dimension on another model with its model ref', () => {
+      const result = twoModels("{{ Dimension('customer__region') }} = 'us'");
+      const orders = result.semanticModels.find((m) => m.name === 'orders');
+      const measure = orders?.measures.find((m) => (m as { name: string }).name === 'filtered') as { filter?: string };
+      expect(measure.filter).toBe("customers.region = 'us'");
+    });
+
+    it('skips a metric whose cross-model filter uses an expression dimension', () => {
+      const result = twoModels("{{ Dimension('customer__size') }} = 'big'");
+      const orders = result.semanticModels.find((m) => m.name === 'orders');
+      expect(orders?.measures.some((m) => (m as { name: string }).name === 'filtered')).toBe(false);
+      expect(result.warnings.some((w) => w.includes("Metric 'filtered'") && w.includes('cannot resolve'))).toBe(true);
     });
   });
 });
