@@ -651,7 +651,6 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
   ): Promise<KtxSchemaTable[]> {
     if (scopedNames && scopedNames.length === 0) return [];
     const pgCatalogScopeClause = scopedNames ? 'AND c.relname = ANY($2)' : '';
-    const tableConstraintScopeClause = scopedNames ? 'AND tc.table_name = ANY($2)' : '';
     const scopeValues = scopedNames ? [scopedNames] : [];
     const tables = await this.queryRaw<PostgresTableRow>(
       `
@@ -693,20 +692,23 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
       `,
       [schema, ...scopeValues],
     );
+    // information_schema hides constraints from a role that can only SELECT, without any error;
+    // pg_catalog.pg_constraint shows them to every role.
     const primaryKeysResult = await tryConstraintQuery(
       { schema, kind: 'primary_key', isDeniedError },
       () =>
         this.queryRaw<PostgresPrimaryKeyRow>(
           `
-      SELECT tc.table_name, kcu.column_name
-      FROM information_schema.table_constraints tc
-      JOIN information_schema.key_column_usage kcu
-        ON tc.constraint_name = kcu.constraint_name
-        AND tc.table_schema = kcu.table_schema
-      WHERE tc.constraint_type = 'PRIMARY KEY'
-        AND tc.table_schema = $1
-        ${tableConstraintScopeClause}
-      ORDER BY tc.table_name, kcu.ordinal_position
+      SELECT c.relname AS table_name, a.attname AS column_name
+      FROM pg_catalog.pg_constraint con
+      JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS k(attnum, ordinality)
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+      WHERE con.contype = 'p'
+        AND n.nspname = $1
+        ${pgCatalogScopeClause}
+      ORDER BY c.relname, k.ordinality
       `,
           [schema, ...scopeValues],
         ),
@@ -715,10 +717,7 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
     if (!primaryKeysResult.ok) {
       snapshotWarnings.push(primaryKeysResult.warning);
     }
-    // information_schema.constraint_column_usage only lists tables owned by a
-    // currently enabled role, so a non-owner role sees zero foreign keys without
-    // any error. pg_catalog.pg_constraint has no ownership gate, and pairing
-    // conkey/confkey by ordinality keeps composite keys column-aligned.
+    // Pairing conkey/confkey by ordinality keeps composite keys column-aligned.
     const foreignKeysResult = await tryConstraintQuery(
       { schema, kind: 'foreign_key', isDeniedError },
       () =>
