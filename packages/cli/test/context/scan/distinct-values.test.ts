@@ -82,7 +82,7 @@ describe('listKtxDistinctValues', () => {
       concurrency: 2,
       budget: createKtxRelationshipDetectionBudget({ budgetMs: options.budgetMs ?? 60_000 }),
     });
-    return { columns: profile.columns, warnings };
+    return { columns: profile.columns, profileWarnings: profile.warnings, warnings };
   }
 
   const schema: KtxEnrichedSchema = {
@@ -120,14 +120,15 @@ describe('listKtxDistinctValues', () => {
     expect(columns['events.user_id']).not.toHaveProperty('distinctValues');
   });
 
-  it('keeps the samples and warns when the values cannot be read', async () => {
+  it('keeps the samples, warns, and asks for a retry when the values cannot be read', async () => {
     seedEvents();
-    const { columns, warnings } = await profileThenList(schema, {
+    const { columns, profileWarnings, warnings } = await profileThenList(schema, {
       listingExecutor: { executeReadOnly: () => Promise.reject(new Error('query exceeded 30s')) },
     });
 
     expect(columns['events.city']?.sampleValues).toHaveLength(5);
     expect(columns['events.city']).not.toHaveProperty('distinctValues');
+    expect(profileWarnings).toEqual(['value_listing_failed:events:query exceeded 30s']);
     expect(warnings).toEqual([
       expect.objectContaining({
         code: 'statistics_failed',
@@ -139,8 +140,9 @@ describe('listKtxDistinctValues', () => {
 
   it('warns when the time budget runs out first', async () => {
     seedEvents();
-    const { columns, warnings } = await profileThenList(schema, { budgetMs: 0 });
+    const { columns, profileWarnings, warnings } = await profileThenList(schema, { budgetMs: 0 });
 
+    expect(profileWarnings).toEqual([]);
     expect(columns['events.city']).not.toHaveProperty('distinctValues');
     expect(warnings).toEqual([
       expect.objectContaining({ code: 'statistics_failed', message: expect.stringContaining('detectionBudgetMs') }),

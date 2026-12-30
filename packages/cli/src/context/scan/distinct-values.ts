@@ -99,6 +99,8 @@ export async function listKtxDistinctValues(input: ListKtxDistinctValuesInput): 
         await listTableValues(input, table);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        // A profile warning makes the next scan retry instead of reusing this result.
+        input.profile.warnings.push(`value_listing_failed:${table.ref.name}:${message}`);
         warnings.push({
           code: 'statistics_failed',
           message: `Could not list this table's column values, so value search may miss some: ${message}`,
