@@ -158,9 +158,25 @@ export async function validateWuTouchedSources(
   const expanded = expandWithExistingJoinNeighbors(touched, sourcesByConnection);
   const joinTargetIssues = findJoinTargetIssues(touched, sourcesByConnection);
 
+  const existingNamesByConnection = new Map<string, Set<string>>(
+    [...sourcesByConnection].map(([connectionId, sources]) => [
+      connectionId,
+      new Set(sources.map((source) => source.name)),
+    ]),
+  );
+
   const valid: string[] = [];
   const invalid: InvalidWuSource[] = [];
   for (const source of expanded) {
+    // Absent from the composed set with no declaring file: removed by this
+    // change set, so skip it (dangling joins are still reported separately). A
+    // file that exists but failed to compose is NOT skipped — it must error.
+    if (!existingNamesByConnection.get(source.connectionId)?.has(source.sourceName)) {
+      const file = await deps.semanticLayerService.readSourceFile(source.connectionId, source.sourceName);
+      if (!file) {
+        continue;
+      }
+    }
     const key = `${source.connectionId}:${source.sourceName}`;
     const result = await deps.slValidator.validateSingleSource(deps, source.connectionId, source.sourceName);
     const sourceIssues: WuValidationIssue[] = result.errors.map((message) => ({ kind: 'source_validation', message }));
