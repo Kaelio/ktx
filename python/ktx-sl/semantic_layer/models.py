@@ -217,19 +217,20 @@ class ResolvedMeasure(BaseModel):
     description: str | None = None
 
 
-class MeasureGroup(BaseModel):
-    """A group of measures from the same source, for aggregate locality."""
-
-    source_name: str
-    measures: list[ResolvedMeasure]
-    join_path_to_dims: list[str] = []
-
-
 class ResolvedJoin(BaseModel):
     from_source: str
     to_source: str
     on: str
     relationship: str
+
+
+class MeasureGroup(BaseModel):
+    """A group of measures from the same source, for aggregate locality."""
+
+    source_name: str
+    measures: list[ResolvedMeasure]
+    # the paths from this source to every other source of the query
+    joins: list[ResolvedJoin] = []
 
 
 class OrderByClause(BaseModel):

@@ -901,7 +901,7 @@ class TestBug11_PredefinedMeasureViaAlias:
         planner, gen, sources = _make_engine(sources)
         query = SemanticQuery(
             measures=["billing_customer.total_ltv"],
-            dimensions=["shipping_customer.name"],
+            dimensions=["billing_customer.name"],
         )
         plan = planner.plan(query)
         sql = gen.generate(plan, sources)

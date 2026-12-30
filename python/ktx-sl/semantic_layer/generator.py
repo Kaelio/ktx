@@ -220,9 +220,9 @@ class SqlGenerator:
         all_dim_keys = self._build_dim_key_exprs(plan, sources)
 
         # Compute per-CTE reachable dimensions
-        safe_adj = self._build_safe_adjacency(plan)
         per_cte_dims: dict[str, list[dict]] = {}
         for group in plan.measure_groups:
+            safe_adj = self._build_safe_adjacency(group)
             reachable = []
             for dk in all_dim_keys:
                 dim_sources = self._parser.extract_source_refs(dk["expr"])
@@ -383,9 +383,7 @@ class SqlGenerator:
 
         joined_sources = {group.source_name}
         target_sources = self._collect_cte_target_sources(group, plan, dim_keys)
-        join_steps = self._build_group_join_steps(
-            group.source_name, target_sources, plan
-        )
+        join_steps = self._build_group_join_steps(group, target_sources)
         for join, next_source in join_steps:
             if next_source in joined_sources:
                 continue
@@ -806,12 +804,10 @@ class SqlGenerator:
             read=self.dialect,
         )
         return all(
-            any(c.table == source_name for c in agg.this.find_all(exp.Column))
-            and all(isinstance(node, _NULL_PROPAGATING) for node in agg.this.walk())
+            any(c.table == source_name for c in value.find_all(exp.Column))
+            and all(isinstance(node, _NULL_PROPAGATING) for node in value.walk())
             for agg in tree.find_all(exp.AggFunc)
-            # The column of an ordered-set aggregate is in its ORDER BY.
-            if isinstance(agg.this, exp.Expression)
-            and not isinstance(agg.parent, exp.WithinGroup)
+            for value in self._aggregated_values(agg) or [agg]
         )
 
     def _guard_count_divisors(self, expr: str) -> str:
@@ -853,7 +849,9 @@ class SqlGenerator:
             def _inject_filter(node):
                 """Walk the AST and inject CASE WHEN filter into each aggregate's argument."""
                 if isinstance(node, exp.AggFunc):
-                    if isinstance(node.this, exp.Star):
+                    if isinstance(node, exp.Count) and (
+                        node.this is None or isinstance(node.this, exp.Star)
+                    ):
                         # COUNT(*) reads no column, so count a constant instead.
                         node.set("this", exp.Literal.number(1))
                     for value in self._aggregated_values(node):
@@ -885,6 +883,8 @@ class SqlGenerator:
                 return order_keys
 
         value = agg.this
+        if isinstance(value, str):  # ClickHouse: `sumIf(x, c)`, `topK(3)(x)`
+            value = (agg.args.get("params") or agg.expressions or [None])[0]
         if isinstance(value, exp.Order):
             order_keys = [key.this for key in value.expressions]
             value = value.this
@@ -961,11 +961,15 @@ class SqlGenerator:
         return None, None
 
     def _keep_fractions(self, node: exp.Expression) -> exp.Expression:
-        """Divide totals without rounding down, as `/` does between integers.
+        """Divide totals without losing digits, as `/` does between integers.
+
+        ClickHouse gives a decimal quotient the scale of the decimal, and MySQL
+        rounds one between integers to four digits.
 
         A division inside an aggregate, such as `sum(cents / 100)`, stays as written.
         """
-        if Dialect.get_or_raise(self.dialect).TYPED_DIVISION:
+        typed_division = Dialect.get_or_raise(self.dialect).TYPED_DIVISION
+        if typed_division or self.dialect in ("clickhouse", "mysql"):
             for div in list(node.find_all(exp.Div)):
                 if not div.find_ancestor(exp.AggFunc):
                     # `1e0` rather than `1.0`: Athena rounds a decimal quotient to
@@ -1203,7 +1207,7 @@ class SqlGenerator:
         dim_keys: list[dict] | None = None,
     ) -> set[str]:
         """Collect sources needed for this CTE — only safely reachable ones."""
-        safe_adj = self._build_safe_adjacency(plan)
+        safe_adj = self._build_safe_adjacency(group)
         target_sources: set[str] = set()
 
         # Only include dimension sources reachable via safe edges
@@ -1254,12 +1258,13 @@ class SqlGenerator:
 
         return target_sources
 
+    @staticmethod
     def _build_safe_adjacency(
-        self, plan: ResolvedPlan
+        group: MeasureGroup,
     ) -> dict[str, list[tuple[str, ResolvedJoin]]]:
         """Build adjacency graph using only many_to_one and one_to_one edges."""
         adjacency: dict[str, list[tuple[str, ResolvedJoin]]] = {}
-        for join in plan.joins:
+        for join in group.joins:
             if join.relationship in ("many_to_one", "one_to_one"):
                 adjacency.setdefault(join.from_source, []).append(
                     (join.to_source, join)
@@ -1326,25 +1331,13 @@ class SqlGenerator:
         ]
 
     def _build_group_join_steps(
-        self,
-        source_name: str,
-        target_sources: set[str],
-        plan: ResolvedPlan,
+        self, group: MeasureGroup, target_sources: set[str]
     ) -> list[tuple[ResolvedJoin, str]]:
         if not target_sources:
             return []
+        source_name = group.source_name
 
-        adjacency: dict[str, list[tuple[str, ResolvedJoin]]] = {}
-        for join in plan.joins:
-            if join.relationship in ("many_to_one", "one_to_one"):
-                adjacency.setdefault(join.from_source, []).append(
-                    (join.to_source, join)
-                )
-            if RELATIONSHIP_INVERSE[join.relationship] in ("many_to_one", "one_to_one"):
-                adjacency.setdefault(join.to_source, []).append(
-                    (join.from_source, join)
-                )
-
+        adjacency = self._build_safe_adjacency(group)
         steps: list[tuple[ResolvedJoin, str]] = []
         seen_edges: set[tuple[str, str, str]] = set()
 

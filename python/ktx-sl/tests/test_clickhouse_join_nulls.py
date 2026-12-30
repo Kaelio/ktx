@@ -66,3 +66,20 @@ def test_joins_in_a_sql_source_keep_the_default():
 
 def test_sql_source_without_a_join_is_unchanged():
     assert "join_use_nulls = 0" not in _sql(orders={"sql": "SELECT * FROM orders"})
+
+
+@pytest.mark.parametrize(
+    ("measure", "expected"),
+    [
+        ("count()", "count(CASE WHEN {} THEN 1 END)"),
+        (
+            "uniqExact(coalesce(orders.id, 0))",
+            "uniqExact(CASE WHEN {} THEN coalesce(orders.id, 0) END)",
+        ),
+        ("uniqExact(orders.id)", "uniqExact(orders.id)"),
+    ],
+)
+def test_customers_without_orders_are_not_counted(measure: str, expected: str):
+    orders = {"measures": [{"name": "m", "expr": measure}], "table": "orders"}
+    sql = _sql(orders=orders, measures=["orders.m"])
+    assert expected.format("NOT (orders.customer_id IS NULL)") in sql, sql
