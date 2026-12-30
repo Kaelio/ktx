@@ -1153,19 +1153,9 @@ class QueryPlanner:
 
                 # Also check filter sources for one_to_many fanout
                 if not has_o2m:
-                    for filter_src in filter_sources - dim_sources - {source_name}:
-                        filter_actual = self.graph.alias_map.get(filter_src, filter_src)
-                        if filter_actual == source_actual:
-                            continue
-                        path = self.graph.find_path(source_name, filter_src)
-                        if path and path.has_one_to_many:
-                            raise ValueError(
-                                f"Filter on '{filter_src}' requires a one_to_many join "
-                                f"from measure source '{source_name}', which would cause "
-                                f"incorrect aggregation (fanout). Consider rewriting the "
-                                f"filter as a subquery or adding the filter source as a "
-                                f"dimension source."
-                            )
+                    self._reject_filter_fan_out(
+                        source_name, filter_sources - dim_sources
+                    )
 
                 if has_o2m:
                     measure_groups = [
@@ -1200,6 +1190,8 @@ class QueryPlanner:
                     if path and path.has_one_to_many:
                         has_o2m = True
                         break
+                if not has_o2m:
+                    self._reject_filter_fan_out(mg_name, filter_sources - dim_sources)
                 if has_o2m:
                     return (
                         True,
@@ -1252,6 +1244,24 @@ class QueryPlanner:
             f"Chasm trap: {len(merged_groups)} independent measure sources ({', '.join(merged_groups.keys())})",
             locality_descs,
         )
+
+    def _reject_filter_fan_out(
+        self, source_name: str, filter_sources: set[str]
+    ) -> None:
+        """Reject filters whose join would repeat the rows of the measure source."""
+        source_actual = self.graph.alias_map.get(source_name, source_name)
+        for filter_src in filter_sources - {source_name}:
+            if self.graph.alias_map.get(filter_src, filter_src) == source_actual:
+                continue
+            path = self.graph.find_path(source_name, filter_src)
+            if path and path.has_one_to_many:
+                raise ValueError(
+                    f"Filter on '{filter_src}' requires a one_to_many join "
+                    f"from measure source '{source_name}', which would cause "
+                    f"incorrect aggregation (fanout). Consider rewriting the "
+                    f"filter as a subquery or adding the filter source as a "
+                    f"dimension source."
+                )
 
     def _merge_safe_measure_groups(
         self,

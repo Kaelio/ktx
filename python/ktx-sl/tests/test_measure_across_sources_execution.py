@@ -129,3 +129,33 @@ def test_aggregate_over_joined_rows_stays_one_measure(run):
 def test_aggregate_without_a_source_is_rejected(run):
     with pytest.raises(ValueError, match="ambiguous"):
         run(measures=[f"{PER_NOTE} + count(*)"])
+
+
+@pytest.mark.parametrize(
+    "measures",
+    [
+        ["sum(orders.amount)"],
+        ["sum(orders.amount)", "sum(invoices.total)"],
+        ["sum(invoices.total)", "sum(orders.amount)"],
+    ],
+)
+def test_filter_that_repeats_the_rows_of_one_to_one_sources_is_rejected(run, measures):
+    """Order 1 has three notes, so the join would count its amount three times."""
+    with pytest.raises(ValueError, match="Filter on 'notes' requires a one_to_many"):
+        run(measures=measures, filters=["notes.id > 0"])
+
+
+@pytest.mark.parametrize(
+    "filter_expr", ["orders.amount > 10", "invoices.total > 11", "customers.region > 0"]
+)
+def test_filter_on_one_to_one_sources_keeps_each_row_once(run, filter_expr):
+    rows = run(
+        measures=["sum(orders.amount)", "sum(invoices.total)"], filters=[filter_expr]
+    )
+    first = 0 if "region" in filter_expr else 1
+    assert rows == [
+        {
+            "sum_orders_amount": 60 - 10 * first,
+            "sum_invoices_total": 66 - 11 * first,
+        }
+    ]
