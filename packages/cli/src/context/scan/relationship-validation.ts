@@ -8,6 +8,7 @@ import { MIN_KEY_EVIDENCE_NATS } from './relationship-composite-candidates.js';
 import { type KtxRelationshipDetectionBudget, mapWithBudget } from './relationship-detection-budget.js';
 import { broadestKeyFormat, keyFormatSteps, simplerKeyFormats } from './relationship-key-format.js';
 import {
+  columnProfile,
   type KtxRelationshipColumnProfile,
   type KtxRelationshipProfileArtifact,
   type KtxRelationshipReadOnlyExecutor,
@@ -92,10 +93,6 @@ function mergeSettings(
   settings: Partial<KtxRelationshipValidationSettings> | undefined,
 ): KtxRelationshipValidationSettings {
   return { ...DEFAULT_SETTINGS, ...settings };
-}
-
-function profileKey(table: string, column: string): string {
-  return `${table}.${column}`;
 }
 
 function singleRelationshipColumn(endpointValue: KtxRelationshipEndpoint): string {
@@ -342,8 +339,8 @@ function reviewWithoutValidation(
 ): KtxValidatedRelationshipDiscoveryCandidate {
   const sourceColumn = singleRelationshipColumn(candidate.from);
   const targetColumn = singleRelationshipColumn(candidate.to);
-  const sourceProfile = profiles.columns[profileKey(candidate.from.table.name, sourceColumn)];
-  const targetProfile = profiles.columns[profileKey(candidate.to.table.name, targetColumn)];
+  const sourceProfile = columnProfile(profiles, candidate.from.table, sourceColumn);
+  const targetProfile = columnProfile(profiles, candidate.to.table, targetColumn);
 
   return {
     ...candidate,
@@ -383,8 +380,8 @@ export async function validateKtxRelationshipDiscoveryCandidates(
   ): Promise<KtxValidatedRelationshipDiscoveryCandidate> {
     const sourceColumn = singleRelationshipColumn(candidate.from);
     const targetColumn = singleRelationshipColumn(candidate.to);
-    const sourceProfile = input.profiles.columns[profileKey(candidate.from.table.name, sourceColumn)];
-    const targetProfile = input.profiles.columns[profileKey(candidate.to.table.name, targetColumn)];
+    const sourceProfile = columnProfile(input.profiles, candidate.from.table, sourceColumn);
+    const targetProfile = columnProfile(input.profiles, candidate.to.table, targetColumn);
     if (!sourceProfile || !targetProfile) {
       return reviewWithoutValidation(candidate, input.profiles, 'profile_unavailable');
     }

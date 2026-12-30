@@ -16,7 +16,7 @@ import {
   singularizeKtxRelationshipToken,
 } from './relationship-name-similarity.js';
 export { normalizeKtxRelationshipName } from './relationship-name-similarity.js';
-import type { KtxRelationshipProfileArtifact } from './relationship-profiling.js';
+import { columnProfile, type KtxRelationshipProfileArtifact, profiledRowCount } from './relationship-profiling.js';
 import {
   scoreKtxRelationshipCandidate,
   type KtxRelationshipScoreBreakdown,
@@ -270,14 +270,6 @@ function targetKeyScore(table: KtxEnrichedTable, column: KtxEnrichedColumn): num
   return 0;
 }
 
-function profileColumn(
-  profiles: KtxRelationshipProfileArtifact | undefined,
-  tableName: string,
-  columnName: string,
-) {
-  return profiles?.columns[`${tableName}.${columnName}`] ?? null;
-}
-
 function profileSampleOverlap(input: {
   profiles: KtxRelationshipProfileArtifact | undefined;
   fromTable: KtxEnrichedTable;
@@ -285,18 +277,14 @@ function profileSampleOverlap(input: {
   toTable: KtxEnrichedTable;
   toColumn: KtxEnrichedColumn;
 }): number {
-  const source = profileColumn(input.profiles, input.fromTable.ref.name, input.fromColumn.name);
-  const target = profileColumn(input.profiles, input.toTable.ref.name, input.toColumn.name);
+  const source = input.profiles && columnProfile(input.profiles, input.fromTable.ref, input.fromColumn.name);
+  const target = input.profiles && columnProfile(input.profiles, input.toTable.ref, input.toColumn.name);
   if (!source || !target || source.sampleValues.length === 0 || target.sampleValues.length === 0) {
     return 0;
   }
   const targetValues = new Set(target.sampleValues.map(keyIdentity));
   const overlap = source.sampleValues.filter((value) => targetValues.has(keyIdentity(value))).length;
   return overlap / source.sampleValues.length;
-}
-
-function tableProfileRowCount(profiles: KtxRelationshipProfileArtifact | undefined, tableName: string): number | null {
-  return profiles?.tables.find((table) => table.table.name === tableName)?.rowCount ?? null;
 }
 
 function structuralPriorScore(input: {
@@ -308,8 +296,8 @@ function structuralPriorScore(input: {
     return 0.72;
   }
 
-  const sourceRows = tableProfileRowCount(input.profiles, input.fromTable.ref.name);
-  const targetRows = tableProfileRowCount(input.profiles, input.toTable.ref.name);
+  const sourceRows = input.profiles ? profiledRowCount(input.profiles, input.fromTable.ref) : null;
+  const targetRows = input.profiles ? profiledRowCount(input.profiles, input.toTable.ref) : null;
   if (sourceRows === null || targetRows === null || sourceRows <= 0 || targetRows <= 0) {
     return 0.5;
   }
@@ -332,8 +320,8 @@ function candidateSignalVector(input: {
   valueOverlap: number;
   embeddingSimilarity?: number;
 }): KtxRelationshipSignalVector {
-  const sourceProfile = profileColumn(input.profiles, input.fromTable.ref.name, input.fromColumn.name);
-  const targetProfile = profileColumn(input.profiles, input.toTable.ref.name, input.toColumn.name);
+  const sourceProfile = input.profiles && columnProfile(input.profiles, input.fromTable.ref, input.fromColumn.name);
+  const targetProfile = input.profiles && columnProfile(input.profiles, input.toTable.ref, input.toColumn.name);
   const targetUniqueness = targetProfile?.uniquenessRatio ?? input.targetKeyScore;
   const sourceNonNullness = sourceProfile ? 1 - sourceProfile.nullRate : 0.5;
 
@@ -391,7 +379,7 @@ function targetKeyEvidence(
     return { score: deterministicScore, reasons: ['target_key_like'] };
   }
 
-  const profile = profileColumn(profiles, table.ref.name, column.name);
+  const profile = profiles && columnProfile(profiles, table.ref, column.name);
   if (!profile || profile.uniquenessRatio < 0.98 || profile.nullRate > 0.05) {
     return { score: 0, reasons: [] };
   }
@@ -771,7 +759,7 @@ export function inferKtxRelationshipTargetPks(
   const incoming = new Map<string, { table: string; column: string; scores: number[] }>();
   for (const candidate of candidates) {
     const toColumn = singleRelationshipColumn(candidate.to);
-    const key = `${candidate.to.table.name}.${toColumn}`;
+    const key = `${candidate.to.tableId}.${toColumn}`;
     const item = incoming.get(key) ?? { table: candidate.to.table.name, column: toColumn, scores: [] };
     item.scores.push(candidate.confidence);
     incoming.set(key, item);

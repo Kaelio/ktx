@@ -101,14 +101,6 @@ function refsEqual(left: KtxTableRef, right: KtxTableRef): boolean {
   );
 }
 
-function refKey(ref: KtxTableRef): string {
-  return [ref.catalog, ref.db, ref.name].map((part) => normalize(part)).join('.');
-}
-
-function columnKey(ref: KtxTableRef, column: string): string {
-  return `${refKey(ref)}.${normalize(column)}`;
-}
-
 function readJson<T>(content: string): T {
   return JSON.parse(content) as T;
 }
@@ -249,7 +241,7 @@ export class WarehouseCatalogService {
     const dialect = getDialectForDriver(catalog.driver);
     const profileTables = catalog.profile?.tables ?? [];
     const profileTable = profileTables.find((candidate) => candidate.table && refsEqual(candidate.table, table));
-    const profileColumns = catalog.profile?.columns ?? {};
+    const profileColumns = Object.values(catalog.profile?.columns ?? {});
 
     return {
       connectionId: ref.connectionId,
@@ -262,13 +254,12 @@ export class WarehouseCatalogService {
       description: catalog.descriptions.table(table),
       rowCount: profileTable?.rowCount ?? table.estimatedRows ?? null,
       columns: table.columns.map((column) => {
-        const profileColumn =
-          profileColumns[columnKey(table, column.name)] ??
-          Object.entries(profileColumns).find(
-            ([key, value]) =>
-              normalize(key) === `${normalize(table.name)}.${normalize(column.name)}` ||
-              (value.table && refsEqual(value.table, table) && normalize(value.column) === normalize(column.name)),
-          )?.[1];
+        const profileColumn = profileColumns.find(
+          (profiled) =>
+            profiled.table &&
+            refsEqual(profiled.table, table) &&
+            normalize(profiled.column) === normalize(column.name),
+        );
         return {
           ...column,
           description: catalog.descriptions.column(table, column.name),

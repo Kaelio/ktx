@@ -2,10 +2,12 @@ import type { KtxSqlDialect } from '../connections/dialects.js';
 import { incompatibleBigQueryKeyTypes } from '../connections/bigquery-types.js';
 import type { KtxEnrichedColumn, KtxEnrichedSchema, KtxEnrichedTable, KtxRelationshipType } from './enrichment-types.js';
 import type { KtxRelationshipDetectionBudget } from './relationship-detection-budget.js';
-import type {
-  KtxRelationshipColumnProfile,
-  KtxRelationshipProfileArtifact,
-  KtxRelationshipReadOnlyExecutor,
+import {
+  columnProfile,
+  profiledRowCount,
+  type KtxRelationshipColumnProfile,
+  type KtxRelationshipProfileArtifact,
+  type KtxRelationshipReadOnlyExecutor,
 } from './relationship-profiling.js';
 import type { KtxProgressPort, KtxQueryResult, KtxScanContext, KtxTableRef } from './types.js';
 
@@ -88,22 +90,6 @@ function enabledTables(schema: KtxEnrichedSchema): KtxEnrichedTable[] {
   return schema.tables.filter((table) => table.enabled);
 }
 
-function tableRowCount(profiles: KtxRelationshipProfileArtifact, table: KtxTableRef): number {
-  return (
-    profiles.tables.find(
-      (item) => item.table.name === table.name && item.table.db === table.db && item.table.catalog === table.catalog,
-    )?.rowCount ?? 0
-  );
-}
-
-function profileKey(tableName: string, columnName: string): string {
-  return `${tableName}.${columnName}`;
-}
-
-function profileNullRate(profiles: KtxRelationshipProfileArtifact, tableName: string, columnName: string): number {
-  return profiles.columns[profileKey(tableName, columnName)]?.nullRate ?? 1;
-}
-
 function normalizedColumnName(name: string): string {
   return name
     .toLowerCase()
@@ -123,15 +109,15 @@ function isMeasurement(column: KtxEnrichedColumn, profile: KtxRelationshipColumn
 
 function candidateKeyColumns(table: KtxEnrichedTable, profiles: KtxRelationshipProfileArtifact): KtxEnrichedColumn[] {
   return table.columns.filter((column) => {
-    const profile = profiles.columns[profileKey(table.ref.name, column.name)];
+    const profile = columnProfile(profiles, table.ref, column.name);
     return (
       profile !== undefined && profile.nullRate <= MAX_KEY_COLUMN_NULL_RATE && !isMeasurement(column, profile)
     );
   });
 }
 
-function tupleKey(tableName: string, columns: readonly string[]): string {
-  return `${tableName}.(${columns.join(',')})`;
+function tupleKey(tableId: string, columns: readonly string[]): string {
+  return `${tableId}.(${columns.join(',')})`;
 }
 
 function relationshipKey(input: {
@@ -288,7 +274,7 @@ class CompositeKeyProbe {
     private readonly table: KtxEnrichedTable,
     private readonly input: DiscoverKtxCompositeRelationshipsInput & { executor: KtxRelationshipReadOnlyExecutor },
   ) {
-    this.rowCount = tableRowCount(input.profiles, table.ref);
+    this.rowCount = profiledRowCount(input.profiles, table.ref) ?? 0;
   }
 
   async distinctCount(columns: readonly KtxEnrichedColumn[]): Promise<number> {
@@ -326,7 +312,7 @@ class CompositeKeyProbe {
   /** Profiles can cover only a sample, where a column that repeats further on still looks unique. */
   async hasSingleColumnKey(): Promise<boolean> {
     for (const [index, column] of this.table.columns.entries()) {
-      const profile = this.input.profiles.columns[profileKey(this.table.ref.name, column.name)];
+      const profile = columnProfile(this.input.profiles, this.table.ref, column.name);
       const plausible =
         profile !== undefined &&
         column.dimensionType !== 'time' &&
@@ -381,7 +367,7 @@ class CompositeKeyProbe {
   // A column with many distinct values can make a tuple unique by accident, so those go first.
   private leastKeyLikeFirst(columns: readonly KtxEnrichedColumn[]): KtxEnrichedColumn[] {
     const distinct = (column: KtxEnrichedColumn): number =>
-      this.input.profiles.columns[profileKey(this.table.ref.name, column.name)]?.distinctCount ?? 0;
+      columnProfile(this.input.profiles, this.table.ref, column.name)?.distinctCount ?? 0;
     return [...columns]
       .reverse()
       .sort((left, right) => Number(hasKeyName(left)) - Number(hasKeyName(right)) || distinct(right) - distinct(left));
@@ -412,10 +398,10 @@ function primaryKeyCandidate(input: {
   const columnNames = input.columns.map((column) => column.name);
   const uniquenessRatio = input.distinctCount / input.rowCount;
   const nullRate = Math.max(
-    ...columnNames.map((columnName) => profileNullRate(input.profiles, input.table.ref.name, columnName)),
+    ...columnNames.map((columnName) => columnProfile(input.profiles, input.table.ref, columnName)?.nullRate ?? 1),
   );
   return {
-    id: tupleKey(input.table.ref.name, columnNames),
+    id: tupleKey(input.table.id, columnNames),
     tableId: input.table.id,
     table: input.table.ref,
     columns: columnNames,
@@ -511,9 +497,9 @@ function compositeRelationship(input: {
   };
   return {
     id: relationshipKey({
-      fromTable: from.table.name,
+      fromTable: from.tableId,
       fromColumns: from.columns,
-      toTable: to.table.name,
+      toTable: to.tableId,
       toColumns: to.columns,
     }),
     from,
