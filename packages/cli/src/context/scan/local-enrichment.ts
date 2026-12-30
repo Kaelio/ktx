@@ -400,7 +400,14 @@ async function generateDescriptions(input: {
     const update = enrichedById.get(tableRefKey(tableRef(table)));
     return !update || (input.rewrite && isOutdatedDescriptionUpdate(update));
   });
-  const remaining = input.rewrite && unfinished.length === 0 ? input.snapshot.tables : unfinished;
+  const rewriteAll = input.rewrite && unfinished.length === 0;
+  const remaining = rewriteAll ? input.snapshot.tables : unfinished;
+  if (rewriteAll) {
+    // Tables that this run doesn't reach stay marked, so the next rewrite sends only those.
+    for (const [key, { promptVersion: _promptVersion, ...update }] of enrichedById) {
+      enrichedById.set(key, update);
+    }
+  }
   const recoveredCount = totalTables - remaining.length;
   if (recoveredCount > 0) {
     input.context.logger?.info(

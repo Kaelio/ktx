@@ -359,6 +359,16 @@ describe('descriptions stage incremental persistence + resume', () => {
       });
     });
 
+    it('retries only the failed table of a rewrite that started from current descriptions', async () => {
+      await ingest({ runId: 'run-1', text: 'old' });
+      await ingest({ runId: 'run-2', text: 'new', rewrite: true, fails: (name) => name === 'orders' });
+      expect(await ingest({ runId: 'run-3', text: 'new', rewrite: true })).toEqual({
+        asked: ['orders'],
+        texts: ['new customers', 'new orders', 'new products'],
+        outdated: undefined,
+      });
+    });
+
     it('fails when a rewrite writes nothing, and keeps the old descriptions', async () => {
       await ingest({ runId: 'run-1', text: 'old' });
       await expect(ingest({ runId: 'run-2', rewrite: true, fails: () => true })).rejects.toThrow('backend overloaded');
