@@ -146,6 +146,9 @@ class QueryPlanner:
             self._detect_fan_out(grouped, dimensions, where_filters)
         )
 
+        shared = [d.field for d in dimensions] + where_filters
+        empty_groups = None
+
         # 8. Join from the measures' own source: the shortest path from a dimension
         # can lead around it, such as customers -> favorite product for orders.
         if measure_groups:
@@ -158,10 +161,30 @@ class QueryPlanner:
                     for j in group.joins
                 }.values()
             )
-        elif groups := self._merge_safe_measure_groups(self._by_source(grouped)):
-            joins = self._reroot(
-                self._join_tree(source_refs, next(iter(groups))), anchor_source
-            )
+        elif groups := self._by_source(grouped):
+            root, own = next(iter(groups.items()))
+            joins = self._join_tree(source_refs, root)
+            if anchor_source != root:
+                # Neither table has all the groups: an order may lack a customer, and
+                # a customer an order. Read both.
+                measure_groups = [
+                    MeasureGroup(source_name=root, measures=own, joins=joins)
+                ]
+                needed = set().union(*map(self.parser.extract_source_refs, shared))
+                empty_groups = MeasureGroup(
+                    source_name=anchor_source,
+                    measures=[],
+                    joins=self._needed_joins(
+                        self._reroot(joins, anchor_source), needed
+                    ),
+                )
+        if measure_groups:
+            for group in measure_groups:
+                own = [e for m in group.measures for e in (m.expr, m.filter or "")]
+                refs = map(self.parser.extract_source_refs, shared + own)
+                self._reject_ambiguous_joins(group.joins, set().union(*refs))
+        else:
+            self._reject_ambiguous_joins(joins, source_refs)
         sources_used = {anchor_source}.union(
             *((j.from_source, j.to_source) for j in joins)
         )
@@ -200,6 +223,7 @@ class QueryPlanner:
             fan_out_description=fan_out_desc,
             has_fan_out=has_fan_out,
             measure_groups=measure_groups,
+            empty_groups=empty_groups,
             aggregate_locality=locality_descs,
             where_filters=where_filters,
             having_filters=having_filters,
@@ -387,16 +411,19 @@ class QueryPlanner:
         """The source to aggregate at, given the sources of the query's measures."""
         refs = self.parser.extract_source_refs(measure.expr)
         if not refs:
-            groups = self._merge_safe_measure_groups(
-                {name: [] for name in sorted(measure_sources)}
-            )
-            if len(groups) != 1:
+            if len(measure_sources) != 1:
                 self._raise_sourceless_measure_error(measure.expr, measure_sources)
-            return next(iter(groups))
+            return next(iter(measure_sources))
         candidates = sorted(refs)
         # A maximum can be read from joined rows; a sum would count some twice.
         if len(measure_sources) == 1 and not self._repeatable_aggregates(measure):
             candidates = [*measure_sources, *candidates]
+        return self._row_source(refs, candidates)
+
+    def _row_source(self, refs: set[str], candidates: Sequence[str] = ()) -> str:
+        """The source with one row per joined row of `refs`, such as orders for
+        `sum(orders.quantity * customers.rate)`."""
+        candidates = candidates or sorted(refs)
         return next(
             (
                 name
@@ -697,12 +724,7 @@ class QueryPlanner:
     def _needs_split(self, m: ResolvedMeasure, sources: list[set[str]]) -> bool:
         if m.is_derived:
             return bool(sources)
-        groups = {name: [] for refs in sources for name in sorted(refs)}
-        return (
-            all(len(refs) < 2 for refs in sources)
-            and len(groups) > 1
-            and len(self._merge_safe_measure_groups(groups)) > 1
-        )
+        return all(len(refs) < 2 for refs in sources) and len(set().union(*sources)) > 1
 
     def _base_sources(
         self, m: ResolvedMeasure, by_name: dict[str, ResolvedMeasure]
@@ -856,9 +878,7 @@ class QueryPlanner:
         # Reject nested aggregation (e.g., avg(sum(orders.amount)))
         self._check_nested_aggregation(expr)
 
-        source_name = (
-            inferred_source if inferred_source else sorted(parsed.source_refs)[0]
-        )
+        source_name = inferred_source or self._row_source(parsed.source_refs)
         name = name or self._auto_measure_name(expr)
         return ResolvedMeasure(
             name=name,
@@ -1184,6 +1204,27 @@ class QueryPlanner:
             for e in tree.edges
         ]
 
+    def _reject_ambiguous_joins(
+        self, joins: list[ResolvedJoin], targets: set[str]
+    ) -> None:
+        """Reject a join to `targets` that could use another key.
+
+        Such as an airport that is the origin or the destination.
+        """
+        joined_by = {join.to_source: join for join in joins}
+        for target in sorted(targets):
+            while join := joined_by.get(target):
+                target = join.from_source
+                keys = self.graph.join_conditions(target, join.to_source)
+                if len(keys) > 1:
+                    raise ValueError(
+                        f"'{target}' and '{join.to_source}' are joined in "
+                        f"{len(keys)} ways: {'; '.join(keys)}. Give each of these "
+                        f"joins an `alias` in the semantic layer and use the alias "
+                        f"instead of the joined source's name, such as "
+                        f"'<alias>.<column>'."
+                    )
+
     @staticmethod
     def _reroot(joins: list[ResolvedJoin], root: str) -> list[ResolvedJoin]:
         """The same joins, ordered and directed from `root`."""
@@ -1206,6 +1247,17 @@ class QueryPlanner:
                     continue
                 reached.append(result[-1].to_source)
         return result
+
+    @staticmethod
+    def _needed_joins(
+        joins: list[ResolvedJoin], needed: set[str]
+    ) -> list[ResolvedJoin]:
+        """The joins that lead to `needed`."""
+        needed = set(needed)
+        for join in reversed(joins):  # a join comes after the one it continues
+            if join.to_source in needed:
+                needed.add(join.from_source)
+        return [join for join in joins if join.to_source in needed]
 
     @staticmethod
     def _by_source(
@@ -1241,7 +1293,9 @@ class QueryPlanner:
                 measure_source_refs = self.parser.extract_source_refs(m.expr)
                 other_group_refs = measure_source_refs - {m.source_name}
                 for ref in other_group_refs:
-                    if ref in groups and ref != m.source_name:
+                    if ref in groups and not self._joins_without_repeats(
+                        m.source_name, ref
+                    ):
                         raise ValueError(
                             f"Measure '{m.name}' references multiple independent "
                             f"sources ({m.source_name}, {ref}) that are in separate "
@@ -1300,51 +1354,19 @@ class QueryPlanner:
             self._reject_measure_fan_out(measures)
             return False, [], "No fanout", []
 
-        # Multiple measure sources. Only merge groups that are provably row-safe
-        # (pure one_to_one chains). many_to_one chains are not
-        # safe to flatten because the "one" side measure is duplicated by the
-        # "many" side rows.
-        merged_groups = self._merge_safe_measure_groups(groups)
-
-        if len(merged_groups) <= 1:
-            # All measure sources are on the same safe join chain
-            if merged_groups:
-                mg_name, mg_measures = next(iter(merged_groups.items()))
-                # Still check if there's fanout to dimension sources
-                has_o2m = False
-                for dim_src in dim_sources:
-                    if dim_src == mg_name:
-                        continue
-                    path = self.graph.find_path(mg_name, dim_src)
-                    if path and path.has_one_to_many:
-                        has_o2m = True
-                        break
-                if not has_o2m:
-                    self._reject_filter_fan_out(mg_name, filter_sources - dim_sources)
-                if has_o2m:
-                    return (
-                        True,
-                        [MeasureGroup(source_name=mg_name, measures=mg_measures)],
-                        f"Fanout detected: one_to_many edges from {mg_name} to dimensions",
-                        [f"Pre-aggregate {mg_name} measures before joining"],
-                    )
-            self._reject_measure_fan_out(measures)
-            return False, [], "No fanout", []
-
-        # True chasm trap — independent measure sources that can't be safely merged.
-        # A row filter has to reach every group; each one is aggregated on its own.
+        # Each source is aggregated on its own, one_to_one ones too: accounts without
+        # a profile are missing from the rows of profiles.
+        # A row filter has to reach every group.
         for filter_src in sorted(filter_sources - dim_sources):
             missed = [
                 name
-                for name in merged_groups
+                for name in groups
                 if not self._joins_without_repeats(name, filter_src)
             ]
             if not missed:
                 continue
             unfiltered = ", ".join(
-                m.original_expr or m.name
-                for name in missed
-                for m in merged_groups[name]
+                m.original_expr or m.name for name in missed for m in groups[name]
             )
             raise ValueError(
                 f"Filter on '{filter_src}' can't be applied to {unfiltered}, "
@@ -1356,7 +1378,7 @@ class QueryPlanner:
 
         measure_groups = []
         locality_descs = []
-        for source_name, group_measures in merged_groups.items():
+        for source_name, group_measures in groups.items():
             mg = MeasureGroup(source_name=source_name, measures=group_measures)
             measure_groups.append(mg)
             measure_names = ", ".join(m.name for m in group_measures)
@@ -1367,7 +1389,7 @@ class QueryPlanner:
         return (
             True,
             measure_groups,
-            f"Measures of {', '.join(merged_groups)} were each totaled separately "
+            f"Measures of {', '.join(groups)} were each totaled separately "
             f"before joining, so joins repeat no rows in these totals.",
             locality_descs,
         )
@@ -1407,6 +1429,15 @@ class QueryPlanner:
             if m.is_derived:
                 continue
             for sources in self._repeatable_aggregates(m):
+                root = self._row_source(sources)
+                for ref in sorted(sources):
+                    if not self._joins_without_repeats(root, ref):
+                        raise ValueError(
+                            f"Measure '{m.original_expr or m.name}' would be wrong: "
+                            f"it combines columns of {' and '.join(sorted(sources))}, "
+                            f"and each row of one matches several rows of the other. "
+                            f"Aggregate each of them on its own instead."
+                        )
                 for ref, joined_by in joined:
                     if all(self._repeats_rows(source, ref) for source in sources):
                         name = m.original_expr or m.name
@@ -1456,56 +1487,6 @@ class QueryPlanner:
             values = [c for c in columns if not _is_condition(c)]
             result.append({c.table for c in values or columns} or {m.source_name})
         return result
-
-    def _merge_safe_measure_groups(
-        self,
-        groups: dict[str, list[ResolvedMeasure]],
-    ) -> dict[str, list[ResolvedMeasure]]:
-        """Merge only row-safe measure groups.
-
-        Pure one_to_one chains can be flattened safely.
-        many_to_one chains are intentionally not merged because measures from the
-        "one" side are duplicated by the "many" side rows.
-        """
-
-        def _edge_is_grain_safe(edge) -> bool:
-            if edge.relationship == "one_to_one":
-                return True
-            return edge.relationship == "many_to_one" and self._identifies_row(
-                edge.from_source, edge.from_key_columns
-            )
-
-        def _path_is_grain_safe(path) -> bool:
-            return bool(path) and all(_edge_is_grain_safe(edge) for edge in path.edges)
-
-        final: dict[str, list[ResolvedMeasure]] = {}
-        final_assigned: dict[str, str] = {}
-
-        for name in groups:
-            if name in final_assigned:
-                continue
-            final[name] = list(groups[name])
-            final_assigned[name] = name
-
-            for other in groups:
-                if other == name or other in final_assigned:
-                    continue
-                path_fwd = self.graph.find_path(name, other)
-                path_rev = self.graph.find_path(other, name)
-                if _path_is_grain_safe(path_fwd):
-                    final[name].extend(groups[other])
-                    final_assigned[other] = name
-                elif _path_is_grain_safe(path_rev):
-                    final.setdefault(other, []).extend(final.pop(name, []))
-                    final[other].extend(groups[other])
-                    for k, v in final_assigned.items():
-                        if v == name:
-                            final_assigned[k] = other
-                    final_assigned[name] = other
-                    final_assigned[other] = other
-                    break
-
-        return final
 
     def _classify_filter_clause(
         self,

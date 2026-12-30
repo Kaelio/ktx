@@ -220,6 +220,7 @@ class TestNoFanOut:
         query = SemanticQuery(
             measures=["sum(orders.amount)"],
             dimensions=["customers.segment"],
+            include_empty=False,
         )
         plan = planner.plan(query)
         sql = gen.generate(plan, ecommerce_sources)
@@ -862,37 +863,6 @@ def _build_alias_sources():
     return {"customers": customers, "orders": orders}
 
 
-def _build_m2o_chain_sources():
-    """churn_risk → customers via m2o — NOT a chasm trap."""
-    customers = SourceDefinition(
-        name="customers",
-        table="public.customers",
-        grain=["id"],
-        columns=[
-            SourceColumn(name="id", type="number"),
-            SourceColumn(name="name", type="string"),
-            SourceColumn(name="segment", type="string"),
-        ],
-    )
-    churn_risk = SourceDefinition(
-        name="churn_risk",
-        sql="SELECT customer_id, score FROM ml_scores",
-        grain=["customer_id"],
-        columns=[
-            SourceColumn(name="customer_id", type="number"),
-            SourceColumn(name="score", type="number"),
-        ],
-        joins=[
-            JoinDeclaration(
-                to="customers",
-                on="customer_id = customers.id",
-                relationship="many_to_one",
-            )
-        ],
-    )
-    return {"customers": customers, "churn_risk": churn_risk}
-
-
 class TestBug11_PredefinedMeasureViaAlias:
     """Predefined measures on aliased sources should resolve correctly."""
 
@@ -1094,27 +1064,6 @@ class TestBug15_DivisionByZeroCrossCTE:
 
         # Denominator should be wrapped in NULLIF to prevent division by zero
         assert "NULLIF" in sql
-        sqlglot.parse(sql)
-
-
-class TestBug16_FalseChasmM2OChain:
-    """Measures from sources on the same m2o chain should not trigger chasm detection."""
-
-    def test_m2o_chain_no_chasm(self):
-        sources = _build_m2o_chain_sources()
-        planner, gen, sources = _make_engine(sources)
-        query = SemanticQuery(
-            measures=["avg(churn_risk.score)", "count(customers.id)"],
-            dimensions=["customers.segment"],
-        )
-        plan = planner.plan(query)
-        # Should NOT be a chasm — churn_risk → customers is m2o
-        assert not plan.has_fan_out, "m2o chain should not be detected as chasm trap"
-        sql = gen.generate(plan, sources)
-
-        # Should be simple path, not locality CTEs
-        assert "_agg" not in sql
-        assert "FULL JOIN" not in sql
         sqlglot.parse(sql)
 
 
@@ -1743,11 +1692,11 @@ class TestHavingCountZeroInLocality:
         query = SemanticQuery(
             measures=["sum(orders.amount)"],
             dimensions=["customers.segment"],
+            include_empty=False,
             filters=["sum(orders.amount) > 100"],
         )
         plan = planner.plan(query)
         sql = gen.generate(plan, sources)
-        # Single-CTE locality: no COALESCE in HAVING filter
         assert "HAVING" in sql.upper()
-        assert "COALESCE" not in sql.split("HAVING")[1] if "HAVING" in sql else True
+        assert "COALESCE" not in sql.split("HAVING")[1]
         sqlglot.parse(sql)

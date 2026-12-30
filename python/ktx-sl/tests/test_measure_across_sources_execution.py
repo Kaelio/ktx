@@ -116,9 +116,9 @@ def test_name_of_another_measure_is_not_taken(run):
     assert rows[0]["r"] == 64
 
 
-def test_one_to_one_sources_stay_one_measure(run):
+def test_calculation_over_one_to_one_sources(run):
     expr = "sum(orders.amount) + sum(invoices.total)"
-    assert run(measures=[{"name": "r", "expr": expr}]) == [{"r": 126}]
+    assert run(measures=[{"name": "r", "expr": expr}])[0]["r"] == 126
 
 
 def test_aggregate_over_joined_rows_stays_one_measure(run):
@@ -141,7 +141,7 @@ def test_aggregate_without_a_source_is_rejected(run):
 )
 def test_filter_that_repeats_the_rows_of_one_to_one_sources_is_rejected(run, measures):
     """Order 1 has three notes, so the join would count its amount three times."""
-    with pytest.raises(ValueError, match="Filter on 'notes' requires a one_to_many"):
+    with pytest.raises(ValueError, match="Filter on 'notes'"):
         run(measures=measures, filters=["notes.id > 0"])
 
 

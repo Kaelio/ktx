@@ -109,7 +109,8 @@ inverted, so the planner can traverse from any anchor.
 | `many_to_one` | Safe direction for adding dimensions |
 | `one_to_many` | Multiplies measures and triggers fanout handling |
 | `one_to_one` | Safe in either direction when keys match |
-| Equal-cost paths | Treated as ambiguous; aliases or explicit joins resolve them |
+| Two joins between the same sources | Rejected, since either key could be meant; give each join an `alias` |
+| Other equal-cost paths | One is picked; declare the join you want on the measure's source to choose it |
 
 <figure
   className="not-prose my-8 overflow-hidden rounded-lg border border-fd-border bg-fd-card p-4 shadow-sm"
@@ -298,6 +299,10 @@ source. If more than one source contributes raw measures, the generator
 switches to aggregate locality: each fact is pre-aggregated at its own
 grain inside a CTE, and the CTEs are merged on the shared dimension values at
 the end. Rows with no dimension value form one group across all facts.
+
+Groups add up to the total. When you group revenue by customer segment, orders
+without a customer, or with one that isn't in the customers table, are in a
+group with an empty segment. Filter on the segment to leave them out.
 
 | Naive SQL shape | Semantic-layer SQL shape |
 |-----------------|--------------------------|

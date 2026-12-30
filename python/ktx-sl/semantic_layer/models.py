@@ -247,6 +247,8 @@ class ResolvedPlan(BaseModel):
     fan_out_description: str
     has_fan_out: bool = False
     measure_groups: list[MeasureGroup] = []
+    # reads the dimension groups that have no rows to measure
+    empty_groups: MeasureGroup | None = None
     aggregate_locality: list[str]  # human-readable CTE descriptions
     where_filters: list[str]
     having_filters: list[str]

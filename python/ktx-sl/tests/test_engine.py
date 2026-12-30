@@ -1703,13 +1703,13 @@ class TestJoinConditions:
             (
                 "customer_id = plans.customer_id"
                 " AND day >= plans.starts AND day < plans.ends",
-                [("free", 10), ("pro", 20)],
+                [(None, 40), ("free", 10), ("pro", 20)],
             ),
             (
                 "customer_id = plans.id OR payer_id = plans.id",
                 [("free", 30), ("pro", 40)],
             ),
-            ("plans.id = payer_id", [("free", None), ("pro", 40)]),
+            ("plans.id = payer_id", [(None, 30), ("free", None), ("pro", 40)]),
         ],
     )
     def test_executed_rows(self, on, expected):

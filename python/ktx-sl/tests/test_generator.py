@@ -100,6 +100,7 @@ class TestFanOut:
             {
                 "measures": ["sum(orders.amount)"],
                 "dimensions": ["regions.name"],
+                "include_empty": False,
             },
             ecommerce_sources,
         )
@@ -845,18 +846,19 @@ class TestOrderBySupported:
         ],
     )
     @pytest.mark.parametrize(
-        ("measures", "expr"),
+        ("measures", "dimension", "expr"),
         [
-            (["orders.total_amount"], "SUM(orders.amount)"),
+            (["orders.total_amount"], "orders.status", "SUM(orders.amount)"),
             (
                 ["orders.total_amount", "count(customers.id)"],
+                "customers.segment",
                 "merged_facts.total_amount",
             ),
         ],
         ids=["one_fact", "two_facts"],
     )
     def test_order_by_measure_puts_groups_without_data_last(
-        self, measures, expr, dialect, ascending, descending
+        self, measures, dimension, expr, dialect, ascending, descending
     ):
         engine = SemanticEngine(SOURCES_DIR, dialect=dialect)
         for direction, expected in (
@@ -866,15 +868,15 @@ class TestOrderBySupported:
             sql = engine.query(
                 {
                     "measures": measures,
-                    "dimensions": ["customers.segment"],
+                    "dimensions": [dimension],
                     "order_by": [
                         {"field": "orders.total_amount", "direction": direction},
-                        "customers.segment",
+                        dimension,
                     ],
                 }
             ).sql
             order_by = " ".join(sql.split("ORDER BY")[-1].split())
-            assert order_by.startswith(f"{expected}, segment")
+            assert order_by.startswith(f"{expected}, {dimension.split('.')[1]}")
 
     @pytest.mark.parametrize("dialect", ["mysql", "tsql"])
     @pytest.mark.parametrize("measures", [[], ["orders.total_amount"]])
@@ -1490,7 +1492,7 @@ class TestIncludeEmpty:
         assert "LEFT JOIN" in result.sql.upper()
         assert_valid_sql(result.sql)
 
-    def test_include_empty_false_uses_inner_join(self):
+    def test_include_empty_false_reads_only_measured_groups(self):
         from conftest import make_engine
 
         sources = {
@@ -1529,9 +1531,7 @@ class TestIncludeEmpty:
                 "include_empty": False,
             }
         )
-        sql_upper = result.sql.upper()
-        assert "LEFT JOIN" not in sql_upper
-        assert "JOIN" in sql_upper
+        assert "all_groups" not in result.sql
         assert_valid_sql(result.sql)
 
     def test_include_empty_true_different_from_false(self):
@@ -1945,7 +1945,7 @@ class TestMedianPercentile:
 
 
 class TestSqlSourceWithClause:
-    """BUG 3: SQL sources with inner WITH clauses should not produce nested WITH."""
+    """T-SQL can't read a WITH clause inside a CTE, so its CTEs move to the top."""
 
     def test_sql_source_with_inner_with_clause(self):
         """SQL source containing WITH base AS (...) SELECT ... should not produce nested WITH."""
@@ -1962,7 +1962,7 @@ class TestSqlSourceWithClause:
                 ],
             },
         }
-        engine = make_engine(sources)
+        engine = make_engine(sources, dialect="tsql")
         result = engine.query(
             {
                 "measures": ["sum(enriched_orders.amount)"],
@@ -1970,7 +1970,7 @@ class TestSqlSourceWithClause:
             }
         )
         sql = result.sql
-        assert_valid_sql(sql)
+        sqlglot.parse_one(sql, read="tsql")
         # Should NOT have nested WITH (WITH ... WITH ...)
         # The inner WITH should be promoted/flattened
         upper_sql = sql.upper()
@@ -2026,7 +2026,7 @@ class TestSqlSourceWithClause:
                 ],
             },
         }
-        engine = make_engine(sources)
+        engine = make_engine(sources, dialect="tsql")
         result = engine.query(
             {
                 "measures": ["sum(analysis.amount)"],
@@ -2034,7 +2034,7 @@ class TestSqlSourceWithClause:
             }
         )
         sql = result.sql
-        assert_valid_sql(sql)
+        sqlglot.parse_one(sql, read="tsql")
         assert "analysis__q" in sql
         assert "analysis__filtered" in sql
         # Unaliased CTE refs should get AS old_name so column qualifiers work

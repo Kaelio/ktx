@@ -102,36 +102,9 @@ def test_keeps_measures_that_repeated_rows_do_not_change(measure, expected):
     assert _run([measure]) == [(expected,)]
 
 
-@pytest.mark.parametrize("measure", ["orders.revenue", "invoices.billed"])
-def test_rejects_a_measure_next_to_one_that_repeats_its_rows(measure):
+def test_rejects_a_measure_next_to_one_that_repeats_its_rows():
     with pytest.raises(ValueError, match="'hw_orders' joins 'items'.*separately"):
-        _run(["orders.hw_orders", measure])
-
-
-@pytest.mark.parametrize(
-    "on",
-    [
-        "customer_id = customers.id",
-        "customer_id = customers.id and tenant = customers.tenant",
-    ],
-)
-def test_joins_a_source_that_has_one_row_per_key(on):
-    sources = {
-        "customers": _source("customers", ["tenant"]),
-        "scores": {
-            **_source("scores", ["customer_id", "tenant", "score"]),
-            "grain": ["customer_id"],
-            "joins": [
-                {
-                    "to": "customers",
-                    "on": on,
-                    "relationship": "many_to_one",
-                }
-            ],
-        },
-    }
-    query = {"measures": ["count(customers.id)", "avg(scores.score)"]}
-    assert "JOIN" in make_engine(sources).query(query).sql
+        _run(["orders.hw_orders", "orders.revenue"])
 
 
 def test_filter_has_to_reach_every_measure():

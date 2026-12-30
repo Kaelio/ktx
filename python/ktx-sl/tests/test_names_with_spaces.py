@@ -246,7 +246,7 @@ def test_names_are_quoted_for_the_dialect(dialect: str) -> None:
     )
     tree = sqlglot.parse_one(sql, read=dialect)
 
-    tables = {(t.db, t.name, t.alias) for t in tree.find_all(exp.Table)}
+    tables = {(t.db, t.name, t.alias) for t in tree.find_all(exp.Table) if t.db}
     assert tables == {
         ("shop", "orders", "orders"),
         ("shop", "order notes", "order notes"),

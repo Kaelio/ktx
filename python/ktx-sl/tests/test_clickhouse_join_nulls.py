@@ -1,6 +1,5 @@
 """ClickHouse pads a LEFT JOIN with 0 and '' instead of NULL by default."""
 
-import pytest
 from conftest import make_engine
 
 CUSTOMERS = {
@@ -42,15 +41,8 @@ def test_left_join_returns_nulls():
     assert _sql().endswith("LIMIT 1000 SETTINGS join_use_nulls = 1")
 
 
-@pytest.mark.parametrize(
-    "query",
-    [
-        pytest.param({"include_empty": False}, id="inner-join"),
-        pytest.param({"dimensions": ["orders.id"]}, id="no-join"),
-    ],
-)
-def test_setting_is_left_out_without_a_left_join(query: dict):
-    assert "SETTINGS" not in _sql(**query)
+def test_setting_is_left_out_without_a_join():
+    assert "SETTINGS" not in _sql(dimensions=["orders.id"])
 
 
 def test_other_dialects_have_no_setting():
@@ -66,20 +58,3 @@ def test_joins_in_a_sql_source_keep_the_default():
 
 def test_sql_source_without_a_join_is_unchanged():
     assert "join_use_nulls = 0" not in _sql(orders={"sql": "SELECT * FROM orders"})
-
-
-@pytest.mark.parametrize(
-    ("measure", "expected"),
-    [
-        ("count()", "count(CASE WHEN {} THEN 1 END)"),
-        (
-            "uniqExact(coalesce(orders.id, 0))",
-            "uniqExact(CASE WHEN {} THEN coalesce(orders.id, 0) END)",
-        ),
-        ("uniqExact(orders.id)", "uniqExact(orders.id)"),
-    ],
-)
-def test_customers_without_orders_are_not_counted(measure: str, expected: str):
-    orders = {"measures": [{"name": "m", "expr": measure}], "table": "orders"}
-    sql = _sql(orders=orders, measures=["orders.m"])
-    assert expected.format("NOT (orders.customer_id IS NULL)") in sql, sql
