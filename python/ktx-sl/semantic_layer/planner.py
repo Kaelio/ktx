@@ -397,6 +397,12 @@ class QueryPlanner:
         # A maximum can be read from joined rows; a sum would count some twice.
         if len(measure_sources) == 1 and not self._repeatable_aggregates(measure):
             candidates = [*measure_sources, *candidates]
+        return self._row_source(refs, candidates)
+
+    def _row_source(self, refs: set[str], candidates: Sequence[str] = ()) -> str:
+        """The source with one row per joined row of `refs`, such as orders for
+        `sum(orders.quantity * customers.rate)`."""
+        candidates = candidates or sorted(refs)
         return next(
             (
                 name
@@ -856,9 +862,7 @@ class QueryPlanner:
         # Reject nested aggregation (e.g., avg(sum(orders.amount)))
         self._check_nested_aggregation(expr)
 
-        source_name = (
-            inferred_source if inferred_source else sorted(parsed.source_refs)[0]
-        )
+        source_name = inferred_source or self._row_source(parsed.source_refs)
         name = name or self._auto_measure_name(expr)
         return ResolvedMeasure(
             name=name,
@@ -1241,7 +1245,9 @@ class QueryPlanner:
                 measure_source_refs = self.parser.extract_source_refs(m.expr)
                 other_group_refs = measure_source_refs - {m.source_name}
                 for ref in other_group_refs:
-                    if ref in groups and ref != m.source_name:
+                    if ref in groups and not self._joins_without_repeats(
+                        m.source_name, ref
+                    ):
                         raise ValueError(
                             f"Measure '{m.name}' references multiple independent "
                             f"sources ({m.source_name}, {ref}) that are in separate "
@@ -1407,6 +1413,15 @@ class QueryPlanner:
             if m.is_derived:
                 continue
             for sources in self._repeatable_aggregates(m):
+                root = self._row_source(sources)
+                for ref in sorted(sources):
+                    if not self._joins_without_repeats(root, ref):
+                        raise ValueError(
+                            f"Measure '{m.original_expr or m.name}' would be wrong: "
+                            f"it combines columns of {' and '.join(sorted(sources))}, "
+                            f"and each row of one matches several rows of the other. "
+                            f"Aggregate each of them on its own instead."
+                        )
                 for ref, joined_by in joined:
                     if all(self._repeats_rows(source, ref) for source in sources):
                         name = m.original_expr or m.name
