@@ -352,6 +352,22 @@ describe('buildLiveDatabaseManifestShards', () => {
     ]);
   });
 
+  it('keeps manual joins apart when reordering their conditions changes the meaning', () => {
+    const table = (name: string) => ({ name, catalog: null, db: 'public', columns: [{ name: 'x', type: 'integer' }] });
+    const conditions = ['a.x = b.x OR a.y = b.y AND a.z = b.z', 'a.z = b.z AND a.x = b.x OR a.y = b.y'];
+    const { shards } = buildLiveDatabaseManifestShards({
+      connectionType: 'POSTGRESQL',
+      mapColumnType: (nativeType) => nativeType,
+      tables: [table('a'), table('b')],
+      joins: [],
+      existingPreservedJoins: new Map([
+        ['a', conditions.map((on) => ({ to: 'b', on, relationship: 'many_to_one', source: 'manual' }))],
+      ]),
+    });
+
+    expect(shards.get('public')?.tables.a?.joins?.map((join) => join.on)).toEqual(conditions);
+  });
+
   describe('joins on keys that are formatted differently', () => {
     const table = (name: string, columns: string[]) => ({
       name,

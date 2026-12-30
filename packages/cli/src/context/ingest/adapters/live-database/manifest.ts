@@ -177,12 +177,13 @@ export function buildTableRef(name: string, catalog: string | null, db: string |
   return parts.join('.');
 }
 
-/** The columns a join compares, whichever order its conditions are written in. */
+const COLUMN_EQUALITY = /^[\w."`]+\s*=\s*[\w."`]+$/u;
+
+/** The columns a join compares. Order only stops mattering when all conditions are column equalities joined by AND. */
 function comparedColumns(on: string): string {
-  return joinConditionColumns(on)
-    .split(/\s+AND\s+/iu)
-    .sort()
-    .join(' AND ');
+  const columns = joinConditionColumns(on);
+  const terms = columns.split(/\s+AND\s+/iu);
+  return terms.every((term) => COLUMN_EQUALITY.test(term)) ? terms.sort().join(' AND ') : columns;
 }
 
 function addJoinOnce(
