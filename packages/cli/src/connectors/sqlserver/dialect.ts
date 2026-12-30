@@ -144,8 +144,9 @@ export class KtxSqlServerDialect implements KtxSqlDialect {
     return `CAST(${columnSql} AS NVARCHAR(MAX))`;
   }
 
+  // Results of several columns are combined with UNION ALL, which SQL Server refuses across collations.
   getSampleValueAggregation(innerSql: string): string {
-    return `(SELECT STRING_AGG(CAST(value AS NVARCHAR(MAX)), CHAR(31)) FROM (${innerSql}) AS relationship_profile_values)`;
+    return `(SELECT STRING_AGG(CAST(value AS NVARCHAR(MAX)), CHAR(31)) COLLATE DATABASE_DEFAULT FROM (${innerSql}) AS relationship_profile_values)`;
   }
 
   generateCardinalitySampleQuery(tableName: string, columnName: string, sampleSize: number): string {
@@ -162,7 +163,7 @@ export class KtxSqlServerDialect implements KtxSqlDialect {
 
   generateDistinctValuesQuery(tableName: string, columnName: string, limit: number): string {
     return `
-      SELECT TOP ${limit} val
+      SELECT TOP ${limit} val COLLATE DATABASE_DEFAULT AS val
       FROM (
         SELECT DISTINCT CAST(${columnName} AS NVARCHAR(MAX)) AS val
         FROM ${tableName}
