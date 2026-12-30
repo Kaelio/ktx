@@ -385,6 +385,30 @@ describe('KtxSnowflakeScanConnector', () => {
     ).toThrow(/renamed to maxConnections/);
   });
 
+  it('creates the Snowflake pool again after a failed attempt', async () => {
+    installSnowflakePoolMock();
+    createPool.mockImplementationOnce(() => {
+      throw new Error('invalid pool options');
+    });
+    const connector = new KtxSnowflakeScanConnector({
+      connectionId: 'warehouse',
+      connection: {
+        driver: 'snowflake',
+        authMethod: 'password',
+        account: 'acct',
+        warehouse: 'WH',
+        database: 'ANALYTICS',
+        username: 'reader',
+        password: 'fixture-pass', // pragma: allowlist secret
+      },
+    });
+    const query = () =>
+      connector.executeReadOnly({ connectionId: 'warehouse', sql: 'select 1', maxRows: 1 }, { runId: 'run-1' });
+
+    await expect(query()).rejects.toThrow('invalid pool options');
+    await expect(query()).resolves.toBeDefined();
+  });
+
   it('uses one lazy Snowflake pool and drains it during cleanup', async () => {
     const { pool, executedSql } = installSnowflakePoolMock();
     const close = vi.fn(async () => undefined);
@@ -409,8 +433,9 @@ describe('KtxSnowflakeScanConnector', () => {
 
     expect(createPool).not.toHaveBeenCalled();
 
-    await connector.executeReadOnly({ connectionId: 'warehouse', sql: 'select 1', maxRows: 1 }, { runId: 'run-1' });
-    await connector.executeReadOnly({ connectionId: 'warehouse', sql: 'select 1', maxRows: 1 }, { runId: 'run-1' });
+    const query = () =>
+      connector.executeReadOnly({ connectionId: 'warehouse', sql: 'select 1', maxRows: 1 }, { runId: 'run-1' });
+    await Promise.all([query(), query()]);
 
     expect(createPool).toHaveBeenCalledTimes(1);
     expect(createPool).toHaveBeenCalledWith(

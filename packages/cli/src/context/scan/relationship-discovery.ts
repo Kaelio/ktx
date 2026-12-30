@@ -247,11 +247,19 @@ export async function discoverKtxRelationships(
     budget,
     ...(input.progress ? { progress: input.progress } : {}),
   });
-  for (const { table, error } of profile.tables) {
+  for (const { table, error, skippedColumns } of profile.tables) {
     if (error !== undefined) {
       warnings.push({
         code: 'statistics_failed',
         message: `Could not profile this table, so its joins may be missing: ${error}`,
+        table: table.name,
+        recoverable: true,
+      });
+    }
+    if (skippedColumns) {
+      warnings.push({
+        code: 'statistics_failed',
+        message: `Could not profile ${skippedColumns.map(({ column }) => column).join(', ')}, so joins on ${skippedColumns.length === 1 ? 'that column' : 'those columns'} may be missing: ${skippedColumns[0].error}`,
         table: table.name,
         recoverable: true,
       });

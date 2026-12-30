@@ -87,8 +87,8 @@ connections:
 
 | Feature | Supported | Notes |
 |---------|-----------|-------|
-| Tables & views | Yes | Via `pg_catalog` |
-| Primary keys | Yes | Via `information_schema.table_constraints` |
+| Tables & views | Yes | Via `pg_catalog`, including partitioned tables, materialized views, and foreign tables. Individual partitions are skipped unless `enabled_tables` names them |
+| Primary keys | Yes | Via `pg_constraint` |
 | Foreign keys | Yes | Full constraint detection |
 | Row count estimates | Yes | Via `pg_class.reltuples` |
 | Column statistics | Yes | Requires `pg_read_all_stats` role |

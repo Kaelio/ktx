@@ -114,7 +114,6 @@ interface KtxPostgresClient {
 interface KtxPostgresPool {
   connect(): Promise<KtxPostgresClient>;
   end(): Promise<void>;
-  on?(event: 'error', listener: (error: Error) => void): void;
 }
 
 export interface KtxPostgresPoolFactory {
@@ -224,7 +223,12 @@ interface PostgresStatsRow {
 
 class DefaultPostgresPoolFactory implements KtxPostgresPoolFactory {
   createPool(config: KtxPostgresPoolConfig): KtxPostgresPool {
-    return new Pool({ ...config, types: POSTGRES_RESULT_TYPES });
+    const pool = new Pool({ ...config, types: POSTGRES_RESULT_TYPES });
+    // Without these listeners, a dropped connection ends the process. The pool replaces the
+    // connection, and a query running on it rejects by itself.
+    pool.on('error', () => {});
+    pool.on('connect', (client) => client.on('error', () => {}));
+    return pool;
   }
 }
 
@@ -287,6 +291,25 @@ function isPostgresTimeoutError(error: unknown): boolean {
 function queryRows(result: KtxPostgresQueryResult): unknown[][] {
   const headers = (result.fields ?? []).map((field) => field.name);
   return result.rows.map((row) => headers.map((header) => row[header]));
+}
+
+// Partitioned tables (p), materialized views (m) and foreign tables (f) hold data like ordinary tables and views.
+const READABLE_RELATIONS = "c.relkind IN ('r', 'p', 'v', 'm', 'f')";
+
+function isPartition(relationOid: string): string {
+  return `EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_inherits inh
+          JOIN pg_catalog.pg_class parent ON parent.oid = inh.inhparent
+          WHERE inh.inhrelid = ${relationOid} AND parent.relkind = 'p'
+        )`;
+}
+
+function schemaTableKind(relkind: string): 'table' | 'view' | 'external' {
+  if (relkind === 'v' || relkind === 'm') {
+    return 'view';
+  }
+  return relkind === 'f' ? 'external' : 'table';
 }
 
 function finiteNumber(value: unknown): number | null {
@@ -355,6 +378,15 @@ function searchPathSchemasFromConnection(connection: KtxPostgresConnectionConfig
   return schemas.includes('public') ? schemas : [...schemas, 'public'];
 }
 
+function quotedSchema(schema: string): string {
+  return `"${schema.replaceAll('"', '""')}"`;
+}
+
+/** The server splits its options at spaces that aren't escaped with a backslash. */
+function serverOptionValue(value: string): string {
+  return value.replace(/[\\\s]/g, '\\$&');
+}
+
 export function isKtxPostgresConnectionConfig(
   connection: KtxPostgresConnectionConfig | undefined,
 ): connection is KtxPostgresConnectionConfig {
@@ -412,7 +444,7 @@ export function postgresPoolConfigFromConfig(input: {
   // the server itself aborts a runaway query and frees the connection cleanly.
   const serverOptions = [`-c statement_timeout=${resolveQueryDeadlineMs(merged)}`];
   if (searchPathSchemas.length > 0) {
-    serverOptions.unshift(`-c search_path=${searchPathSchemas.join(',')}`);
+    serverOptions.unshift(`-c search_path=${serverOptionValue(searchPathSchemas.map(quotedSchema).join(','))}`);
   }
   config.options = serverOptions.join(' ');
   if (merged.ssl && sslmode !== 'prefer' && sslmode !== 'disable') {
@@ -443,7 +475,6 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
   private readonly deadlineMs: number;
   private readonly dialect = getSqlDialectForDriver('postgres');
   private pool: KtxPostgresPool | null = null;
-  private lastIdlePoolError: Error | null = null;
   private resolvedEndpoint: KtxPostgresResolvedEndpoint | null = null;
 
   constructor(options: KtxPostgresScanConnectorOptions) {
@@ -620,7 +651,8 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
       FROM pg_catalog.pg_class c
       JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
       WHERE n.nspname = ANY($1)
-        AND c.relkind IN ('r', 'v')
+        AND ${READABLE_RELATIONS}
+        AND NOT ${isPartition('c.oid')}
       ORDER BY n.nspname, c.relname
       `,
       [filterSchemas],
@@ -629,7 +661,7 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
       catalog: null,
       schema: row.schema_name,
       name: row.table_name,
-      kind: row.table_kind === 'v' ? ('view' as const) : ('table' as const),
+      kind: schemaTableKind(row.table_kind) === 'view' ? ('view' as const) : ('table' as const),
     }));
   }
 
@@ -650,8 +682,8 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
     snapshotWarnings: KtxScanWarning[],
   ): Promise<KtxSchemaTable[]> {
     if (scopedNames && scopedNames.length === 0) return [];
-    const pgCatalogScopeClause = scopedNames ? 'AND c.relname = ANY($2)' : '';
-    const tableConstraintScopeClause = scopedNames ? 'AND tc.table_name = ANY($2)' : '';
+    // A partition repeats rows of its partitioned table, so it is only read when the scope names it.
+    const pgCatalogScopeClause = scopedNames ? 'AND c.relname = ANY($2)' : `AND NOT ${isPartition('c.oid')}`;
     const scopeValues = scopedNames ? [scopedNames] : [];
     const tables = await this.queryRaw<PostgresTableRow>(
       `
@@ -665,7 +697,7 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
       LEFT JOIN pg_catalog.pg_description d
         ON d.objoid = c.oid AND d.objsubid = 0
       WHERE n.nspname = $1
-        AND c.relkind IN ('r', 'v')
+        AND ${READABLE_RELATIONS}
         ${pgCatalogScopeClause}
       ORDER BY c.relname
       `,
@@ -685,7 +717,7 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
       LEFT JOIN pg_catalog.pg_description d
         ON d.objoid = c.oid AND d.objsubid = a.attnum
       WHERE n.nspname = $1
-        AND c.relkind IN ('r', 'v')
+        AND ${READABLE_RELATIONS}
         AND a.attnum > 0
         AND NOT a.attisdropped
         ${pgCatalogScopeClause}
@@ -693,20 +725,23 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
       `,
       [schema, ...scopeValues],
     );
+    // information_schema hides constraints from a role that can only SELECT, without any error;
+    // pg_catalog.pg_constraint shows them to every role.
     const primaryKeysResult = await tryConstraintQuery(
       { schema, kind: 'primary_key', isDeniedError },
       () =>
         this.queryRaw<PostgresPrimaryKeyRow>(
           `
-      SELECT tc.table_name, kcu.column_name
-      FROM information_schema.table_constraints tc
-      JOIN information_schema.key_column_usage kcu
-        ON tc.constraint_name = kcu.constraint_name
-        AND tc.table_schema = kcu.table_schema
-      WHERE tc.constraint_type = 'PRIMARY KEY'
-        AND tc.table_schema = $1
-        ${tableConstraintScopeClause}
-      ORDER BY tc.table_name, kcu.ordinal_position
+      SELECT c.relname AS table_name, a.attname AS column_name
+      FROM pg_catalog.pg_constraint con
+      JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS k(attnum, ordinality)
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+      WHERE con.contype = 'p'
+        AND n.nspname = $1
+        ${pgCatalogScopeClause}
+      ORDER BY c.relname, k.ordinality
       `,
           [schema, ...scopeValues],
         ),
@@ -715,10 +750,8 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
     if (!primaryKeysResult.ok) {
       snapshotWarnings.push(primaryKeysResult.warning);
     }
-    // information_schema.constraint_column_usage only lists tables owned by a
-    // currently enabled role, so a non-owner role sees zero foreign keys without
-    // any error. pg_catalog.pg_constraint has no ownership gate, and pairing
-    // conkey/confkey by ordinality keeps composite keys column-aligned.
+    // A foreign key to a partitioned table is also stored once per partition; those copies are left out.
+    // Pairing conkey/confkey by ordinality keeps composite keys column-aligned.
     const foreignKeysResult = await tryConstraintQuery(
       { schema, kind: 'foreign_key', isDeniedError },
       () =>
@@ -741,6 +774,15 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
       JOIN pg_catalog.pg_attribute fa ON fa.attrelid = con.confrelid AND fa.attnum = k.fattnum
       WHERE con.contype = 'f'
         AND n.nspname = $1
+        AND NOT EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_inherits inh
+          JOIN pg_catalog.pg_constraint declared ON declared.confrelid = inh.inhparent
+          WHERE inh.inhrelid = con.confrelid
+            AND declared.contype = 'f'
+            AND declared.conrelid = con.conrelid
+            AND declared.conkey = con.conkey
+        )
         ${pgCatalogScopeClause}
       ORDER BY c.relname, a.attname
       `,
@@ -773,14 +815,15 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
     primaryKeys: Set<string>,
     foreignKeys: PostgresForeignKeyRow[],
   ): KtxSchemaTable {
-    const kind = table.table_kind === 'v' ? 'view' : 'table';
+    const estimatedRows = finiteNumber(table.row_count);
     return {
       catalog: null,
       db: schema,
       name: table.table_name,
-      kind,
+      kind: schemaTableKind(table.table_kind),
       comment: table.table_comment || null,
-      estimatedRows: kind === 'view' ? null : finiteNumber(table.row_count),
+      // Postgres reports -1 for a relation that was never analyzed.
+      estimatedRows: table.table_kind === 'v' || estimatedRows === null || estimatedRows < 0 ? null : estimatedRows,
       columns: columns.map((column) => this.toSchemaColumn(column, primaryKeys)),
       foreignKeys: foreignKeys.map((foreignKey) => this.toSchemaForeignKey(foreignKey)),
     };
@@ -822,15 +865,11 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
         config = { ...config, host: endpoint.host, port: endpoint.port };
       }
       this.pool = this.poolFactory.createPool(config);
-      this.pool.on?.('error', (error) => {
-        this.lastIdlePoolError = error;
-      });
     }
     return this.pool;
   }
 
   private async queryRaw<T>(sql: string, params?: unknown[]): Promise<T[]> {
-    this.throwIdlePoolErrorIfPresent();
     const pool = await this.getPool();
     const client = await pool.connect();
     try {
@@ -842,7 +881,6 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
   }
 
   private async query(sql: string, params?: Record<string, unknown> | unknown[]): Promise<KtxQueryResult> {
-    this.throwIdlePoolErrorIfPresent();
     const pool = await this.getPool();
     const client = await pool.connect();
     try {
@@ -871,14 +909,5 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
     if (connectionId !== this.connectionId) {
       throw new Error(`PostgreSQL connector ${this.connectionId} cannot run scan for ${connectionId}`);
     }
-  }
-
-  private throwIdlePoolErrorIfPresent(): void {
-    if (!this.lastIdlePoolError) {
-      return;
-    }
-    const error = this.lastIdlePoolError;
-    this.lastIdlePoolError = null;
-    throw error;
   }
 }

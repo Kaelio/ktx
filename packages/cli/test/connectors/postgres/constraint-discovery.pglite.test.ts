@@ -1,25 +1,7 @@
 import { PGlite } from '@electric-sql/pglite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { KtxPostgresScanConnector, type KtxPostgresPoolFactory } from '../../../src/connectors/postgres/connector.js';
-
-function pglitePoolFactory(db: PGlite): KtxPostgresPoolFactory {
-  return {
-    createPool() {
-      return {
-        async connect() {
-          return {
-            async query(sql: string, params?: unknown[]) {
-              const result = await db.query<Record<string, unknown>>(sql, params);
-              return { rows: result.rows, fields: result.fields };
-            },
-            release() {},
-          };
-        },
-        async end() {},
-      };
-    },
-  };
-}
+import { KtxPostgresScanConnector } from '../../../src/connectors/postgres/connector.js';
+import { pglitePoolFactory } from './pglite-pool.js';
 
 function connectorFor(db: PGlite): KtxPostgresScanConnector {
   return new KtxPostgresScanConnector({
@@ -80,7 +62,7 @@ describe('Postgres constraint discovery against a real catalog', () => {
       );
       CREATE ROLE ktx_reader;
       GRANT USAGE ON SCHEMA public TO ktx_reader;
-      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ktx_reader;
+      GRANT SELECT ON ALL TABLES IN SCHEMA public TO ktx_reader;
     `);
   }, 60_000);
 
@@ -88,7 +70,7 @@ describe('Postgres constraint discovery against a real catalog', () => {
     await db.close();
   });
 
-  it('reads declared foreign keys as the table owner', async () => {
+  it('reads foreign keys as the table owner', async () => {
     await db.exec('RESET ROLE');
     const snapshot = await connectorFor(db).introspect(
       { connectionId: 'warehouse', driver: 'postgres' },
@@ -99,7 +81,7 @@ describe('Postgres constraint discovery against a real catalog', () => {
     expect(snapshot.tables.find((table) => table.name === 'orders')?.foreignKeys).toEqual(EXPECTED_ORDER_FOREIGN_KEYS);
   });
 
-  it('reads declared foreign keys as a fully-granted role that owns no tables', async () => {
+  it('reads primary and foreign keys as a role that can only SELECT', async () => {
     await db.exec('SET ROLE ktx_reader');
     try {
       const snapshot = await connectorFor(db).introspect(
@@ -109,7 +91,15 @@ describe('Postgres constraint discovery against a real catalog', () => {
 
       expect(snapshot.warnings).toEqual([]);
       const orders = snapshot.tables.find((table) => table.name === 'orders');
-      expect(orders?.columns.find((column) => column.name === 'id')?.primaryKey).toBe(true);
+      const primaryKeys = snapshot.tables.map((table) => [
+        table.name,
+        table.columns.filter((column) => column.primaryKey).map((column) => column.name),
+      ]);
+      expect(primaryKeys).toEqual([
+        ['customers', ['id']],
+        ['orders', ['id']],
+        ['regions', ['code', 'country']],
+      ]);
       expect(orders?.foreignKeys).toEqual(EXPECTED_ORDER_FOREIGN_KEYS);
     } finally {
       await db.exec('RESET ROLE');
