@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import type { KtxProjectEmbeddingConfig, KtxScanEnrichmentConfig } from '../project/config.js';
+import type { KtxProjectConfig, KtxProjectEmbeddingConfig } from '../project/config.js';
 import { ktxLocalStateDbPath } from '../project/local-state-db.js';
 import type { KtxLocalProject } from '../project/project.js';
 import type { KtxEmbeddingUpdate } from './enrichment-types.js';
@@ -13,11 +13,12 @@ export interface KtxColumnEmbeddingsArtifact {
 }
 
 export function columnEmbeddingsArtifact(
-  config: KtxScanEnrichmentConfig,
+  config: KtxProjectConfig,
   columns: KtxEmbeddingUpdate[],
 ): KtxColumnEmbeddingsArtifact {
-  const { mode, embeddings } = config;
-  return { model: mode === 'llm' && embeddings ? embeddingModel(embeddings) : null, columns };
+  const embeddings = config.ingest.embeddings;
+  const configured = config.scan.enrichment.mode === 'llm' && embeddings.backend !== 'none';
+  return { model: configured ? embeddingModel(embeddings) : null, columns };
 }
 
 function embeddingModel({ backend, model, dimensions }: EmbeddingModel): EmbeddingModel {

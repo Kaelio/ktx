@@ -206,7 +206,7 @@ describe('standalone built ktx CLI smoke', () => {
     expect(ingest.stdout).not.toContain('ktx scan completed');
   }, 30_000);
 
-  it('parses gateway LLM config and OpenAI enrichment embeddings used by standalone scans without network calls', async () => {
+  it('parses gateway LLM config and OpenAI embeddings used by standalone scans without network calls', async () => {
     const projectDir = join(tempDir, 'gateway-config-project');
     await mkdir(projectDir, { recursive: true });
     await writeFile(
@@ -219,16 +219,17 @@ describe('standalone built ktx CLI smoke', () => {
         '      api_key: env:AI_GATEWAY_API_KEY', // pragma: allowlist secret
         '  models:',
         '    default: env:KTX_SCAN_LLM_MODEL',
+        'ingest:',
+        '  embeddings:',
+        '    backend: openai',
+        '    model: env:KTX_SCAN_EMBEDDING_MODEL',
+        '    dimensions: 1536',
+        '    openai:',
+        '      api_key: env:OPENAI_API_KEY', // pragma: allowlist secret
+        '    batchSize: 16',
         'scan:',
         '  enrichment:',
         '    mode: llm',
-        '    embeddings:',
-        '      backend: openai',
-        '      model: env:KTX_SCAN_EMBEDDING_MODEL',
-        '      dimensions: 1536',
-        '      openai:',
-        '        api_key: env:OPENAI_API_KEY', // pragma: allowlist secret
-        '      batchSize: 16',
         '',
       ].join('\n'),
       'utf8',
@@ -242,15 +243,13 @@ describe('standalone built ktx CLI smoke', () => {
       },
       models: { default: 'env:KTX_SCAN_LLM_MODEL' },
     });
-    expect(config.scan.enrichment).toEqual({
-      mode: 'llm',
-      embeddings: {
-        backend: 'openai',
-        model: 'env:KTX_SCAN_EMBEDDING_MODEL',
-        dimensions: 1536,
-        openai: { api_key: 'env:OPENAI_API_KEY' }, // pragma: allowlist secret
-        batchSize: 16,
-      },
+    expect(config.scan.enrichment).toEqual({ mode: 'llm' });
+    expect(config.ingest.embeddings).toEqual({
+      backend: 'openai',
+      model: 'env:KTX_SCAN_EMBEDDING_MODEL',
+      dimensions: 1536,
+      openai: { api_key: 'env:OPENAI_API_KEY' }, // pragma: allowlist secret
+      batchSize: 16,
     });
   });
 

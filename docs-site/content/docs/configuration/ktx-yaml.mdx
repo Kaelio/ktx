@@ -572,8 +572,12 @@ connector that **ktx** ships locally:
 
 ### Embeddings
 
-The `embeddings` block can also appear inside `scan.enrichment`; that override
-wins when present.
+The `embeddings` block belongs under `ingest`. **ktx** uses that one model for
+both ingest and scan enrichment, so the column vectors written during a scan
+share the vector space the search query is embedded in. A
+`scan.enrichment.embeddings` block from an older `ktx.yaml` still loads but is
+ignored (`ktx status` and `ktx doctor` flag it as an unknown field); move its
+value to `ingest.embeddings`.
 
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
@@ -644,7 +648,7 @@ scan:
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
 | `enrichment.mode` | `none` \| `deterministic` \| `llm` | `none` | How columns and tables get described. `deterministic` uses local heuristics; `llm` calls the configured provider. |
-| `enrichment.embeddings` | embedding block | - | Optional override for enrichment-time vectorization. Falls back to `ingest.embeddings`. |
+| `enrichment.embeddings` | embedding block | - | Deprecated and ignored; set `ingest.embeddings` instead. An existing value still loads but is not used. |
 
 ### Relationships
 

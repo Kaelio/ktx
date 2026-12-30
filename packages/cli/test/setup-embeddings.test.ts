@@ -179,7 +179,6 @@ describe('setup embeddings step', () => {
       dimensions: 384,
     });
     expect(config.ingest.embeddings.sentenceTransformers).toBeUndefined();
-    expect(config.scan.enrichment.embeddings).toMatchObject(config.ingest.embeddings);
     expect(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8')).not.toContain('completed_steps:');
     expect((await readKtxSetupState(tempDir)).completed_steps).toContain('embeddings');
     expect(spinnerEvents).toContainEqual('start:Testing local embeddings (all-MiniLM-L6-v2)');
@@ -278,7 +277,6 @@ describe('setup embeddings step', () => {
       dimensions: 384,
     });
     expect(config.ingest.embeddings.sentenceTransformers).toBeUndefined();
-    expect(config.scan.enrichment.embeddings).toMatchObject(config.ingest.embeddings);
     expect(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8')).not.toContain('completed_steps:');
     expect((await readKtxSetupState(tempDir)).completed_steps).toContain('embeddings');
   });

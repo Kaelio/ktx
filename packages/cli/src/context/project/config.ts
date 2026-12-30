@@ -164,7 +164,6 @@ const scanEnrichmentSchema = z
       .enum(KTX_ENRICHMENT_MODES)
       .default('none')
       .describe('Column/table enrichment mode. "none" disables enrichment; "deterministic" uses local heuristics; "llm" calls the configured LLM provider.'),
-    embeddings: embeddingSchema.optional().describe('Optional embedding override for enrichment-time vectorization. Falls back to ingest.embeddings when omitted.'),
   })
   .describe('Schema-scan enrichment: how columns and tables are described.');
 
