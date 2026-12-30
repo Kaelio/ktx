@@ -9,15 +9,18 @@ interface DimensionDefinition {
   description?: string;
 }
 
-interface SimpleMeasureDefinition {
+type SimpleMeasureAggregation =
+  | { aggregation: 'sum' | 'sum_boolean' | 'count' | 'count_distinct' | 'avg' | 'min' | 'max' | 'median' }
+  | { aggregation: 'percentile' | 'percentile_disc'; percentile: number };
+
+type SimpleMeasureDefinition = {
   type: 'simple';
   name: string;
   column: string;
-  aggregation: 'sum' | 'count' | 'count_distinct' | 'avg' | 'min' | 'max' | 'median' | 'none';
   label?: string;
   description?: string;
   filter?: string;
-}
+} & SimpleMeasureAggregation;
 
 type MeasureDefinition =
   | SimpleMeasureDefinition
@@ -167,9 +170,9 @@ export interface MetricFlowParseResult {
 
 // ============ Aggregation Mapping ============
 
-const AGG_MAP: Record<string, SimpleMeasureDefinition['aggregation'] | undefined> = {
+const AGG_MAP: Record<string, Exclude<SimpleMeasureAggregation, { percentile: number }>['aggregation'] | undefined> = {
   sum: 'sum',
-  sum_boolean: 'sum',
+  sum_boolean: 'sum_boolean',
   count: 'count',
   count_distinct: 'count_distinct',
   average: 'avg',
@@ -295,29 +298,20 @@ class MetricflowDeepParser {
   private convertMeasure(m: MetricFlowMeasure, warnings: string[]): MeasureDefinition | null {
     const column = m.expr ?? m.name;
 
-    // Handle percentile: map p50 to median, others to none with inline SQL
     if (m.agg === 'percentile') {
-      const pct = m.agg_params?.percentile ?? 0.5;
-      if (pct === 0.5) {
-        return {
-          type: 'simple' as const,
-          name: m.name,
-          column,
-          aggregation: 'median',
-          label: m.label ?? this.toTitleCase(m.name),
-          description: m.description?.trim() || undefined,
-        };
-      }
-      // Non-median percentile: store as 'none' with the percentile value in description
-      const pctLabel = `p${Math.round(pct * 100)}`;
-      warnings.push(`Measure '${m.name}': non-median percentile (${pctLabel}) stored with aggregation 'none'`);
+      const percentile = m.agg_params?.percentile ?? 0.5;
+      const discrete = m.agg_params?.use_discrete_percentile === true;
       return {
         type: 'simple' as const,
         name: m.name,
         column,
-        aggregation: 'none',
-        label: m.label ?? `${this.toTitleCase(m.name)} (${pctLabel})`,
-        description: m.description?.trim() || `${pctLabel} of ${column}`,
+        ...(discrete
+          ? { aggregation: 'percentile_disc' as const, percentile }
+          : percentile === 0.5
+            ? { aggregation: 'median' as const }
+            : { aggregation: 'percentile' as const, percentile }),
+        label: m.label ?? this.toTitleCase(m.name),
+        description: m.description?.trim() || undefined,
       };
     }
 
@@ -640,10 +634,8 @@ class MetricflowDeepParser {
         if (filter && baseMeasure.type === 'simple') {
           // Filtered metric: create a NEW measure (copy of base with metric's identity + filter)
           this.putMeasure(model, {
-            type: 'simple' as const,
+            ...baseMeasure,
             name: metric.name,
-            column: baseMeasure.column,
-            aggregation: baseMeasure.aggregation,
             label: metric.label ?? this.toTitleCase(metric.name),
             description: metric.description?.trim() || baseMeasure.description,
             filter,
