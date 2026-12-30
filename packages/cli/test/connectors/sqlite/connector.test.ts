@@ -268,6 +268,38 @@ describe('KtxSqliteScanConnector', () => {
     expect(snapshot.warnings?.[0]?.code).toBe('object_introspection_failed');
   });
 
+  it('reads generated columns, but not the hidden columns of a virtual table', async () => {
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE lines (
+        price REAL,
+        quantity INTEGER,
+        total REAL GENERATED ALWAYS AS (price * quantity) STORED,
+        is_bulk INTEGER GENERATED ALWAYS AS (quantity > 10) VIRTUAL
+      );
+      CREATE VIRTUAL TABLE notes USING fts5(body);
+    `);
+    db.close();
+    const connector = new KtxSqliteScanConnector({
+      connectionId: 'warehouse',
+      connection: { driver: 'sqlite', path: dbPath },
+    });
+
+    const snapshot = await connector.introspect({ connectionId: 'warehouse', driver: 'sqlite' }, { runId: 'generated' });
+    const columns = (name: string) =>
+      snapshot.tables
+        .find((table) => table.name === name)
+        ?.columns.map((column) => [column.name, column.nativeType, column.dimensionType]);
+
+    expect(columns('lines')).toEqual([
+      ['price', 'REAL', 'number'],
+      ['quantity', 'INTEGER', 'number'],
+      ['total', 'REAL', 'number'],
+      ['is_bulk', 'INTEGER', 'number'],
+    ]);
+    expect(columns('notes')?.map(([name]) => name)).toEqual(['body']);
+  });
+
   it('restricts introspection to enabled_tables, accepting both "main.<name>" and bare "<name>"', async () => {
     const connector = new KtxSqliteScanConnector({
       connectionId: 'warehouse',
