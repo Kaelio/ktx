@@ -559,8 +559,8 @@ describe('relationship validation', () => {
     const executor = {
       async executeReadOnly() {
         return {
-          headers: ['child_distinct', 'parent_distinct', 'overlap', 'violation_count'],
-          rows: [[4, 4, 4, 0]],
+          headers: ['child_distinct', 'parent_distinct', 'parent_rows', 'overlap', 'violation_count'],
+          rows: [[4, 4, 4, 4, 0]],
           rowCount: 1,
           totalRows: 1,
         };
@@ -586,6 +586,56 @@ describe('relationship validation', () => {
         violationRatio: 0,
         reasons: ['validation_passed'],
       },
+    });
+  });
+
+  it.each([
+    { name: 'accepts a key that never repeats', repeated: 0, withoutKey: 1, status: 'accepted', reasons: ['validation_passed'] },
+    { name: 'sends a key that repeats once to review', repeated: 1, withoutKey: 0, status: 'review', reasons: ['repeated_target_keys'] },
+    {
+      name: 'rejects a key that often repeats after the profiled rows',
+      repeated: 60,
+      withoutKey: 0,
+      status: 'rejected',
+      reasons: ['low_target_uniqueness', 'repeated_target_keys'],
+    },
+  ])('$name', async ({ repeated, withoutKey, status, reasons }) => {
+    executor = new InMemorySqliteExecutor();
+    executor.db.exec('CREATE TABLE accounts (id INTEGER); CREATE TABLE users (id INTEGER, account_id INTEGER);');
+    const addAccount = executor.db.prepare('INSERT INTO accounts VALUES (?)');
+    const addUser = executor.db.prepare('INSERT INTO users VALUES (?, ?)');
+    const ids = Array.from({ length: 100 }, (_, index) => index + 1);
+    [...ids, ...ids.slice(0, repeated)].forEach((id) => addAccount.run(id));
+    Array.from({ length: withoutKey }).forEach(() => addAccount.run(null));
+    ids.forEach((id) => addUser.run(1000 + id, id));
+    const testSchema = schema([
+      table('accounts', [column('accounts', 'id')]),
+      table('users', [column('users', 'id'), column('users', 'account_id')]),
+    ]);
+    const shared = {
+      connectionId: 'warehouse',
+      dialect: getSqlDialectForDriver('sqlite'),
+      executor,
+      ctx: { runId: 'repeated-key-test' },
+    };
+    const profiles = await profileKtxRelationshipSchema({
+      ...shared,
+      driver: 'sqlite',
+      schema: testSchema,
+      profileSampleRows: 100,
+    });
+    expect(profiles.columns['accounts.id']?.uniquenessRatio).toBe(1);
+
+    const [validated] = await validateKtxRelationshipDiscoveryCandidates({
+      ...shared,
+      candidates: generateKtxRelationshipDiscoveryCandidates(testSchema),
+      profiles,
+      tableCount: 2,
+    });
+
+    expect(validated).toMatchObject({
+      status,
+      validation: { targetUniqueness: 100 / (100 + repeated), sourceCoverage: 1, reasons },
     });
   });
 

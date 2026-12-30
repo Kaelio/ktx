@@ -108,7 +108,8 @@ scanned schema is still saved.
 
 After you upgrade **ktx**, the next `ktx ingest` detects joins again even if the
 database hasn't changed, so improvements to join detection reach existing
-projects. Descriptions and embeddings are kept.
+projects. Descriptions and embeddings are kept. An inferred join that no longer
+passes the checks is removed; joins with `source: manual` are kept.
 
 `--stages <list>` re-runs a chosen subset on an already-ingested connection. A
 named stage is **force-recomputed** (it bypasses the completed-stage cache),

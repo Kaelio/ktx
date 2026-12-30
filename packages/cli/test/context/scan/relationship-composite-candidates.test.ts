@@ -158,6 +158,16 @@ describe('composite relationship discovery detector', () => {
     ]);
   });
 
+  it('does not accept a key that repeats in a few rows', async () => {
+    const { readings, alerts } = readingsAndAlerts({ site_id: 4, device_id: 5, seq_id: 10 });
+    const { relationships } = await detect({ readings: [...readings!, readings![0]!], alerts: alerts! });
+    expect(relationships.find((item) => item.to.table.name === 'readings')).toMatchObject({
+      status: 'review',
+      to: { columns: ['site_id', 'device_id', 'seq_id'] },
+      validation: { sourceCoverage: 1, reasons: ['composite_validation_failed', 'repeated_target_keys'] },
+    });
+  });
+
   it('leaves tables with a one-column key to single-column detection', async () => {
     const people = grid({ first: 10, last: 10 }).map((row, index) => ({ id: index, ...row }));
     const { joins } = await detect({ people, leads: people.filter((_, index) => index % 2 === 0).map((row) => ({ ...row, id: row.id + 500 })) });

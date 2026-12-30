@@ -34,8 +34,8 @@ function relationshipSqlResult(
       throw new Error('validation failed for postgres://reader:secret@example.test/db'); // pragma: allowlist secret
     }
     return {
-      headers: ['child_distinct', 'parent_distinct', 'overlap', 'violation_count'],
-      rows: [[100, 100, 99, 0]],
+      headers: ['child_distinct', 'parent_distinct', 'parent_rows', 'overlap', 'violation_count'],
+      rows: [[100, 100, 100, 99, 0]],
       totalRows: 1,
       rowCount: 1,
     };
