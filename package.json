@@ -1,6 +1,6 @@
 {
   "name": "ktx-workspace",
-  "version": "0.18.8",
+  "version": "0.18.9",
   "description": "Workspace root for ktx packages",
   "private": true,
   "type": "module",
