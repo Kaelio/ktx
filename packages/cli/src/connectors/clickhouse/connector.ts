@@ -93,6 +93,7 @@ interface ClickHouseTableRow {
   name: string;
   engine: string;
   comment: string;
+  total_rows: string | number | null;
 }
 
 interface ClickHouseColumnRow {
@@ -102,13 +103,6 @@ interface ClickHouseColumnRow {
   type: string;
   comment: string;
   is_in_primary_key: number;
-}
-
-interface ClickHouseRowCountRow {
-  database?: string;
-  table?: string;
-  row_count?: string | number;
-  count?: string | number;
 }
 
 interface ClickHouseDatabaseRow {
@@ -178,6 +172,9 @@ function parseClickHouseUrl(url: string): Partial<KtxClickHouseConnectionConfig>
     ssl: parsed.protocol === 'https:' || parsed.searchParams.get('ssl') === 'true',
   };
 }
+
+// A materialized view without a TO table stores its rows in a hidden table, which repeats the view.
+const NOT_VIEW_STORAGE = "NOT startsWith(name, '.inner') AND NOT startsWith(name, '.tmp.inner')";
 
 function tableKind(engine: string): KtxSchemaTable['kind'] {
   return engine === 'View' || engine === 'MaterializedView' ? 'view' : 'table';
@@ -357,10 +354,11 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
     }
     const tables = await this.queryEachRow<ClickHouseTableRow>(
       `
-      SELECT database, name, engine, comment
+      SELECT database, name, engine, comment, total_rows
       FROM system.tables
       WHERE database IN {databases:Array(String)}
         AND engine NOT IN ('Dictionary')
+        AND ${NOT_VIEW_STORAGE}
         ${tableNameClause}
       ORDER BY database, name
       `,
@@ -376,32 +374,15 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
       `,
       queryParams,
     );
-    const rowCounts = await this.queryEachRow<ClickHouseRowCountRow>(
-      `
-      SELECT database, table, sum(rows) AS row_count
-      FROM system.parts
-      WHERE database IN {databases:Array(String)}
-        AND active = 1
-        ${columnTableNameClause}
-      GROUP BY database, table
-      `,
-      queryParams,
-    );
     const columnsByTable = new Map<string, ClickHouseColumnRow[]>();
     for (const column of columns) {
       const key = clickHouseTableKey(column.database ?? this.clientConfig.database, column.table);
       columnsByTable.set(key, [...(columnsByTable.get(key) ?? []), column]);
     }
-    const rowCountByTable = new Map(
-      rowCounts.map((row) => [
-        clickHouseTableKey(row.database ?? this.clientConfig.database, String(row.table)),
-        Number(row.row_count ?? 0),
-      ]),
-    );
     const schemaTables = tables.map((table) => {
       const database = table.database ?? this.clientConfig.database;
       const key = clickHouseTableKey(database, table.name);
-      return this.toSchemaTable(database, table, columnsByTable.get(key) ?? [], rowCountByTable.get(key) ?? 0);
+      return this.toSchemaTable(database, table, columnsByTable.get(key) ?? []);
     });
 
     return {
@@ -497,11 +478,10 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
   async getTableRowCount(tableName: string): Promise<number> {
     const result = await this.query(
       `
-      SELECT sum(rows) AS count
-      FROM system.parts
+      SELECT total_rows AS count
+      FROM system.tables
       WHERE database = {database:String}
-        AND table = {table:String}
-        AND active = 1
+        AND name = {table:String}
       `,
       { database: this.clientConfig.database, table: tableName },
     );
@@ -536,6 +516,7 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
       SELECT database, name, engine
       FROM system.tables
       WHERE database IN ({schemas:Array(String)})
+        AND ${NOT_VIEW_STORAGE}
       ORDER BY database, name
       `,
       { schemas: filterSchemas },
@@ -563,7 +544,6 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
     database: string,
     table: ClickHouseTableRow,
     columns: ClickHouseColumnRow[],
-    estimatedRows: number,
   ): KtxSchemaTable {
     const kind = tableKind(table.engine);
     return {
@@ -572,7 +552,7 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
       name: table.name,
       kind,
       comment: table.comment || null,
-      estimatedRows: kind === 'view' ? null : estimatedRows,
+      estimatedRows: kind === 'view' || table.total_rows === null ? null : Number(table.total_rows),
       columns: columns.map((column) => this.toSchemaColumn(column)),
       foreignKeys: [],
     };
