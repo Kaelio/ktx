@@ -193,8 +193,6 @@ export function translateMetricflowJinjaFilter(filter: string): string {
 }
 
 class MetricflowDeepParser {
-  private modelsByPrimaryEntity = new Map<string, ParsedSemanticModel>();
-
   constructor(private readonly logger: KtxLogger) {}
 
   parseFiles(files: Array<{ content: string; path: string }>): MetricFlowParseResult {
@@ -480,12 +478,7 @@ class MetricflowDeepParser {
    * measures they would return a number that is not the metric, such as all revenue for
    * revenue to date.
    */
-  private dropUnsupportedMetrics(
-    metrics: MetricFlowMetric[],
-    measureToModel: Map<string, string>,
-    models: ParsedSemanticModel[],
-    warnings: string[],
-  ): MetricFlowMetric[] {
+  private dropUnsupportedMetrics(metrics: MetricFlowMetric[], warnings: string[]): MetricFlowMetric[] {
     const reasons = new Map<string, string>();
     for (const metric of metrics) {
       const shifted = this.getReferencedMetrics(metric).find((ref) => ref.offset_window || ref.offset_to_grain);
@@ -493,8 +486,6 @@ class MetricflowDeepParser {
         reasons.set(metric.name, `${metric.type} metrics are not yet supported`);
       } else if (shifted) {
         reasons.set(metric.name, `the time offset of '${shifted.name}' is not yet supported`);
-      } else if (this.hasUnresolvableFilter(metric, measureToModel, models)) {
-        reasons.set(metric.name, `its filter uses a dimension that import cannot resolve`);
       }
     }
 
@@ -516,27 +507,6 @@ class MetricflowDeepParser {
       warnings.push(`Metric '${name}': ${reason}, skipped`);
     }
     return metrics.filter((metric) => !reasons.has(metric.name));
-  }
-
-  /**
-   * A simple metric whose own filter references a dimension import can't resolve (e.g. a dimension
-   * with an `expr` on another model). Skipped rather than imported with a wrong or missing column.
-   */
-  private hasUnresolvableFilter(
-    metric: MetricFlowMetric,
-    measureToModel: Map<string, string>,
-    models: ParsedSemanticModel[],
-  ): boolean {
-    if (metric.type !== 'simple') {
-      return false;
-    }
-    const measureName = this.extractMeasureName(metric.type_params.measure);
-    const model = models.find((m) => m.name === measureToModel.get(measureName ?? ''));
-    if (!measureName || !model) {
-      return false;
-    }
-    const measure = metric.type_params.measure;
-    return !this.filtersResolveAgainst(model, typeof measure === 'object' ? measure.filter : undefined, metric.filter);
   }
 
   /**
@@ -610,14 +580,7 @@ class MetricflowDeepParser {
     warnings: string[],
   ): ParsedCrossModelMetric[] {
     const crossModelMetrics: ParsedCrossModelMetric[] = [];
-    this.modelsByPrimaryEntity = new Map(
-      models.flatMap((model) =>
-        model.entities
-          .filter((entity) => entity.type === 'primary' || entity.type === 'unique')
-          .map((entity) => [entity.name, model] as const),
-      ),
-    );
-    const metrics = this.dropUnsupportedMetrics(allMetrics, measureToModel, models, warnings);
+    const metrics = this.dropUnsupportedMetrics(allMetrics, warnings);
     const renamedMeasures = this.renameShadowedMeasures(metrics, measureToModel, models);
 
     // Build metric→model index from simple metrics (needed for derived-of-derived resolution)
@@ -779,86 +742,33 @@ class MetricflowDeepParser {
   translateJinjaFilter(filter: string, model?: ParsedSemanticModel): string {
     return filter
       .replace(/\{\{\s*Dimension\s*\(\s*'([^']+)'\s*\)\s*\}\}/g, (_match, ref: string) =>
-        this.resolveFilterReference(ref, model) ?? this.bareFilterReference(ref),
+        this.resolveFilterReference(ref, model),
       )
       .replace(
         /\{\{\s*TimeDimension\s*\(\s*'([^']+)'\s*(?:,\s*'([^']*)'\s*)?\)\s*\}\}/g,
         (_match, ref: string, grain: string | undefined) => {
-          const column = this.resolveFilterReference(ref, model) ?? this.bareFilterReference(ref);
+          const column = this.resolveFilterReference(ref, model);
           return grain ? `DATE_TRUNC('${grain}', ${column})` : column;
         },
       )
       .replace(/\{\{\s*Entity\s*\(\s*'([^']+)'\s*\)\s*\}\}/g, (_match, ref: string) =>
-        this.resolveFilterReference(ref, model) ?? this.bareFilterReference(ref),
+        this.resolveFilterReference(ref, model),
       )
       .replace(/\{\{\s*Metric\s*\(\s*'([^']+)'\s*(?:,\s*[^)]+)?\)\s*\}\}/g, (_match, metricName: string) => metricName)
       .trim();
   }
 
-  private bareFilterReference(ref: string): string {
-    const path = ref.split('__');
-    return path[path.length - 1];
-  }
-
-  /**
-   * The SQL for a dimension or entity reference such as `order__size`. A reference to another model
-   * through a foreign entity (`customer__region` on `orders`) is resolved against that model and
-   * qualified with its ref name, which import-semantic-models rewrites to the joined source name.
-   * Returns null when it can't be resolved — the caller skips the metric rather than emit a wrong column.
-   */
-  private resolveFilterReference(ref: string, model: ParsedSemanticModel | undefined): string | null {
-    if (!model) {
-      return null;
-    }
+  /** The SQL for a dimension or entity such as `order__size`. One of another model keeps its bare name. */
+  private resolveFilterReference(ref: string, model: ParsedSemanticModel | undefined): string {
     const path = ref.split('__');
     const name = path[path.length - 1];
-
-    // `fk__dimension`, e.g. `customer__region` on `orders`: resolve against the other model and
-    // qualify with its ref name, which import-semantic-models rewrites to the joined source name.
-    // A plain column only — an expression dimension would need its inner columns qualified too,
-    // which we don't do yet, so leave it unresolved and let the metric be skipped.
-    if (path.length === 2) {
-      const foreignEntity = model.entities.find((e) => e.type === 'foreign' && e.name === path[0]);
-      if (foreignEntity) {
-        const target = this.modelsByPrimaryEntity.get(foreignEntity.name);
-        const column = target?.dimensions.find((d) => d.name === name)?.column;
-        return target && column && /^[\w.`"]+$/.test(column) ? `${target.modelRef}.${column}` : null;
-      }
+    const throughForeignEntity = model?.entities.some((e) => e.type === 'foreign' && e.name === path[0]);
+    if (!model || path.length > 2 || (path.length === 2 && throughForeignEntity)) {
+      return name;
     }
-    if (path.length > 2) {
-      return null;
-    }
-
-    if (name === 'metric_time') {
-      const timeDimension = model.defaultTimeDimension
-        ? model.dimensions.find((d) => d.name === model.defaultTimeDimension)
-        : undefined;
-      return this.quoteFilterExpr(timeDimension?.column ?? name);
-    }
-
-    // Own model: a declared dimension's column or expression, a declared entity's key, otherwise the
-    // bare name (the semantic engine resolves it against the table's real columns).
     const expr =
       model.dimensions.find((d) => d.name === name)?.column ?? model.entities.find((e) => e.name === name)?.expr ?? name;
-    return this.quoteFilterExpr(expr);
-  }
-
-  private quoteFilterExpr(expr: string): string {
     return /^[\w."`]+$/.test(expr) ? expr : `(${expr})`;
-  }
-
-  /** Does every dimension/entity reference in these filters resolve against `model`? */
-  private filtersResolveAgainst(model: ParsedSemanticModel, ...filters: Array<MetricFlowFilter | undefined>): boolean {
-    const refPattern = /\{\{\s*(?:Time)?Dimension\s*\(\s*'([^']+)'[^}]*\}\}|\{\{\s*Entity\s*\(\s*'([^']+)'\s*\)\s*\}\}/g;
-    for (const clause of filters.flatMap((filter) => this.normalizeFilter(filter))) {
-      for (const match of clause.matchAll(refPattern)) {
-        const ref = match[1] ?? match[2];
-        if (ref && this.resolveFilterReference(ref, model) === null) {
-          return false;
-        }
-      }
-    }
-    return true;
   }
 
   /**
