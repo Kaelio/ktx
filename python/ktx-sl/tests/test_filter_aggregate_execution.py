@@ -41,6 +41,17 @@ SOURCES = {
         joins=CUSTOMER,
         measures=[{"name": "tickets", "expr": "count(id)"}],
     ),
+    "invoices": _source(
+        "invoices",
+        ["id", "order_id", "total"],
+        joins=[
+            {
+                "to": "orders",
+                "on": "order_id = orders.id",
+                "relationship": "one_to_one",
+            }
+        ],
+    ),
 }
 TICKETS = "tickets.tickets"
 
@@ -56,6 +67,8 @@ def run():
         values (1, 1, 1000, 'paid'), (2, 1, 500, 'open'), (3, 2, 800, 'paid');
         create table tickets (id, customer_id);
         insert into tickets values (1, 1), (2, 2), (3, 2);
+        create table invoices (id, order_id, total);
+        insert into invoices values (11, 1, 1100), (12, 2, 550), (13, 3, 880);
     """)
     engine = make_engine(SOURCES, dialect="sqlite")
 
@@ -99,6 +112,7 @@ def test_the_total_is_not_added_to_the_result(run):
         "coalesce(sum(orders.amount), 0) < 1200",
         "count(distinct orders.id) = 1",
         "count(orders.id) filter (where orders.status = 'open') = 0",
+        "max(invoices.total) < 1000",
     ],
 )
 def test_filter_on_an_aggregate_no_measure_has(run, filter_sql):
@@ -115,3 +129,44 @@ def test_filter_on_a_measure_by_name_keeps_its_filter(run):
 def test_a_segment_does_not_change_the_total(run, measures):
     rows = run(measures, "sum(orders.amount) > 1200", segments=["orders.open"])
     assert [(r["plan"], r["revenue"]) for r in rows] == [("Pro", 500)]
+
+
+def test_totals_that_differ_in_a_text_value_are_not_the_same(run):
+    total = "sum(case when orders.status = '{}' then 1 else 0 end)"
+    rows = run([total.format("PAID"), TICKETS], f"{total.format('paid')} = 1")
+    assert [r["plan"] for r in rows] == ["Pro", "Team"]
+
+
+@pytest.mark.parametrize(
+    ("measure", "filter_sql", "plans"),
+    [
+        # Pro has one customer, who has two orders.
+        ("orders.revenue", "count(customers.id) = 1", ["Pro", "Team"]),
+        ("orders.revenue", "max(customers.id) = 1", ["Pro"]),
+        ("orders.revenue", "count(tickets.id) = 2", ["Team"]),
+        ("count(customers.id)", "sum(orders.amount) > 1000", ["Pro"]),
+    ],
+)
+def test_total_of_another_table_is_computed_on_its_own_rows(
+    run, measure, filter_sql, plans
+):
+    assert [r["plan"] for r in run([measure], filter_sql)] == plans
+
+
+def test_total_without_measures(run):
+    assert run([], "count(orders.id) > 1") == [{"plan": "Pro"}]
+
+
+def test_count_star_next_to_two_tables_is_ambiguous(run):
+    with pytest.raises(ValueError, match="ambiguous.*orders, tickets"):
+        run(["orders.revenue", TICKETS], "count(*) > 1")
+
+
+def test_ratio_of_a_group_without_rows_does_not_divide_by_zero():
+    query = {
+        "measures": ["orders.revenue", TICKETS],
+        "dimensions": ["customers.plan"],
+        "filters": ["sum(orders.amount) / count(orders.id) > 1"],
+    }
+    sql = make_engine(SOURCES).query(query).sql
+    assert "NULLIF(COALESCE(merged_facts.ktx_filter, 0), 0)" in sql

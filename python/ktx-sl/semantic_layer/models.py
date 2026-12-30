@@ -245,6 +245,8 @@ class ResolvedPlan(BaseModel):
     having_filters: list[str]
     columns: list[ResolvedColumn]
     measures: list[ResolvedMeasure] = []
+    # aggregates that only filters read, left out of the result
+    filter_measures: list[ResolvedMeasure] = []
     dimensions: list[QueryDimension] = []
     order_by: list[OrderByClause] = []
     limit: int | None = None

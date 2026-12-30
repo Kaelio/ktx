@@ -19,8 +19,8 @@ from semantic_layer.models import (
 )
 from semantic_layer.parser import (
     ExpressionParser,
+    aggregate_key,
     is_plain_name,
-    outermost_aggregates,
     parse_predicate,
     quote_name,
     quote_path,
@@ -137,8 +137,9 @@ class SqlGenerator:
     ) -> str:
         parts: list[str] = []
 
-        # SELECT — use DISTINCT when no measures (dimension-only query)
-        has_measures = any(not m.is_derived for m in plan.measures)
+        # SELECT — use DISTINCT when nothing is aggregated (dimension-only query)
+        aggregated = plan.measures + plan.filter_measures
+        has_measures = any(not m.is_derived for m in aggregated)
         select_cols = self._build_select_columns(plan, sources)
         if not has_measures and plan.dimensions:
             parts.append("SELECT DISTINCT\n  " + ",\n  ".join(select_cols))
@@ -288,10 +289,9 @@ class SqlGenerator:
                             )
 
         # Pre-aggregation CTEs for each measure group
-        measure_groups, filter_columns = self._add_filter_aggregates(plan)
         assigned_aliases: set[str] = set(sources) | set(plan.sources_used)
         cte_aliases: list[str] = []
-        for group in measure_groups:
+        for group in plan.measure_groups:
             alias = self._unique_cte_alias(
                 to_alias(f"{group.source_name}_agg"), assigned_aliases
             )
@@ -303,8 +303,8 @@ class SqlGenerator:
         # Fold the per-fact aggregates into one relation, two at a time
         dim_aliases = [dk["alias"] for dk in all_dim_keys]
         result_alias = cte_aliases[0]
-        result_measures = [self._quote(m.name) for m in measure_groups[0].measures]
-        for alias, group in zip(cte_aliases[1:], measure_groups[1:]):
+        result_measures = [self._quote(m.name) for m in plan.measure_groups[0].measures]
+        for alias, group in zip(cte_aliases[1:], plan.measure_groups[1:]):
             group_measures = [self._quote(m.name) for m in group.measures]
             merge_sql = self._build_merge_cte(
                 (result_alias, result_measures),
@@ -330,7 +330,7 @@ class SqlGenerator:
         if plan.having_filters:
             having_clauses = [
                 self._resolve_having_for_locality(
-                    f, plan, result_alias, derived_inline_map, filter_columns
+                    f, plan, result_alias, derived_inline_map
                 )
                 for f in plan.having_filters
             ]
@@ -487,8 +487,11 @@ class SqlGenerator:
         cols = [f"{result_alias}.{alias} AS {alias}" for alias in dim_aliases]
 
         measure_source_map: dict[str, str] = {}
+        filter_only = {m.name for m in plan.filter_measures}
         for group in plan.measure_groups:
             for m in group.measures:
+                if m.name in filter_only:
+                    continue
                 cols.append(f"{result_alias}.{self._quote(m.name)}")
                 measure_source_map[m.name] = group.source_name
 
@@ -1238,140 +1241,73 @@ class SqlGenerator:
                 )
         return adjacency
 
-    def _add_filter_aggregates(
-        self, plan: ResolvedPlan
-    ) -> tuple[list[MeasureGroup], dict[str, str]]:
-        """Add the aggregates that filters write out and no measure provides.
-
-        A measure with a filter of its own is not the aggregate it is built from:
-        `sum(orders.amount)` is not the sum of the paid orders. Returns the groups
-        and the column of each added aggregate, which the query does not select.
-        """
-        groups = [
-            g.model_copy(update={"measures": list(g.measures)})
-            for g in plan.measure_groups
-        ]
-        provided = {
-            m.expr.lower() for g in groups for m in g.measures if m.filter is None
-        }
-        taken = {m.name for m in plan.measures}
-        added: dict[str, str] = {}
-        for f in plan.having_filters:
-            condition = parse_predicate(f, self.dialect)
-            for node in outermost_aggregates(condition):
-                expr = node.sql(dialect=self.dialect)
-                key = expr.lower()
-                if key in provided or key in added:
-                    continue
-                refs = self._parser.extract_source_refs(expr)
-                group = next(
-                    (
-                        g
-                        for g in groups
-                        if any(m.expr.lower() == key for m in g.measures)
-                        or refs == {g.source_name}
-                    ),
-                    None,
-                )
-                if group is None:
-                    continue
-                name = self._unique_cte_alias("ktx_filter", taken)
-                group.measures.append(
-                    ResolvedMeasure(name=name, expr=expr, source_name=group.source_name)
-                )
-                added[key] = name
-        return groups, added
-
     def _resolve_having_for_locality(
         self,
         filter_expr: str,
         plan: ResolvedPlan,
         result_alias: str,
-        derived_expr_map: dict[str, str] | None = None,
-        filter_columns: dict[str, str] | None = None,
+        derived_expr_map: dict[str, str],
     ) -> str:
         """Rewrite HAVING filter to reference CTE output columns.
 
         Handles: raw aggregates (sum(orders.amount)), predefined measure refs
         (orders.revenue), bare measure names, derived measure names (inlined),
-        and case-insensitive matching.
+        and names in any letter case.
         """
+        fills_gaps = len(plan.measure_groups) > 1
 
-        def _cte_ref(name: str) -> str:
-            column = f"{result_alias}.{self._quote(name)}"
+        def _cte_ref(name: str) -> exp.Expression:
+            column = self._parse_operand(f"{result_alias}.{self._quote(name)}")
             # With several facts, NULL from a fact without the group should
             # be treated as 0 so that filters like "count(x) = 0" work.
-            if len(plan.measure_groups) > 1:
-                return f"COALESCE({column}, 0)"
+            if fills_gaps:
+                return exp.Coalesce(this=column, expressions=[exp.Literal.number(0)])
             return column
 
-        # Build comprehensive replacement map
-        replacement_map: dict[str, str] = {
-            expr: _cte_ref(name) for expr, name in (filter_columns or {}).items()
-        }
-        for m in plan.measures:
+        aggregates: dict[str, exp.Expression] = {}
+        names: dict[str, exp.Expression] = {}
+        for m in plan.measures + plan.filter_measures:
             if m.is_derived:
-                # For derived measures, inline the full expression so the outer
-                # WHERE clause doesn't reference a SELECT alias (which is illegal).
-                if derived_expr_map and m.name in derived_expr_map:
-                    derived_expr = f"({derived_expr_map[m.name]})"
-                    replacement_map[m.name.lower()] = derived_expr
-                    if m.qualified_ref:
-                        replacement_map[m.qualified_ref.lower()] = derived_expr
-                continue
-            cte_ref = _cte_ref(m.name)
-            if m.filter is None:
-                replacement_map[m.expr.lower()] = cte_ref
-            if m.qualified_ref:
-                replacement_map[m.qualified_ref.lower()] = cte_ref
-            elif m.source_name and m.source_name not in ("__derived__", ""):
-                replacement_map[f"{m.source_name}.{m.name}".lower()] = cte_ref
-            replacement_map[m.name.lower()] = cte_ref
-
-        # AST-based rewriting for robustness
-        try:
-            condition = self._keep_fractions(parse_predicate(filter_expr, self.dialect))
-
-            def _rewrite(node):
-                if isinstance(
-                    node, (exp.AggFunc, exp.Anonymous, exp.Filter, exp.WithinGroup)
-                ):
-                    node_sql = node.sql(dialect=self.dialect).lower()
-                    if node_sql in replacement_map:
-                        return sqlglot.parse_one(
-                            f"SELECT {replacement_map[node_sql]}", read=self.dialect
-                        ).expressions[0]
-                if isinstance(node, exp.Column):
-                    if node.table:
-                        ref = f"{node.table}.{node.name}".lower()
-                        if ref in replacement_map:
-                            return sqlglot.parse_one(
-                                f"SELECT {replacement_map[ref]}", read=self.dialect
-                            ).expressions[0]
-                    if not node.table and node.name.lower() in replacement_map:
-                        return sqlglot.parse_one(
-                            f"SELECT {replacement_map[node.name.lower()]}",
-                            read=self.dialect,
-                        ).expressions[0]
-                return node
-
-            transformed = condition.transform(_rewrite)
-            return transformed.sql(dialect=self.dialect)
-        except Exception:
-            logger.debug(
-                "AST-based HAVING rewrite failed for locality filter, falling back to regex: %s",
-                filter_expr,
-            )
-            import re as _re
-
-            result = filter_expr
-            for pattern, replacement in sorted(
-                replacement_map.items(), key=lambda x: -len(x[0])
-            ):
-                result = _re.sub(
-                    _re.escape(pattern), replacement, result, flags=_re.IGNORECASE
+                # Inline it: a WHERE clause can't read a SELECT alias.
+                value = exp.paren(
+                    self._parse_operand(derived_expr_map[m.name]).unnest()
                 )
-            return result
+            else:
+                value = _cte_ref(m.name)
+                if m.filter is None:
+                    call = parse_predicate(m.expr, self.dialect)
+                    aggregates[aggregate_key(call, self.dialect)] = value
+                names[f"{m.source_name}.{m.name}".lower()] = value
+            if m.qualified_ref:
+                names[m.qualified_ref.lower()] = value
+            names[m.name.lower()] = value
+
+        def _rewrite(node: exp.Expression) -> exp.Expression:
+            if isinstance(
+                node, (exp.AggFunc, exp.Anonymous, exp.Filter, exp.WithinGroup)
+            ):
+                value = aggregates.get(aggregate_key(node, self.dialect))
+            elif isinstance(node, exp.Column):
+                ref = f"{node.table}.{node.name}" if node.table else node.name
+                value = names.get(ref.lower())
+            else:
+                value = None
+            return value.copy() if value else node
+
+        condition = self._keep_fractions(parse_predicate(filter_expr, self.dialect))
+        condition = condition.transform(_rewrite)
+        if fills_gaps:
+            self._guard_filled_divisors(condition)
+        return condition.sql(dialect=self.dialect)
+
+    @staticmethod
+    def _guard_filled_divisors(condition: exp.Expression) -> None:
+        """Divide by NULL where a total is 0, as it is for a fact without the group."""
+        for node in list(condition.find_all(exp.Div, exp.Mod)):
+            divisor = node.expression
+            if divisor.find(exp.Column) and not isinstance(divisor, exp.Nullif):
+                zero = exp.Literal.number(0)
+                node.set("expression", exp.Nullif(this=divisor, expression=zero))
 
     def _build_group_join_steps(
         self,

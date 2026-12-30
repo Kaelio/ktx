@@ -448,6 +448,14 @@ def outermost_aggregates(tree: exp.Expression) -> list[exp.Expression]:
     return [node for node in nodes if _is_aggregate_call(node)]
 
 
+def aggregate_key(node: exp.Expression, dialect: str) -> str:
+    """Text that is equal for two ways to write the same aggregate call."""
+    node = node.copy()
+    for identifier in node.find_all(exp.Identifier):
+        identifier.set("quoted", False)
+    return node.sql(dialect=dialect)
+
+
 class ExpressionParser:
     """Parses user-authored SQL expressions for AST walks.
 
