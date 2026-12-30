@@ -158,7 +158,7 @@ class QueryPlanner:
                     for j in group.joins
                 }.values()
             )
-        elif groups := self._merge_safe_measure_groups(self._by_source(grouped)):
+        elif groups := self._by_source(grouped):
             joins = self._reroot(
                 self._join_tree(source_refs, next(iter(groups))), anchor_source
             )
@@ -387,12 +387,9 @@ class QueryPlanner:
         """The source to aggregate at, given the sources of the query's measures."""
         refs = self.parser.extract_source_refs(measure.expr)
         if not refs:
-            groups = self._merge_safe_measure_groups(
-                {name: [] for name in sorted(measure_sources)}
-            )
-            if len(groups) != 1:
+            if len(measure_sources) != 1:
                 self._raise_sourceless_measure_error(measure.expr, measure_sources)
-            return next(iter(groups))
+            return next(iter(measure_sources))
         candidates = sorted(refs)
         # A maximum can be read from joined rows; a sum would count some twice.
         if len(measure_sources) == 1 and not self._repeatable_aggregates(measure):
@@ -703,12 +700,7 @@ class QueryPlanner:
     def _needs_split(self, m: ResolvedMeasure, sources: list[set[str]]) -> bool:
         if m.is_derived:
             return bool(sources)
-        groups = {name: [] for refs in sources for name in sorted(refs)}
-        return (
-            all(len(refs) < 2 for refs in sources)
-            and len(groups) > 1
-            and len(self._merge_safe_measure_groups(groups)) > 1
-        )
+        return all(len(refs) < 2 for refs in sources) and len(set().union(*sources)) > 1
 
     def _base_sources(
         self, m: ResolvedMeasure, by_name: dict[str, ResolvedMeasure]
@@ -1306,51 +1298,19 @@ class QueryPlanner:
             self._reject_measure_fan_out(measures)
             return False, [], "No fanout", []
 
-        # Multiple measure sources. Only merge groups that are provably row-safe
-        # (pure one_to_one chains). many_to_one chains are not
-        # safe to flatten because the "one" side measure is duplicated by the
-        # "many" side rows.
-        merged_groups = self._merge_safe_measure_groups(groups)
-
-        if len(merged_groups) <= 1:
-            # All measure sources are on the same safe join chain
-            if merged_groups:
-                mg_name, mg_measures = next(iter(merged_groups.items()))
-                # Still check if there's fanout to dimension sources
-                has_o2m = False
-                for dim_src in dim_sources:
-                    if dim_src == mg_name:
-                        continue
-                    path = self.graph.find_path(mg_name, dim_src)
-                    if path and path.has_one_to_many:
-                        has_o2m = True
-                        break
-                if not has_o2m:
-                    self._reject_filter_fan_out(mg_name, filter_sources - dim_sources)
-                if has_o2m:
-                    return (
-                        True,
-                        [MeasureGroup(source_name=mg_name, measures=mg_measures)],
-                        f"Fanout detected: one_to_many edges from {mg_name} to dimensions",
-                        [f"Pre-aggregate {mg_name} measures before joining"],
-                    )
-            self._reject_measure_fan_out(measures)
-            return False, [], "No fanout", []
-
-        # True chasm trap — independent measure sources that can't be safely merged.
-        # A row filter has to reach every group; each one is aggregated on its own.
+        # Each source is aggregated on its own, one_to_one ones too: accounts without
+        # a profile are missing from the rows of profiles.
+        # A row filter has to reach every group.
         for filter_src in sorted(filter_sources - dim_sources):
             missed = [
                 name
-                for name in merged_groups
+                for name in groups
                 if not self._joins_without_repeats(name, filter_src)
             ]
             if not missed:
                 continue
             unfiltered = ", ".join(
-                m.original_expr or m.name
-                for name in missed
-                for m in merged_groups[name]
+                m.original_expr or m.name for name in missed for m in groups[name]
             )
             raise ValueError(
                 f"Filter on '{filter_src}' can't be applied to {unfiltered}, "
@@ -1362,7 +1322,7 @@ class QueryPlanner:
 
         measure_groups = []
         locality_descs = []
-        for source_name, group_measures in merged_groups.items():
+        for source_name, group_measures in groups.items():
             mg = MeasureGroup(source_name=source_name, measures=group_measures)
             measure_groups.append(mg)
             measure_names = ", ".join(m.name for m in group_measures)
@@ -1373,7 +1333,7 @@ class QueryPlanner:
         return (
             True,
             measure_groups,
-            f"Measures of {', '.join(merged_groups)} were each totaled separately "
+            f"Measures of {', '.join(groups)} were each totaled separately "
             f"before joining, so joins repeat no rows in these totals.",
             locality_descs,
         )
@@ -1471,56 +1431,6 @@ class QueryPlanner:
             values = [c for c in columns if not _is_condition(c)]
             result.append({c.table for c in values or columns} or {m.source_name})
         return result
-
-    def _merge_safe_measure_groups(
-        self,
-        groups: dict[str, list[ResolvedMeasure]],
-    ) -> dict[str, list[ResolvedMeasure]]:
-        """Merge only row-safe measure groups.
-
-        Pure one_to_one chains can be flattened safely.
-        many_to_one chains are intentionally not merged because measures from the
-        "one" side are duplicated by the "many" side rows.
-        """
-
-        def _edge_is_grain_safe(edge) -> bool:
-            if edge.relationship == "one_to_one":
-                return True
-            return edge.relationship == "many_to_one" and self._identifies_row(
-                edge.from_source, edge.from_key_columns
-            )
-
-        def _path_is_grain_safe(path) -> bool:
-            return bool(path) and all(_edge_is_grain_safe(edge) for edge in path.edges)
-
-        final: dict[str, list[ResolvedMeasure]] = {}
-        final_assigned: dict[str, str] = {}
-
-        for name in groups:
-            if name in final_assigned:
-                continue
-            final[name] = list(groups[name])
-            final_assigned[name] = name
-
-            for other in groups:
-                if other == name or other in final_assigned:
-                    continue
-                path_fwd = self.graph.find_path(name, other)
-                path_rev = self.graph.find_path(other, name)
-                if _path_is_grain_safe(path_fwd):
-                    final[name].extend(groups[other])
-                    final_assigned[other] = name
-                elif _path_is_grain_safe(path_rev):
-                    final.setdefault(other, []).extend(final.pop(name, []))
-                    final[other].extend(groups[other])
-                    for k, v in final_assigned.items():
-                        if v == name:
-                            final_assigned[k] = other
-                    final_assigned[name] = other
-                    final_assigned[other] = other
-                    break
-
-        return final
 
     def _classify_filter_clause(
         self,
