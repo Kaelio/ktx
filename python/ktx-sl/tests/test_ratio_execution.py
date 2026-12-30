@@ -110,9 +110,11 @@ def test_filter_on_ratio(ask, measures, least, matches):
         ("postgres", "SUM(orders.amount) * 1e0 / COUNT(orders.id)"),
         ("tsql", "SUM(orders.amount) * 1e0 / COUNT(orders.id)"),
         ("athena", "SUM(orders.amount) * 1e0 / COUNT(orders.id)"),
+        ("mysql", "SUM(orders.amount) * 1e0 / COUNT(orders.id)"),
+        ("clickhouse", "sum(orders.amount) * 1e0 / count(orders.id)"),
         ("snowflake", "SUM(orders.amount) / COUNT(orders.id)"),
     ],
 )
-def test_only_dialects_that_round_down_change(make_engine_factory, dialect, expected):
+def test_only_dialects_that_lose_digits_change(make_engine_factory, dialect, expected):
     engine = make_engine_factory(SOURCES, dialect=dialect)
     assert expected in engine.query({"measures": ["orders.average"]}).sql

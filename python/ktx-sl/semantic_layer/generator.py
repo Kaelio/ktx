@@ -959,11 +959,15 @@ class SqlGenerator:
         return None, None
 
     def _keep_fractions(self, node: exp.Expression) -> exp.Expression:
-        """Divide totals without rounding down, as `/` does between integers.
+        """Divide totals without losing digits, as `/` does between integers.
+
+        ClickHouse gives a decimal quotient the scale of the decimal, and MySQL
+        rounds one between integers to four digits.
 
         A division inside an aggregate, such as `sum(cents / 100)`, stays as written.
         """
-        if Dialect.get_or_raise(self.dialect).TYPED_DIVISION:
+        typed_division = Dialect.get_or_raise(self.dialect).TYPED_DIVISION
+        if typed_division or self.dialect in ("clickhouse", "mysql"):
             for div in list(node.find_all(exp.Div)):
                 if not div.find_ancestor(exp.AggFunc):
                     # `1e0` rather than `1.0`: Athena rounds a decimal quotient to
