@@ -81,6 +81,7 @@ interface SqliteTableInfoRow {
   notnull: number;
   dflt_value: unknown;
   pk: number;
+  hidden: number;
 }
 
 interface SqliteForeignKeyRow {
@@ -419,9 +420,7 @@ export class KtxSqliteScanConnector implements KtxScanConnector {
   }
 
   private readTable(database: Database.Database, table: SqliteMasterRow): KtxSchemaTable {
-    const columns = database
-      .prepare(`PRAGMA table_info(${this.dialect.quoteIdentifier(table.name)})`)
-      .all() as SqliteTableInfoRow[];
+    const columns = this.tableColumns(database, table.name);
     const foreignKeys = database
       .prepare(`PRAGMA foreign_key_list(${this.dialect.quoteIdentifier(table.name)})`)
       .all() as SqliteForeignKeyRow[];
@@ -481,11 +480,16 @@ export class KtxSqliteScanConnector implements KtxScanConnector {
       });
   }
 
-  private primaryKeyColumns(database: Database.Database, table: string): string[] {
+  /** table_info leaves out generated columns. Of the hidden values, only 1 marks a column that isn't data. */
+  private tableColumns(database: Database.Database, table: string): SqliteTableInfoRow[] {
     const columns = database
-      .prepare(`PRAGMA table_info(${this.dialect.quoteIdentifier(table)})`)
+      .prepare(`PRAGMA table_xinfo(${this.dialect.quoteIdentifier(table)})`)
       .all() as SqliteTableInfoRow[];
-    return columns
+    return columns.filter((column) => column.hidden !== 1);
+  }
+
+  private primaryKeyColumns(database: Database.Database, table: string): string[] {
+    return this.tableColumns(database, table)
       .filter((column) => column.pk > 0)
       .sort((a, b) => a.pk - b.pk)
       .map((column) => column.name);
