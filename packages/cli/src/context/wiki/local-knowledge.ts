@@ -34,6 +34,8 @@ export interface LocalKnowledgeSummary {
 
 export interface LocalKnowledgeSearchResult extends LocalKnowledgeSummary {
   score: number;
+  /** Cosine similarity to the query, when embeddings are available. */
+  similarity?: number;
   matchReasons: WikiSearchMatchReason[];
   lanes?: WikiSearchLaneSummary[];
 }
@@ -455,6 +457,7 @@ async function searchLocalKnowledgePagesWithSqlite(
             scope: page.scope,
             summary: page.summary,
             score: fused.score,
+            similarity: fused.rawScoresByLane.semantic,
             matchReasons: fused.matchReasons as WikiSearchMatchReason[],
             lanes: result.lanes,
           }

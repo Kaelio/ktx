@@ -452,24 +452,28 @@ function sqliteSlDbPath(project: KtxLocalProject): string {
   return join(project.projectDir, '.ktx', 'db.sqlite');
 }
 
+function searchCandidate(record: LocalSlSourceRecord): LocalSlSearchCandidate {
+  return {
+    summary: {
+      connectionId: record.connectionId,
+      name: record.name,
+      path: record.path,
+      ...(record.description ? { description: record.description } : {}),
+      columnCount: record.columnCount,
+      measureCount: record.measureCount,
+      joinCount: record.joinCount,
+    },
+    source: record.source,
+    searchText: buildSemanticLayerSourceSearchText(record.source),
+  };
+}
+
 async function loadLocalSlSearchCandidates(
   project: KtxLocalProject,
   input: { connectionId?: string } = {},
 ): Promise<LocalSlSearchCandidate[]> {
   if (input.connectionId) {
-    return (await loadLocalSlSourceRecords(project, { connectionId: input.connectionId })).map((record) => ({
-      summary: {
-        connectionId: record.connectionId,
-        name: record.name,
-        path: record.path,
-        ...(record.description ? { description: record.description } : {}),
-        columnCount: record.columnCount,
-        measureCount: record.measureCount,
-        joinCount: record.joinCount,
-      },
-      source: record.source,
-      searchText: buildSemanticLayerSourceSearchText(record.source),
-    }));
+    return (await loadLocalSlSourceRecords(project, { connectionId: input.connectionId })).map(searchCandidate);
   }
 
   const listed = await project.fileStore.listFiles('semantic-layer');
@@ -559,6 +563,31 @@ async function refreshHybridSlIndexes(input: {
       dictionaryEntries.filter((entry) => entry.connectionId === connectionId),
     );
   }
+}
+
+/** Cosine similarity of each source to the query, for the sources that have an embedding. */
+export async function localSlSourceSimilarities(
+  project: KtxLocalProject,
+  input: { queryEmbedding: number[]; records: readonly LocalSlSourceRecord[]; embeddingService: KtxEmbeddingPort },
+): Promise<Map<LocalSlSourceRecord, number>> {
+  if (project.config.storage.search !== 'sqlite-fts5' || input.records.length === 0) {
+    return new Map();
+  }
+  const index = new SqliteSlSourcesIndex({ dbPath: sqliteSlDbPath(project) });
+  const candidates = input.records.map(searchCandidate);
+  await refreshHybridSlIndexes({ index, project, candidates, embeddingService: input.embeddingService });
+  const rows = await index.searchSemanticCandidates({
+    connectionIds: input.records.map((record) => record.connectionId),
+    queryEmbedding: input.queryEmbedding,
+    limit: input.records.length,
+  });
+  const byKey = new Map(rows.map((row) => [row.id, row.rawScore]));
+  return new Map(
+    input.records.flatMap((record) => {
+      const similarity = byKey.get(candidateKey(record));
+      return similarity === undefined ? [] : [[record, similarity] as const];
+    }),
+  );
 }
 
 export async function searchLocalSlSources(

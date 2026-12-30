@@ -87,7 +87,8 @@ exact Markdown file stored on disk, including YAML frontmatter, and is not
 wrapped in pretty, plain, or JSON formatting.
 Pretty search output shows `#1`, `#2`, and later rank badges for the displayed
 results. Plain and JSON output keep the raw `score` value, which is a ranking
-score rather than a percentage.
+score rather than a percentage. JSON output adds `similarity`, the page's cosine
+similarity to the query, when embeddings are configured.
 
 ```json
 {
@@ -98,6 +99,7 @@ score rather than a percentage.
         "key": "revenue-definitions",
         "summary": "Canonical revenue metric definitions",
         "score": 0.92,
+        "similarity": 0.71,
         "matchReasons": ["lexical", "semantic"],
         "lanes": [
           {
