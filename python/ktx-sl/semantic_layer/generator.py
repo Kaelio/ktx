@@ -11,6 +11,7 @@ from sqlglot.dialects.dialect import Dialect
 from semantic_layer.graph import RELATIONSHIP_INVERSE
 from semantic_layer.models import (
     MeasureGroup,
+    Provenance,
     QueryDimension,
     ResolvedJoin,
     ResolvedMeasure,
@@ -21,6 +22,7 @@ from semantic_layer.parser import (
     ExpressionParser,
     aggregate_key,
     is_plain_name,
+    outermost_aggregates,
     parse_predicate,
     quote_name,
     quote_path,
@@ -487,6 +489,7 @@ class SqlGenerator:
         cols = [f"{result_alias}.{alias} AS {alias}" for alias in dim_aliases]
 
         measure_source_map: dict[str, str] = {}
+        unknown_without_rows: set[str] = set()
         filter_only = {m.name for m in plan.filter_measures}
         for group in plan.measure_groups:
             for m in group.measures:
@@ -494,6 +497,8 @@ class SqlGenerator:
                     continue
                 cols.append(f"{result_alias}.{self._quote(m.name)}")
                 measure_source_map[m.name] = group.source_name
+                if not self._is_zero_without_rows(m):
+                    unknown_without_rows.add(m.name)
 
         # Derived measures — wrap cross-fact refs in COALESCE: a fact without the group is NULL.
         # Process in order (topological) so that derived-of-derived gets inlined.
@@ -516,7 +521,7 @@ class SqlGenerator:
                 for dep_name in m.depends_on:
                     if dep_name in measure_source_map:
                         ref = f"{result_alias}.{self._quote(dep_name)}"
-                        if use_coalesce:
+                        if use_coalesce and dep_name not in unknown_without_rows:
                             if dep_name in divisor_deps:
                                 ref = f"NULLIF(COALESCE({ref}, 0), 0)"
                             else:
@@ -533,6 +538,18 @@ class SqlGenerator:
                 cols.append(f"{expr} AS {self._quote(m.name)}")
 
         return cols, derived_inline_map
+
+    def _is_zero_without_rows(self, m: ResolvedMeasure) -> bool:
+        """Whether a group without rows means 0, as for a total but not an average."""
+        tree = parse_predicate(m.expr, self.dialect)
+        is_ratio = any(
+            outermost_aggregates(d.expression) for d in tree.find_all(exp.Div)
+        )
+        return not is_ratio and all(
+            call.find(exp.Sum, exp.Count, exp.CountIf, exp.ApproxDistinct)
+            or call.name.lower().startswith(("sum", "count", "uniq"))
+            for call in outermost_aggregates(tree)
+        )
 
     def _find_divisor_deps(self, expr: str, depends_on: list[str]) -> set[str]:
         """Find which dependency names appear as divisors in the expression."""
@@ -1143,19 +1160,18 @@ class SqlGenerator:
         colliding = self._colliding_dim_leaves(plan.dimensions)
         field_lower = _unquoted(field)
         for measure in plan.measures:
-            if field_lower == _unquoted(measure.name):
+            names = [measure.name]
+            if measure.qualified_ref:
+                names.append(measure.qualified_ref)
+            if not measure.is_derived:
+                names.append(f"{measure.source_name}.{measure.name}")
+            if field_lower in map(_unquoted, names):
                 return self._quote(measure.name)
+        for measure in plan.measures:
+            # `sum(orders.amount)` is not the predefined sum of the paid orders.
+            if measure.provenance == Provenance.VERIFIED and measure.filter:
+                continue
             if field_lower == _unquoted(measure.original_expr or measure.expr):
-                return self._quote(measure.name)
-            if measure.qualified_ref and field_lower == _unquoted(
-                measure.qualified_ref
-            ):
-                return self._quote(measure.name)
-            source_ref = _unquoted(f"{measure.source_name}.{measure.name}")
-            if (
-                measure.source_name not in {"__derived__", ""}
-                and field_lower == source_ref
-            ):
                 return self._quote(measure.name)
 
         for dim in plan.dimensions:
@@ -1248,54 +1264,27 @@ class SqlGenerator:
         result_alias: str,
         derived_expr_map: dict[str, str],
     ) -> str:
-        """Rewrite HAVING filter to reference CTE output columns.
-
-        Handles: raw aggregates (sum(orders.amount)), predefined measure refs
-        (orders.revenue), bare measure names, derived measure names (inlined),
-        and names in any letter case.
-        """
+        """Rewrite HAVING filter to reference CTE output columns."""
         fills_gaps = len(plan.measure_groups) > 1
 
-        def _cte_ref(name: str) -> exp.Expression:
-            column = self._parse_operand(f"{result_alias}.{self._quote(name)}")
-            # With several facts, NULL from a fact without the group should
-            # be treated as 0 so that filters like "count(x) = 0" work.
-            if fills_gaps:
-                return exp.Coalesce(this=column, expressions=[exp.Literal.number(0)])
-            return column
-
-        aggregates: dict[str, exp.Expression] = {}
-        names: dict[str, exp.Expression] = {}
+        values: dict[str, exp.Expression] = {}
         for m in plan.measures + plan.filter_measures:
             if m.is_derived:
                 # Inline it: a WHERE clause can't read a SELECT alias.
-                value = exp.paren(
-                    self._parse_operand(derived_expr_map[m.name]).unnest()
+                operand = self._parse_operand(derived_expr_map[m.name])
+                values[m.name] = exp.paren(operand.unnest())
+                continue
+            values[m.name] = self._parse_operand(
+                f"{result_alias}.{self._quote(m.name)}"
+            )
+            # With several facts, NULL from a fact without the group should
+            # be treated as 0 so that filters like "count(x) = 0" work.
+            if fills_gaps and self._is_zero_without_rows(m):
+                values[m.name] = exp.Coalesce(
+                    this=values[m.name], expressions=[exp.Literal.number(0)]
                 )
-            else:
-                value = _cte_ref(m.name)
-                if m.filter is None:
-                    call = parse_predicate(m.expr, self.dialect)
-                    aggregates[aggregate_key(call, self.dialect)] = value
-                names[f"{m.source_name}.{m.name}".lower()] = value
-            if m.qualified_ref:
-                names[m.qualified_ref.lower()] = value
-            names[m.name.lower()] = value
 
-        def _rewrite(node: exp.Expression) -> exp.Expression:
-            if isinstance(
-                node, (exp.AggFunc, exp.Anonymous, exp.Filter, exp.WithinGroup)
-            ):
-                value = aggregates.get(aggregate_key(node, self.dialect))
-            elif isinstance(node, exp.Column):
-                ref = f"{node.table}.{node.name}" if node.table else node.name
-                value = names.get(ref.lower())
-            else:
-                value = None
-            return value.copy() if value else node
-
-        condition = self._keep_fractions(parse_predicate(filter_expr, self.dialect))
-        condition = condition.transform(_rewrite)
+        condition = self._replace_measures(filter_expr, plan, values)
         if fills_gaps:
             self._guard_filled_divisors(condition)
         return condition.sql(dialect=self.dialect)
@@ -1568,49 +1557,60 @@ class SqlGenerator:
     def _expand_having_filter(
         self, f: str, plan: ResolvedPlan, sources: dict[str, SourceDefinition]
     ) -> str:
-        """Expand predefined measure references in HAVING filters to aggregate expressions.
+        """Expand the measures and totals that a HAVING filter reads.
 
         e.g., 'orders.revenue > 1000' → 'SUM(orders.amount) > 1000'
         when revenue is a predefined measure with expr='sum(amount)'.
         """
-        # Measures can be referenced by qualified or bare name
-        measure_expr_map = self._measure_exprs(plan, sources)
-        for m in plan.measures:
-            if m.qualified_ref:
-                measure_expr_map[m.qualified_ref] = measure_expr_map[m.name]
+        values = {
+            name: self._parse_operand(expr)
+            for name, expr in self._measure_exprs(plan, sources).items()
+        }
+        for m in plan.filter_measures:
+            expr = self._build_joined_measure_expr(m, plan, sources)
+            values[m.name] = self._parse_operand(expr)
+        condition = self._replace_measures(f, plan, values)
+        return condition.sql(dialect=self.dialect)
+
+    def _replace_measures(
+        self,
+        filter_expr: str,
+        plan: ResolvedPlan,
+        values: dict[str, exp.Expression],
+    ) -> exp.Expression:
+        """Put `values`, by measure name, where a filter reads a measure.
+
+        A filter names a measure in any letter case, or writes out its aggregate.
+        """
+        aggregates: dict[str, exp.Expression] = {}
+        names: dict[str, exp.Expression] = {}
+        for m in plan.measures + plan.filter_measures:
+            value = values[m.name]
             if not m.is_derived:
-                qualified = f"{m.source_name}.{m.name}"
-                measure_expr_map[qualified] = measure_expr_map[m.name]
+                if m.filter is None:
+                    call = parse_predicate(m.expr, self.dialect)
+                    aggregates[aggregate_key(call, self.dialect)] = value
+                names[f"{m.source_name}.{m.name}".lower()] = value
+            if m.qualified_ref:
+                names[m.qualified_ref.lower()] = value
+            names[m.name.lower()] = value
 
-        # Use AST to find and replace column references matching measure names
-        try:
-            condition = parse_predicate(f, self.dialect)
-            changed = condition.find(exp.Div) is not None
-            self._keep_fractions(condition)
+        def _replace(node: exp.Expression) -> exp.Expression:
+            if isinstance(node, exp.Query) or node.find_ancestor(exp.Query):
+                return node  # a subquery reads its own tables
+            if isinstance(
+                node, (exp.AggFunc, exp.Anonymous, exp.Filter, exp.WithinGroup)
+            ):
+                value = aggregates.get(aggregate_key(node, self.dialect))
+            elif isinstance(node, exp.Column):
+                ref = f"{node.table}.{node.name}" if node.table else node.name
+                value = names.get(ref.lower())
+            else:
+                value = None
+            return value.copy() if value else node
 
-            def _replace(node):
-                nonlocal changed
-                if isinstance(node, exp.Column):
-                    table = node.table
-                    col_name = node.name
-                    if table:
-                        qualified = f"{table}.{col_name}"
-                        if qualified in measure_expr_map:
-                            changed = True
-                            return self._parse_operand(measure_expr_map[qualified])
-                    elif col_name in measure_expr_map:
-                        changed = True
-                        return self._parse_operand(measure_expr_map[col_name])
-                return node
-
-            new_where = condition.transform(_replace)
-            if changed:
-                return new_where.sql(dialect=self.dialect)
-        except Exception:
-            logger.debug(
-                "AST-based HAVING expansion failed, returning filter unchanged: %s", f
-            )
-        return f
+        condition = self._keep_fractions(parse_predicate(filter_expr, self.dialect))
+        return condition.transform(_replace)
 
     def _transpile(self, outer_sql: str) -> str:
         """Normalize the outer scaffold for the target dialect.
