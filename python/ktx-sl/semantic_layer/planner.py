@@ -9,7 +9,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ParseError, TokenError
 
-from semantic_layer.graph import JoinGraph
+from semantic_layer.graph import RELATIONSHIP_INVERSE, JoinGraph
 from semantic_layer.models import (
     ColumnVisibility,
     MeasureDefinition,
@@ -137,23 +137,33 @@ class QueryPlanner:
             include_empty=query.include_empty,
         )
 
-        # 6. Resolve join tree, rooted at the anchor
-        tree = self.graph.resolve_join_tree(source_refs, root=anchor_source)
+        # 6. Check that the sources are connected
+        joins = self._join_tree(source_refs, anchor_source)
 
-        # 7. Build structured joins from tree edges
-        joins = [
-            ResolvedJoin(
-                from_source=e.from_source,
-                to_source=e.to_source,
-                on=e.on,
-                relationship=e.relationship,
-            )
-            for e in tree.edges
-        ]
-
-        # 8. Detect fanout / chasm trap
+        # 7. Detect fanout / chasm trap
+        grouped = measures + filter_measures
         has_fan_out, measure_groups, fan_out_desc, locality_descs = (
-            self._detect_fan_out(measures + filter_measures, dimensions, where_filters)
+            self._detect_fan_out(grouped, dimensions, where_filters)
+        )
+
+        # 8. Join from the measures' own source: the shortest path from a dimension
+        # can lead around it, such as customers -> favorite product for orders.
+        if measure_groups:
+            for group in measure_groups:
+                group.joins = self._join_tree(source_refs, group.source_name)
+            joins = list(
+                {
+                    frozenset((j.from_source, j.to_source, j.on)): j
+                    for group in measure_groups
+                    for j in group.joins
+                }.values()
+            )
+        elif groups := self._merge_safe_measure_groups(self._by_source(grouped)):
+            joins = self._reroot(
+                self._join_tree(source_refs, next(iter(groups))), anchor_source
+            )
+        sources_used = {anchor_source}.union(
+            *((j.from_source, j.to_source) for j in joins)
         )
 
         # 9. Compute anchor grain
@@ -182,7 +192,7 @@ class QueryPlanner:
                 order_by_clauses.append(ob)
 
         return ResolvedPlan(
-            sources_used=sorted(tree.sources),
+            sources_used=sorted(sources_used),
             join_paths=join_paths,
             joins=joins,
             anchor_source=anchor_source,
@@ -1161,6 +1171,52 @@ class QueryPlanner:
         transformed = condition.transform(_qualify_column)
         return transformed.sql(dialect=self.dialect)
 
+    def _join_tree(self, source_refs: set[str], root: str) -> list[ResolvedJoin]:
+        """The shortest paths from `root` to the other sources."""
+        tree = self.graph.resolve_join_tree(source_refs, root=root)
+        return [
+            ResolvedJoin(
+                from_source=e.from_source,
+                to_source=e.to_source,
+                on=e.on,
+                relationship=e.relationship,
+            )
+            for e in tree.edges
+        ]
+
+    @staticmethod
+    def _reroot(joins: list[ResolvedJoin], root: str) -> list[ResolvedJoin]:
+        """The same joins, ordered and directed from `root`."""
+        result: list[ResolvedJoin] = []
+        reached = [root]
+        for source in reached:  # grows while it is read
+            for join in joins:
+                if join.from_source == source and join.to_source not in reached:
+                    result.append(join)
+                elif join.to_source == source and join.from_source not in reached:
+                    result.append(
+                        ResolvedJoin(
+                            from_source=source,
+                            to_source=join.from_source,
+                            on=join.on,
+                            relationship=RELATIONSHIP_INVERSE[join.relationship],
+                        )
+                    )
+                else:
+                    continue
+                reached.append(result[-1].to_source)
+        return result
+
+    @staticmethod
+    def _by_source(
+        measures: list[ResolvedMeasure],
+    ) -> dict[str, list[ResolvedMeasure]]:
+        groups: dict[str, list[ResolvedMeasure]] = {}
+        for m in measures:
+            if not m.is_derived:
+                groups.setdefault(m.source_name, []).append(m)
+        return groups
+
     def _detect_fan_out(
         self,
         measures: list[ResolvedMeasure],
@@ -1173,12 +1229,7 @@ class QueryPlanner:
         Also checks filter sources — a filter forcing a one_to_many join from the
         measure source is an error (cannot be safely pre-aggregated).
         """
-        # Group non-derived measures by source
-        groups: dict[str, list[ResolvedMeasure]] = {}
-        for m in measures:
-            if m.is_derived:
-                continue
-            groups.setdefault(m.source_name, []).append(m)
+        groups = self._by_source(measures)
 
         # Validate multi-source aggregate expressions: if a non-derived measure
         # references sources from multiple groups, it can't be safely placed in

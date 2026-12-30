@@ -244,14 +244,12 @@ class JoinGraph:
                     f"These sources are not connected in the join graph."
                 )
             for edge in path.edges:
-                if not any(
-                    e.from_source == edge.from_source and e.to_source == edge.to_source
-                    for e in tree.edges
-                ):
-                    tree.edges.append(edge)
-                    if edge.relationship == "one_to_many":
-                        tree.has_one_to_many = True
-                tree.sources.add(edge.from_source)
+                # Equal-cost paths can enter a source twice. Join it once.
+                if edge.to_source in tree.sources:
+                    continue
+                tree.edges.append(edge)
+                if edge.relationship == "one_to_many":
+                    tree.has_one_to_many = True
                 tree.sources.add(edge.to_source)
 
         return tree
