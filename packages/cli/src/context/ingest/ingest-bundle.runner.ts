@@ -53,6 +53,7 @@ import type {
   IngestSessionWorktree,
   PageTriageRunResult,
 } from './ports.js';
+import { findPendingEvictions } from './pending-evictions.js';
 import { buildSyncId, rawSourcesDirForSync } from './raw-sources-paths.js';
 import {
   buildStageIndexFromReportBody,
@@ -216,7 +217,7 @@ type ProvenanceRowOrigin =
       resolution: NonNullable<StageIndex['artifactResolutions']>[number];
     }
   | {
-      source: 'raw_snapshot_fallback';
+      source: 'raw_snapshot_fallback' | 'eviction';
       rawPath: string;
     };
 
@@ -757,6 +758,7 @@ export class IngestBundleRunner {
     stageIndex: StageIndex;
     reconcileActions: MemoryAction[];
     finalizationActions: MemoryAction[];
+    evictedRawPaths: string[];
   }): ProvenancePlan {
     const rows: IngestProvenanceInsert[] = [];
     const diagnostics: ProvenanceRowDiagnostic[] = [];
@@ -773,6 +775,10 @@ export class IngestBundleRunner {
       producedPaths.add(row.rawPath);
     };
     const pushActionProvenance = (rawPath: string, action: MemoryAction, origin: ProvenanceRowOrigin): void => {
+      if (action.type === 'removed' && !input.currentHashes.has(rawPath)) {
+        // Removing what a deleted file left behind is not a new artifact of that file.
+        return;
+      }
       const hash = input.currentHashes.get(rawPath) ?? '';
       pushRow(
         {
@@ -863,6 +869,23 @@ export class IngestBundleRunner {
           actionType: 'skipped',
         },
         { source: 'raw_snapshot_fallback', rawPath },
+      );
+    }
+    for (const rawPath of input.evictedRawPaths) {
+      pushRow(
+        {
+          connectionId: input.job.connectionId,
+          sourceKey: input.job.sourceKey,
+          syncId: input.syncId,
+          rawPath,
+          rawContentHash: '',
+          artifactKind: null,
+          artifactKey: null,
+          targetConnectionId: null,
+          artifactContentHash: null,
+          actionType: 'evicted',
+        },
+        { source: 'eviction', rawPath },
       );
     }
 
@@ -2256,15 +2279,22 @@ export class IngestBundleRunner {
       const rcStageDiffTool = {
         stage_diff: createRuntimeToolDescriptorFromAiTool('stage_diff', createStageDiffTool({ stageIndex })),
       };
+      const findPending = (laterActions: MemoryAction[]) =>
+        findPendingEvictions({
+          provenance: this.deps.provenance,
+          wikiService: rcScopedWiki,
+          semanticLayerService: rcScopedSl,
+          connectionId: job.connectionId,
+          sourceKey: job.sourceKey,
+          deletedRawPaths: eviction?.deletedRawPaths ?? [],
+          currentRawPaths: allStagedPaths,
+          stageIndex,
+          laterActions,
+        });
       const rcEvictionListTool = {
         eviction_list: createRuntimeToolDescriptorFromAiTool(
           'eviction_list',
-          createEvictionListTool({
-            provenance: this.deps.provenance,
-            connectionId: job.connectionId,
-            sourceKey: job.sourceKey,
-            deletedRawPaths: eviction?.deletedRawPaths ?? [],
-          }),
+          createEvictionListTool({ findPending: () => findPending(reconcileActions) }),
         ),
       };
       const rcEmitConflictResolutionTool = {
@@ -2945,6 +2975,7 @@ export class IngestBundleRunner {
         finalizationOutcome.provenanceExclusions = finalizationProvenance.exclusions;
         latestFinalizationOutcome = finalizationOutcome;
       }
+      const pendingEvictions = await findPending([...reconcileActions, ...finalizationActions]);
       const provenancePlan = this.buildProvenancePlan({
         job,
         syncId,
@@ -2952,6 +2983,7 @@ export class IngestBundleRunner {
         stageIndex,
         reconcileActions,
         finalizationActions: finalizationProvenance.actions,
+        evictedRawPaths: [...pendingEvictions].filter(([, rows]) => rows.length === 0).map(([rawPath]) => rawPath),
       });
       const provenanceRows = provenancePlan.rows;
       const currentRawPaths = new Set(currentHashes.keys());
@@ -3258,7 +3290,7 @@ export class IngestBundleRunner {
         diffSummary,
         workUnitCount: workUnits.length,
         failedWorkUnits,
-        artifactsWritten: provenanceRows.filter((r) => r.actionType !== 'skipped').length,
+        artifactsWritten: provenanceRows.filter((r) => r.artifactKind !== null).length,
         commitSha,
         finalGatePrunedReferences,
         finalGateDroppedSources,

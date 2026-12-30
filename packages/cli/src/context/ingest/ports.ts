@@ -66,6 +66,8 @@ export type ProvenanceActionType =
   | 'merged'
   | 'subsumed'
   | 'wiki_written'
+  /** The deleted raw path has nothing left to remove. */
+  | 'evicted'
   | 'skipped';
 
 export interface IngestProvenanceInsert {
