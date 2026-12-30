@@ -371,7 +371,7 @@ export class KtxSqlServerScanConnector implements KtxScanConnector {
   private readonly now: () => Date;
   private readonly deadlineMs: number;
   private readonly dialect = getSqlDialectForDriver('sqlserver');
-  private pool: KtxSqlServerPool | null = null;
+  private pool: Promise<KtxSqlServerPool> | null = null;
   private resolvedEndpoint: KtxSqlServerResolvedEndpoint | null = null;
 
   constructor(options: KtxSqlServerScanConnectorOptions) {
@@ -547,10 +547,9 @@ export class KtxSqlServerScanConnector implements KtxScanConnector {
   }
 
   async cleanup(): Promise<void> {
-    if (this.pool) {
-      await this.pool.close();
-      this.pool = null;
-    }
+    const pool = this.pool;
+    this.pool = null;
+    await (await pool)?.close();
     if (this.resolvedEndpoint?.close) {
       await this.resolvedEndpoint.close();
       this.resolvedEndpoint = null;
@@ -785,21 +784,27 @@ export class KtxSqlServerScanConnector implements KtxScanConnector {
     };
   }
 
-  private async poolForQuery(): Promise<KtxSqlServerPool> {
-    if (!this.pool) {
-      const config = { ...this.poolConfig };
-      if (this.endpointResolver) {
-        this.resolvedEndpoint = await this.endpointResolver.resolve({
-          host: config.server,
-          port: config.port,
-          connection: this.connection,
-        });
-        config.server = this.resolvedEndpoint.host;
-        config.port = this.resolvedEndpoint.port;
-      }
-      this.pool = await this.poolFactory.createPool(config);
-    }
+  /** Queries run in parallel, so they share the pending pool. A failed attempt is retried by the next query. */
+  private poolForQuery(): Promise<KtxSqlServerPool> {
+    this.pool ??= this.createPool().catch((error: unknown) => {
+      this.pool = null;
+      throw error;
+    });
     return this.pool;
+  }
+
+  private async createPool(): Promise<KtxSqlServerPool> {
+    const config = { ...this.poolConfig };
+    if (this.endpointResolver) {
+      this.resolvedEndpoint = await this.endpointResolver.resolve({
+        host: config.server,
+        port: config.port,
+        connection: this.connection,
+      });
+      config.server = this.resolvedEndpoint.host;
+      config.port = this.resolvedEndpoint.port;
+    }
+    return this.poolFactory.createPool(config);
   }
 
   private async queryRaw<T extends Record<string, unknown>>(query: string, params?: Record<string, unknown>): Promise<T[]> {

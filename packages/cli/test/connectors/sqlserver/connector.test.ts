@@ -405,6 +405,26 @@ describe('KtxSqlServerScanConnector', () => {
     await connector.cleanup();
   });
 
+  it('shares one pool between parallel queries, closes it, and retries a failed connection', async () => {
+    const close = vi.fn(async () => undefined);
+    const createPool = vi
+      .fn<KtxSqlServerPoolFactory['createPool']>()
+      .mockRejectedValueOnce(new Error('server is starting'))
+      .mockImplementation(async (config) => ({ ...(await fakePoolFactory().createPool(config)), close }));
+    const connector = new KtxSqlServerScanConnector({
+      connectionId: 'warehouse',
+      connection: { driver: 'sqlserver', host: 'db.example.test', database: 'analytics', username: 'reader' },
+      poolFactory: { createPool },
+    });
+
+    await expect(connector.listSchemas()).rejects.toThrow('server is starting');
+    await Promise.all([connector.listSchemas(), connector.listSchemas(), connector.listTables(['dbo'])]);
+    await connector.cleanup();
+
+    expect(createPool).toHaveBeenCalledTimes(2);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
   it('sets requestTimeout to the resolved deadline and maps an ETIMEOUT to KtxQueryError', async () => {
     expect(
       sqlServerConnectionPoolConfigFromConfig({
