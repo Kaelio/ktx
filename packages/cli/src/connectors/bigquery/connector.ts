@@ -35,6 +35,7 @@ import {
 } from '../../context/scan/types.js';
 import { jsonSafeBigint } from '../shared/duckdb-json-safe.js';
 import { resolveStringReference } from '../shared/string-reference.js';
+import { KtxQueryError } from '../../errors.js';
 
 export interface KtxBigQueryConnectionConfig {
   driver?: string;
@@ -260,6 +261,11 @@ function tableKind(metadataType: string | undefined): KtxSchemaTable['kind'] {
 function firstNumber(value: unknown): number | null {
   const numberValue = Number(value);
   return Number.isFinite(numberValue) ? numberValue : null;
+}
+
+function isBigQueryRejectedQuery(error: unknown): boolean {
+  const errors = (error as { errors?: unknown } | null)?.errors;
+  return Array.isArray(errors) && errors.some((entry) => (entry as { reason?: unknown })?.reason === 'invalidQuery');
 }
 
 function isDeniedError(error: unknown): boolean {
@@ -611,6 +617,9 @@ export class KtxBigQueryScanConnector implements KtxScanConnector {
     } catch (error) {
       if (isBigQueryTimeoutError(error)) {
         throw queryDeadlineExceededError(this.deadlineMs, { cause: error });
+      }
+      if (error instanceof Error && isBigQueryRejectedQuery(error)) {
+        throw new KtxQueryError(error.message, { cause: error });
       }
       throw error;
     }
