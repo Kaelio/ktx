@@ -975,7 +975,7 @@
   {
     "name": "dictionary_search",
     "title": "Dictionary Search",
-    "description": "Search profile-sampled warehouse values to locate likely source columns for business values. Example: dictionary_search({ values: [\"Acme Corp\"], connectionId: \"warehouse\" }).",
+    "description": "Search warehouse column values to find which columns hold a business value. Covers text columns with up to 200 distinct values as of the last scan; ID, date, contact, and free-text columns are left out. When fullyListedColumns equals profiledColumns, a miss means that none of the covered columns holds the value. Example: dictionary_search({ values: [\"Acme Corp\"], connectionId: \"warehouse\" }).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1015,19 +1015,10 @@
               "coverage": {
                 "type": "object",
                 "properties": {
-                  "sampledRows": {
-                    "type": [
-                      "number",
-                      "null"
-                    ]
-                  },
-                  "valuesPerColumn": {
-                    "type": [
-                      "number",
-                      "null"
-                    ]
-                  },
                   "profiledColumns": {
+                    "type": "number"
+                  },
+                  "fullyListedColumns": {
                     "type": "number"
                   },
                   "syncId": {
@@ -1044,9 +1035,8 @@
                   }
                 },
                 "required": [
-                  "sampledRows",
-                  "valuesPerColumn",
                   "profiledColumns",
+                  "fullyListedColumns",
                   "syncId",
                   "profiledAt"
                 ],
@@ -1111,6 +1101,9 @@
                   "additionalProperties": false
                 }
               },
+              "matchCount": {
+                "type": "number"
+              },
               "misses": {
                 "type": "array",
                 "items": {
@@ -1124,7 +1117,7 @@
                       "enum": [
                         "no_profile_artifact",
                         "no_candidate_columns",
-                        "value_not_in_sample"
+                        "value_not_found"
                       ]
                     }
                   },
@@ -1139,6 +1132,7 @@
             "required": [
               "value",
               "matches",
+              "matchCount",
               "misses"
             ],
             "additionalProperties": false

@@ -26,6 +26,8 @@ export interface KtxRelationshipColumnProfile {
   uniquenessRatio: number;
   nullRate: number;
   sampleValues: string[];
+  /** Every distinct value in the whole table. Absent when the column has too many, or could not be read. */
+  distinctValues?: string[];
   minTextLength: number | null;
   maxTextLength: number | null;
 }
