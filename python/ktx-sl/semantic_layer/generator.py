@@ -1470,6 +1470,7 @@ class SqlGenerator:
                     continue
                 qualified = self._qualify_bare_refs_in_expr(
                     col.expr,
+                    src.name,
                     src_name,
                     col_names,
                     {*sources, *self._alias_map},
@@ -1490,18 +1491,19 @@ class SqlGenerator:
         self,
         expr: str,
         source_name: str,
+        query_name: str,
         col_names: set[str],
         tables: set[str],
         quoted: dict[str, exp.Identifier],
     ) -> str:
-        """Qualify bare column references in a computed column expression with the source name."""
+        """Point a computed column at `query_name`, the source or its join alias."""
         try:
             tree = sqlglot.parse_one(
                 f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
                 read=self.dialect,
             )
 
-            source = source_identifier(source_name, self.dialect)
+            source = source_identifier(query_name, self.dialect)
 
             # On BigQuery `a`.`b` is a path into a STRUCT, unless `a` is a table.
             root = tree.expressions[0]
@@ -1525,12 +1527,10 @@ class SqlGenerator:
                 ):
                     name = quoted.get(node.name, node.this)
                     return exp.Column(this=name.copy(), table=source.copy())
-                if (
-                    isinstance(node, exp.Column)
-                    and node.table == source_name
-                    and node.name in quoted
-                ):
-                    node.set("this", quoted[node.name].copy())
+                if isinstance(node, exp.Column) and node.table == source_name:
+                    name = quoted.get(node.name, node.this)
+                    node.set("this", name.copy())
+                    node.set("table", source.copy())
                 return node
 
             transformed = tree.transform(_qualify)

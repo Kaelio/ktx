@@ -114,3 +114,34 @@ def test_computed_column_reads_a_physical_column_that_shares_a_name():
     ).sql
     assert "orders.status = 'paid'" in sql
     assert "UPPER" not in sql.upper()
+
+
+@pytest.mark.parametrize("expr", ["upper(name)", "upper(employees.name)"])
+def test_computed_column_of_a_join_alias_reads_the_alias(expr):
+    engine = make_engine(
+        {
+            "employees": {
+                "name": "employees",
+                "table": "employees",
+                "grain": ["id"],
+                "columns": [
+                    {"name": "id", "type": "number"},
+                    {"name": "manager_id", "type": "number"},
+                    {"name": "name", "type": "string"},
+                    {"name": "label", "type": "string", "expr": expr},
+                ],
+                "joins": [
+                    {
+                        "to": "employees",
+                        "alias": "manager",
+                        "on": "employees.manager_id = manager.id",
+                        "relationship": "many_to_one",
+                    }
+                ],
+            }
+        }
+    )
+    query = {"measures": ["count(employees.id)"], "dimensions": ["manager.label"]}
+    sql = engine.query(query).sql
+    assert "UPPER(manager.name)" in sql
+    assert "employees.name" not in sql
