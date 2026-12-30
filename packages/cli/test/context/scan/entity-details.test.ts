@@ -217,6 +217,67 @@ describe('createKtxEntityDetailsService', () => {
     });
   });
 
+  it('returns ktx descriptions next to native comments, for the right one of two same-named tables', async () => {
+    await seedScan({
+      syncId: 'sync-1',
+      runId: 'scan-1',
+      tables: [ordersTable({ db: 'archive' }), ordersTable({ db: 'public' })],
+    });
+    const seed = (path: string, lines: string[]) =>
+      project.fileStore.writeFile(
+        `semantic-layer/warehouse/${path}`,
+        `${lines.join('\n')}\n`,
+        'ktx',
+        'ktx@example.com',
+        'seed descriptions',
+      );
+    for (const db of ['archive', 'public']) {
+      await seed(`_schema/${db}.yaml`, [
+        'tables:',
+        '  orders:',
+        `    table: ${db}.orders`,
+        `    descriptions: { db: Customer orders, ai: Orders in ${db} }`,
+        '    columns:',
+        '      - name: id',
+        '        type: number',
+        '        descriptions: { db: Order id }',
+        '      - name: status',
+        '        type: string',
+        `        descriptions: { db: Order status, ai: Stage in ${db} }`,
+      ]);
+    }
+    await seed('orders.yaml', [
+      'name: orders',
+      'column_overrides:',
+      '  - name: STATUS',
+      '    descriptions: { user: Corrected by hand }',
+    ]);
+
+    const { results } = await createKtxEntityDetailsService(project).read({
+      connectionId: 'warehouse',
+      entities: [{ table: 'archive.orders' }, { table: 'public.orders' }],
+    });
+
+    expect(results).toMatchObject([
+      {
+        comment: 'Customer orders',
+        description: 'Orders in archive',
+        columns: [
+          { name: 'id', comment: 'Order id', description: null },
+          { name: 'status', comment: 'Order status', description: 'Stage in archive' },
+        ],
+      },
+      {
+        comment: 'Customer orders',
+        description: 'Orders in public',
+        columns: [
+          { name: 'id', comment: 'Order id', description: null },
+          { name: 'status', comment: 'Order status', description: 'Corrected by hand' },
+        ],
+      },
+    ]);
+  });
+
   it('filters requested columns while keeping full-table foreign keys', async () => {
     await seedScan({ syncId: 'sync-1', runId: 'scan-1' });
     const service = createKtxEntityDetailsService(project);
