@@ -297,9 +297,14 @@ export class KtxDuckDbScanConnector implements KtxScanConnector {
       throw new Error(`File not found: ${this.dbPath}`);
     }
     const instance = await DuckDBInstance.create(this.dbPath, { access_mode: 'read_only' });
-    const connection = await instance.connect();
-    await lockDuckDbQuerySettings(connection);
-    return { instance, connection };
+    try {
+      const connection = await instance.connect();
+      await lockDuckDbQuerySettings(connection);
+      return { instance, connection };
+    } catch (error) {
+      instance.closeSync();
+      throw error;
+    }
   }
 
   private async query(sql: string): Promise<Omit<KtxQueryResult, 'rowCount'>> {

@@ -523,13 +523,12 @@ class SnowflakeSdkDriver implements KtxSnowflakeDriver {
 
   /** Queries run in parallel, so they share the pending pool. A failed attempt is retried by the next query. */
   private getPool(): Promise<ReturnType<typeof snowflake.createPool>> {
-    this.pool ??= this.resolveConnectionOptions().then(
-      (options) => snowflake.createPool(options, this.poolPolicy()),
-      (error: unknown) => {
+    this.pool ??= this.resolveConnectionOptions()
+      .then((options) => snowflake.createPool(options, this.poolPolicy()))
+      .catch((error: unknown) => {
         this.pool = null;
         throw error;
-      },
-    );
+      });
     return this.pool;
   }
 
