@@ -1,3 +1,4 @@
+import { KtxQueryError } from '../../errors.js';
 import type { KtxSqlDialect } from '../connections/dialects.js';
 import { KtxQueryDeadlineError } from '../connections/query-deadline.js';
 import { isBigQueryArray } from '../connections/bigquery-types.js';
@@ -41,7 +42,7 @@ export interface KtxRelationshipTableProfile {
   rowCount: number;
   error?: string;
   /** Columns the database could not profile, although it could read the table. */
-  skippedColumns?: Array<{ column: string; error: string }>;
+  skippedColumns?: Array<{ column: string; error: string; refused: boolean }>;
 }
 
 export interface KtxRelationshipProfileArtifact {
@@ -344,7 +345,7 @@ async function queryTableProfile(input: QueryTableProfileInput): Promise<{
   }
 
   const profiles: Record<string, KtxRelationshipColumnProfile> = {};
-  const skippedColumns: Array<{ column: string; error: string }> = [];
+  const skippedColumns: NonNullable<KtxRelationshipTableProfile['skippedColumns']> = [];
   let firstError: unknown;
   let rowCount: number | null = null;
   let queryCount = 0;
@@ -360,7 +361,11 @@ async function queryTableProfile(input: QueryTableProfileInput): Promise<{
   // One unreadable column fails the whole statement, so halve the columns until only that one is left out.
   const profileInHalves = async (columns: readonly KtxEnrichedColumn[], error: unknown): Promise<void> => {
     if (columns.length === 1) {
-      skippedColumns.push({ column: columns[0].name, error: error instanceof Error ? error.message : String(error) });
+      skippedColumns.push({
+        column: columns[0].name,
+        error: error instanceof Error ? error.message : String(error),
+        refused: error instanceof KtxQueryError,
+      });
       return;
     }
     const middle = Math.ceil(columns.length / 2);
@@ -470,9 +475,10 @@ export async function profileKtxRelationshipSchema(
           profileSampleRows,
         });
         const skipped = tableProfile.table.skippedColumns ?? [];
-        const profileWarnings = skipped.map(
-          ({ column, error }) => `profile_failed:${table.ref.name}.${column}:${error}`,
-        );
+        // A profile warning makes the next scan retry; a column the database refuses would be refused again.
+        const profileWarnings = skipped
+          .filter(({ refused }) => !refused)
+          .map(({ column, error }) => `profile_failed:${table.ref.name}.${column}:${error}`);
         input.cache?.tableProfiles.set(cacheKey, {
           table: tableProfile.table,
           columns: tableProfile.columns,
