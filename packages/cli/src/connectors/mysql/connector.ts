@@ -3,7 +3,11 @@ import { KtxQueryError } from '../../errors.js';
 import { getSqlDialectForDriver } from '../../context/connections/dialects.js';
 import { resolveQueryDeadlineMs, queryDeadlineExceededError } from '../../context/connections/query-deadline.js';
 import { resolveStringReference } from '../shared/string-reference.js';
-import { assertReadOnlySql, limitSqlForExecution } from '../../context/connections/read-only-sql.js';
+import {
+  assertNoMysqlExecutableComment,
+  assertReadOnlySql,
+  limitSqlForExecution,
+} from '../../context/connections/read-only-sql.js';
 import {
   constraintDiscoveryWarning,
   tryConstraintQuery,
@@ -617,6 +621,7 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
 
   async executeReadOnly(input: KtxMysqlReadOnlyQueryInput, _ctx: KtxScanContext): Promise<KtxQueryResult> {
     this.assertConnection(input.connectionId);
+    assertNoMysqlExecutableComment(input.sql);
     const limitedSql = limitSqlForExecution(assertReadOnlySql(input.sql), input.maxRows);
     const prepared = Array.isArray(input.params)
       ? { sql: limitedSql, params: input.params }

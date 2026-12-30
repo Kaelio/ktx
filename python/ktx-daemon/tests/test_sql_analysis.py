@@ -207,6 +207,51 @@ def test_validate_read_only_sql_rejects_cte_dml() -> None:
     assert response.error == "SQL contains read/write operation: Insert"
 
 
+def test_validate_read_only_sql_rejects_mysql_conditional_comments() -> None:
+    # MySQL/MariaDB execute the body of a /*! ... */ comment, so the validator
+    # must treat it as live SQL rather than an inert comment.
+    for sql in (
+        "select * from (select id from t /*! for update */) q",
+        "select * from (select id from t /*M! for update */) q",
+        "select id from t /*!50000 for update */",
+        # `--` is a comment only when whitespace follows, so `--/*!` stays live.
+        "select 5--/*!50000 1+*/ 1",
+        # Quote/backslash handling is sql_mode-dependent; the opener is refused
+        # wherever it appears, so these quoting tricks cannot smuggle it in.
+        "select 'a\\'' /*!50000 , 2*/",
+        "select '/*! for update */' as s",
+    ):
+        response = validate_read_only_sql_response(
+            ValidateReadOnlySqlRequest(dialect="mysql", sql=sql)
+        )
+        assert response.ok is False, sql
+        assert response.error is not None and "conditional comment" in response.error
+
+
+def test_validate_read_only_sql_allows_mysql_ordinary_comments_and_hints() -> None:
+    for sql in (
+        "select id from t /* plain */",
+        "select /*+ BKA(t) */ id from t",
+        "select '/* nested */' as s",
+    ):
+        response = validate_read_only_sql_response(
+            ValidateReadOnlySqlRequest(dialect="mysql", sql=sql)
+        )
+        assert response.ok is True, sql
+
+
+def test_validate_read_only_sql_ignores_conditional_comments_off_mysql() -> None:
+    # `/*! ... */` is an ordinary comment everywhere except MySQL/MariaDB, so the
+    # guard must not reject it on other dialects.
+    response = validate_read_only_sql_response(
+        ValidateReadOnlySqlRequest(
+            dialect="postgres",
+            sql="select * from (select id from t /*! for update */) q",
+        )
+    )
+    assert response.ok is True
+
+
 def test_validate_read_only_sql_rejects_multi_statement_payloads() -> None:
     response = validate_read_only_sql_response(
         ValidateReadOnlySqlRequest(

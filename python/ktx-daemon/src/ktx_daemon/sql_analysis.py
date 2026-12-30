@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from typing import Literal
@@ -292,9 +293,27 @@ def _analyze_payload(
     return _analyze_one(item_id, sql, dialect, catalog)
 
 
+_MYSQL_CONDITIONAL_COMMENT = re.compile(r"/\*[Mm]?!")
+
+
+def _has_mysql_conditional_comment(sql: str) -> bool:
+    """True when the SQL contains a /*! or /*M! opener, which MySQL/MariaDB run.
+
+    Quote parsing is sql_mode-dependent, so the opener is refused wherever it
+    appears rather than lexed out of strings and comments.
+    """
+    return bool(_MYSQL_CONDITIONAL_COMMENT.search(sql))
+
+
 def validate_read_only_sql_response(
     request: ValidateReadOnlySqlRequest,
 ) -> ValidateReadOnlySqlResponse:
+    if request.dialect == "mysql" and _has_mysql_conditional_comment(request.sql):
+        return ValidateReadOnlySqlResponse(
+            ok=False,
+            error="SQL contains a MySQL conditional comment (/*! ... */), whose contents run on the server.",
+        )
+
     try:
         statements = sqlglot.parse(request.sql, read=request.dialect)
     except sqlglot.errors.SqlglotError as exc:

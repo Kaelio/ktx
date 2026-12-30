@@ -105,6 +105,19 @@ export function assertReadOnlySql(sql: string): string {
   return trimmed;
 }
 
+// MySQL/MariaDB run the body of a conditional comment (`/*!`, `/*M!`) wherever the
+// opener appears, and quote parsing is sql_mode-dependent, so the sequence is
+// refused anywhere rather than lexed. Other engines read `/*!` as a plain comment.
+const MYSQL_CONDITIONAL_COMMENT = /\/\*[Mm]?!/;
+
+export function assertNoMysqlExecutableComment(sql: string): void {
+  if (MYSQL_CONDITIONAL_COMMENT.test(sql)) {
+    throw new KtxQueryError(
+      'MySQL conditional comments (/*! ... */) are not allowed in read-only SQL, even inside string literals or comments.',
+    );
+  }
+}
+
 function isSqlIdentifierPart(char: string | undefined): boolean {
   return char !== undefined && /[A-Za-z0-9_$]/.test(char);
 }
