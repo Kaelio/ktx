@@ -40,8 +40,10 @@ export interface KtxDiscoverDataServiceOptions {
 }
 
 interface CandidateRecord {
-  /** What people call the item: a table, column or measure name, or a page's key and title. */
+  /** Names that identify the item: a page's key and title, a table, or a column or measure with its table. */
   names: string[];
+  /** A column or measure name without its table, which other tables may carry too. */
+  bareName?: string;
   /** Set when the ref stands for a scanned table or column; equal across the semantic layer and the raw schema. */
   physicalKey?: string;
   ref: Omit<KtxDiscoverDataRef, 'score'>;
@@ -115,29 +117,29 @@ function nameWords(value: string): string[] {
 
 /**
  * Share of the query taken up by a name that it spells out in full, per ref.
- * A name that several refs of a kind carry (`status`, `id`) singles none of them
- * out, so it doesn't count.
+ * A bare name that several refs of a kind carry (`status`, `id`) singles none of
+ * them out, so it doesn't count.
  */
 function namedShares(query: string, candidates: readonly CandidateRecord[]): Map<CandidateRecord, number> {
   const queryWords = new Set(nameWords(query));
-  const byName = new Map<string, { share: number; records: Set<CandidateRecord> }>();
+  const shareOf = (name: string): number => {
+    const words = nameWords(name);
+    return words.every((word) => queryWords.has(word)) ? words.length / queryWords.size : 0;
+  };
+  const bareKey = ({ ref, bareName }: CandidateRecord) => JSON.stringify([ref.kind, nameWords(bareName ?? '')]);
+  const bareCounts = new Map<string, number>();
   for (const record of candidates) {
-    for (const name of record.names) {
-      const words = nameWords(name);
-      if (words.length === 0 || !words.every((word) => queryWords.has(word))) {
-        continue;
-      }
-      const key = JSON.stringify([record.ref.kind, words]);
-      const entry = byName.get(key) ?? { share: words.length / queryWords.size, records: new Set() };
-      entry.records.add(record);
-      byName.set(key, entry);
-    }
+    bareCounts.set(bareKey(record), (bareCounts.get(bareKey(record)) ?? 0) + 1);
   }
   const shares = new Map<CandidateRecord, number>();
-  for (const { share, records } of byName.values()) {
-    const [record] = records;
-    if (record && records.size === 1) {
-      shares.set(record, Math.max(share, shares.get(record) ?? 0));
+  for (const record of candidates) {
+    const names =
+      record.bareName !== undefined && bareCounts.get(bareKey(record)) === 1
+        ? [...record.names, record.bareName]
+        : record.names;
+    const share = Math.max(...names.map(shareOf));
+    if (share > 0) {
+      shares.set(record, share);
     }
   }
   return shares;
@@ -315,7 +317,8 @@ async function slCandidates(
           );
           if (matched) {
             records.push({
-              names: [measure.name],
+              names: [`${source.name}.${measure.name}`],
+              bareName: measure.name,
               rankScore: matched.score,
               ref: {
                 kind: 'sl_measure',
@@ -344,7 +347,8 @@ async function slCandidates(
           );
           if (matched) {
             records.push({
-              names: [column.name],
+              names: [`${source.name}.${column.name}`],
+              bareName: column.name,
               rankScore: matched.score,
               ...(table ? { physicalKey: physicalKey(connectionId, table, column.name) } : {}),
               ref: {
@@ -392,7 +396,7 @@ async function rawCandidates(
         );
         if (matched) {
           records.push({
-            names: [table.name],
+            names: [table.name, display],
             rankScore: matched.score,
             physicalKey: physicalKey(connectionId, buildTableRef(ref.name, ref.catalog, ref.db)),
             ref: {
@@ -426,7 +430,8 @@ async function rawCandidates(
           );
           if (matched) {
             records.push({
-              names: [column.name],
+              names: [`${table.name}.${column.name}`, `${display}.${column.name}`],
+              bareName: column.name,
               rankScore: matched.score,
               physicalKey: physicalKey(connectionId, buildTableRef(ref.name, ref.catalog, ref.db), aliases.get(column.name) ?? column.name),
               ref: {

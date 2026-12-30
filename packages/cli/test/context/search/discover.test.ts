@@ -329,6 +329,9 @@ describe('createKtxDiscoverDataService', () => {
       ['overdue loan', 'overdue_loans'],
       ['renewal count', 'overdue_loans.renewal_count'],
       ['renewal count of overdue loans', 'overdue_loans.renewal_count'],
+      ['overdue_loans.status', 'overdue_loans.status'],
+      ['status of overdue loans', 'overdue_loans.status'],
+      ['public.shelves.status', 'shelves.status'],
     ])('puts the match for "%s" first', async (query, expected) => {
       await seedLibrary();
 
