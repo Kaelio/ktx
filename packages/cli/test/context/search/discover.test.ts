@@ -248,6 +248,39 @@ describe('createKtxDiscoverDataService', () => {
     expect(results.some((result) => result.kind === 'wiki')).toBe(false);
   });
 
+  it.each(['sqlite-fts5', 'scan'])('leaves out wiki pages of other connections (%s search)', async (search) => {
+    Object.assign(project.config.storage, { search });
+    project.config.connections.events = { driver: 'bigquery' };
+    const pages: Record<string, string[] | undefined> = {
+      'revenue-everywhere': undefined,
+      'revenue-warehouse': ['warehouse'],
+      'revenue-billing': ['billing'],
+      'revenue-events': ['events'],
+      'revenue-shared': ['events', 'warehouse'],
+    };
+    for (const [key, connections] of Object.entries(pages)) {
+      await writeLocalKnowledgePage(project, {
+        key,
+        scope: 'GLOBAL',
+        summary: 'How revenue is counted',
+        content: 'Revenue rule.',
+        connections,
+      });
+    }
+    const service = createKtxDiscoverDataService(project);
+    const found = async (connectionId?: string) =>
+      (await service.search({ query: 'revenue', connectionId, kinds: ['wiki'] })).map((ref) => ref.id).sort();
+
+    await expect(found('warehouse')).resolves.toEqual(['revenue-everywhere', 'revenue-shared', 'revenue-warehouse']);
+    await expect(found('_ktx_federated')).resolves.toEqual([
+      'revenue-billing',
+      'revenue-everywhere',
+      'revenue-shared',
+      'revenue-warehouse',
+    ]);
+    await expect(found()).resolves.toEqual(Object.keys(pages).sort());
+  });
+
   it('reports a semantic-layer load error instead of returning no sources', async () => {
     await seedSl();
     await project.fileStore.writeFile(

@@ -205,7 +205,9 @@ const discoverDataSchema = z.object({
   query: z.string().min(1).describe('Natural-language discovery query, e.g. "monthly orders by customer".'),
   connectionId: connectionIdSchema
     .optional()
-    .describe('Optional connection id. Pass it when user intent pins a specific warehouse.'),
+    .describe(
+      'Optional connection id. Pass it when user intent pins a specific warehouse. Wiki pages tagged only with other connections are left out.',
+    ),
   kinds: z.array(discoverDataKindSchema.describe('Reference kind to include.')).optional().describe('Optional kind filter.'),
   limit: z.number().int().min(1).max(50).default(10).optional().describe('Maximum refs to return.'),
 });

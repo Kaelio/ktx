@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import YAML from 'yaml';
 import type { KtxEmbeddingPort } from '../../context/core/embedding.js';
 import type { KtxFileWriteResult } from '../../context/core/file-store.js';
+import { deriveFederatedConnection, FEDERATED_CONNECTION_ID } from '../connections/federation.js';
 import type { KtxLocalProject } from '../../context/project/project.js';
 import { HybridSearchCore } from '../../context/search/hybrid-search-core.js';
 import type { SearchCandidateGenerator } from '../../context/search/types.js';
@@ -85,9 +86,21 @@ function stringList(value: unknown): string[] {
   return stringArray(value);
 }
 
-/** A page applies to `connectionId` when it is unscoped (empty) or lists that id. */
-function pageMatchesConnection(connections: string[], connectionId: string | undefined): boolean {
-  return connectionId === undefined || connections.length === 0 || connections.includes(connectionId);
+/** The federated connection has no pages of its own, so it stands for all its members. */
+function connectionScope(project: KtxLocalProject, connectionId: string | undefined): string[] | undefined {
+  if (connectionId === undefined) {
+    return undefined;
+  }
+  if (connectionId === FEDERATED_CONNECTION_ID) {
+    const descriptor = deriveFederatedConnection(project.config.connections, project.projectDir);
+    return descriptor?.members.map((member) => member.connectionId) ?? [];
+  }
+  return [connectionId];
+}
+
+/** A page applies to a scope when it is unscoped (empty) or lists one of the scope's ids. */
+function pageMatchesScope(connections: string[], scope: string[] | undefined): boolean {
+  return scope === undefined || connections.length === 0 || connections.some((id) => scope.includes(id));
 }
 
 function knowledgePath(scope: LocalKnowledgeScope, userId: string | undefined, key: string): string {
@@ -201,6 +214,7 @@ export async function listLocalKnowledgePages(
   input: { userId?: string; connectionId?: string } = {},
 ): Promise<LocalKnowledgeSummary[]> {
   const userId = input.userId ?? 'local';
+  const connectionIds = connectionScope(project, input.connectionId);
   const pages: LocalKnowledgeSummary[] = [];
   for (const scope of ['GLOBAL', 'USER'] as const) {
     const root = scope === 'GLOBAL' ? 'wiki/global' : `wiki/user/${assertSafePathToken('user id', userId)}`;
@@ -211,7 +225,7 @@ export async function listLocalKnowledgePages(
         continue;
       }
       const page = await readPageAtPath(project, key, path, scope);
-      if (page && pageMatchesConnection(page.connections, input.connectionId)) {
+      if (page && pageMatchesScope(page.connections, connectionIds)) {
         pages.push({ key, path, scope, summary: page.summary });
       }
     }
@@ -334,8 +348,9 @@ async function searchLocalKnowledgePagesWithSqlite(
   // page not in its input, so sync the FULL corpus and apply the connection
   // filter only to the candidate/result set (`allowedPaths`), never to sync.
   const pages = await loadAllKnowledgePages(project, { userId: input.userId });
+  const connectionIds = connectionScope(project, input.connectionId);
   const allowedPaths = new Set(
-    pages.filter((page) => pageMatchesConnection(page.connections, input.connectionId)).map((page) => page.path),
+    pages.filter((page) => pageMatchesScope(page.connections, connectionIds)).map((page) => page.path),
   );
   const allowedPages = pages.filter((page) => allowedPaths.has(page.path));
   // Scope the lexical/semantic lanes inside the query so their LIMIT applies to
