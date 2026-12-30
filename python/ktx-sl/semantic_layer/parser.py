@@ -7,8 +7,10 @@ from dataclasses import dataclass, field
 import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
+from sqlglot.tokens import TokenType
 
 from semantic_layer.models import SemanticQuery, SourceDefinition
+from semantic_layer.reserved_words import reserved_words
 
 # DIALECT CONVENTION:
 #   `ExpressionParser` wraps read-only AST walks over user-authored
@@ -187,11 +189,75 @@ def is_plain_name(name: str) -> bool:
     return re.fullmatch(_PLAIN_NAME, name) is not None
 
 
-def quote_name(name: str, dialect: str = "postgres") -> str:
-    """Quote a name that is not a plain identifier, such as `order notes`."""
-    if is_plain_name(name):
-        return name
+def needs_quotes(name: str, dialect: str) -> bool:
+    """Whether SQL can't read `name` as it is, such as `order notes` or `order`."""
+    word = name.lower()
+    return (
+        not is_plain_name(name)
+        or word in _SQL_RESERVED
+        or word in reserved_words(dialect)
+    )
+
+
+def _quoted(name: str, dialect: str) -> str:
     return exp.to_identifier(name, quoted=True).sql(dialect=dialect)
+
+
+def quote_name(name: str, dialect: str = "postgres") -> str:
+    """Quote a name that the query defines, such as a table alias, if it needs it."""
+    return _quoted(name, dialect) if needs_quotes(name, dialect) else name
+
+
+def source_identifier(name: str, dialect: str) -> exp.Identifier:
+    """The source name to put in front of a column."""
+    return exp.to_identifier(name, quoted=needs_quotes(name, dialect))
+
+
+def _quoting_changes_name(name: str, dialect: str) -> bool:
+    """Whether `Name` and `"Name"` differ, as on Postgres, which lowercases the first."""
+    normalize = Dialect.get_or_raise(dialect).normalize_identifier
+    plain, quoted = (exp.to_identifier(name, quoted=q) for q in (False, True))
+    return normalize(plain).name != normalize(quoted).name
+
+
+def quote_path(path: str, dialect: str) -> str:
+    """Quote the reserved words in the path of an existing table, such as `shop.order`.
+
+    A word that only other databases reserve, such as `Index` on Postgres, stays as
+    written when quotes would make it another table.
+    """
+    try:
+        tokens = Dialect.get_or_raise(dialect).tokenize(path)
+    except sqlglot.errors.TokenError:
+        return path
+    separators = (TokenType.DOT, TokenType.DASH)
+    is_name = [t.token_type not in separators for t in tokens]
+    unread = any(
+        name
+        and token.token_type != TokenType.IDENTIFIER
+        and not is_plain_name(token.text)
+        for name, token in zip(is_name, tokens)
+    )
+    if unread or any(a and b for a, b in zip(is_name, is_name[1:])):
+        return path
+
+    def _quote(name: str) -> str:
+        if not needs_quotes(name, dialect):
+            return name
+        reserved = name.lower() in reserved_words(dialect)
+        if not reserved and _quoting_changes_name(name, dialect):
+            return name
+        return _quoted(name, dialect)
+
+    parts, end = [], 0
+    for before, token, after in zip([None, *tokens], tokens, [*tokens[1:], None]):
+        # BigQuery reads the project in `my-order.shop.notes` as one name.
+        dashed = any(t and t.token_type == TokenType.DASH for t in (before, after))
+        if dashed or token.token_type in (*separators, TokenType.IDENTIFIER):
+            continue
+        parts += [path[end : token.start], _quote(token.text)]
+        end = token.end + 1
+    return "".join([*parts, path[end:]])
 
 
 def to_alias(name: str) -> str:
@@ -211,9 +277,15 @@ class NameQuoter:
     def __init__(self, sources: dict[str, SourceDefinition], dialect: str) -> None:
         self._dialect = dialect
         aliases = {j.alias for s in sources.values() for j in s.joins if j.alias}
-        tables = self._alternatives({*sources, *aliases})
+        self._tables = {n for n in {*sources, *aliases} if needs_quotes(n, dialect)}
+        tables = self._alternatives(self._tables)
         columns = self._alternatives(
-            {c.name for s in sources.values() for c in s.columns}
+            {
+                c.name
+                for s in sources.values()
+                for c in s.columns
+                if not is_plain_name(c.name)
+            }
         )
         self._pattern: re.Pattern[str] | None = None
         if tables or columns:
@@ -227,19 +299,17 @@ class NameQuoter:
 
     @staticmethod
     def _alternatives(names: set[str]) -> list[str]:
-        """The names to quote as regex alternatives, longest first."""
-        to_quote = sorted(n for n in names if not is_plain_name(n))
-        return [re.escape(n) for n in sorted(to_quote, key=len, reverse=True)]
+        """The names as regex alternatives, longest first."""
+        return [re.escape(n) for n in sorted(sorted(names), key=len, reverse=True)]
 
     def _quote_match(self, m: re.Match[str]) -> str:
         groups = m.groupdict()
         if groups["table"] is None:
             return m.group(0)
-        column = groups.get("column") or ""
-        return (
-            f"{quote_name(groups['table'], self._dialect)}."
-            f"{column and quote_name(column, self._dialect)}"
-        )
+        table, column = groups["table"], groups.get("column") or ""
+        if table in self._tables:
+            table = _quoted(table, self._dialect)
+        return f"{table}.{column and _quoted(column, self._dialect)}"
 
     def quote(self, expr: str) -> str:
         if self._pattern is None:
@@ -300,8 +370,6 @@ def quote_reserved_identifiers(expr: str, dialect: str = "postgres") -> str:
     prevent matching dotted identifiers inside string literals like 'group.value'
     and inside quoted names like "group.value".
     """
-    quote = _identifier_quote(dialect)
-
     # Mask quoted text to avoid matching inside it
     literals: list[str] = []
 
@@ -317,10 +385,10 @@ def quote_reserved_identifiers(expr: str, dialect: str = "postgres") -> str:
         source_q = source
         col_q = col
         if source.lower() in _SQL_RESERVED:
-            source_q = f"{quote}{source}{quote}"
+            source_q = _quoted(source, dialect)
             needs_quote = True
         if col.lower() in _SQL_RESERVED:
-            col_q = f"{quote}{col}{quote}"
+            col_q = _quoted(col, dialect)
             needs_quote = True
         if needs_quote:
             return f"{source_q}.{col_q}"

@@ -18,12 +18,13 @@ from semantic_layer.models import (
     SourceDefinition,
 )
 from semantic_layer.parser import (
-    _SQL_RESERVED,
     ExpressionParser,
     is_plain_name,
     parse_predicate,
     quote_name,
+    quote_path,
     quote_reserved_identifiers,
+    source_identifier,
     to_alias,
 )
 
@@ -60,20 +61,13 @@ _NULL_PROPAGATING = (
 _EQUI_JOIN = (exp.And, exp.Column, exp.EQ, exp.Identifier, exp.Literal, exp.Paren)
 
 
-def _qi(name: str, dialect: str) -> str:
-    """Quote an identifier if it is a SQL reserved word or not a plain name."""
-    if name.lower() in _SQL_RESERVED:
-        return f'"{name}"'
-    return quote_name(name, dialect)
-
-
 def _unquoted(ref: str) -> str:
     """A reference in the form used to compare ORDER BY fields."""
     return re.sub(r'["`\[\]]', "", ref).lower()
 
 
 def _table_ref(src: SourceDefinition, dialect: str) -> str | None:
-    """The table to read, with the names in `schema.order notes` quoted.
+    """The table to read, with names such as `order notes` or `order` quoted.
 
     A `table` that parses as SQL is kept as written, such as a table function.
     """
@@ -84,11 +78,13 @@ def _table_ref(src: SourceDefinition, dialect: str) -> str | None:
         prefix = path.removesuffix(src.name)
         if not prefix or prefix.endswith("."):
             path, name = prefix, quote_name(src.name, dialect)
+    table = f"{quote_path(path, dialect)}{name}"
     try:
-        sqlglot.parse_one(f"SELECT * FROM {path}{name} AS t", read=dialect)
+        sqlglot.parse_one(f"SELECT * FROM {table} AS t", read=dialect)
     except sqlglot.errors.SqlglotError:
         path = ".".join(quote_name(p, dialect) if p else p for p in path.split("."))
-    return f"{path}{name}"
+        return f"{path}{name}"
+    return table
 
 
 class SqlGenerator:
@@ -108,6 +104,9 @@ class SqlGenerator:
         self.dialect = dialect
         self._parser = ExpressionParser(dialect=dialect)
         self._alias_map: dict[str, str] = alias_map or {}
+
+    def _quote(self, name: str) -> str:
+        return quote_name(name, self.dialect)
 
     def generate(self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]) -> str:
         native_source_ctes = self._build_source_ctes(plan, sources)
@@ -302,9 +301,9 @@ class SqlGenerator:
         # Fold the per-fact aggregates into one relation, two at a time
         dim_aliases = [dk["alias"] for dk in all_dim_keys]
         result_alias = cte_aliases[0]
-        result_measures = [m.name for m in plan.measure_groups[0].measures]
+        result_measures = [self._quote(m.name) for m in plan.measure_groups[0].measures]
         for alias, group in zip(cte_aliases[1:], plan.measure_groups[1:]):
-            group_measures = [m.name for m in group.measures]
+            group_measures = [self._quote(m.name) for m in group.measures]
             merge_sql = self._build_merge_cte(
                 (result_alias, result_measures),
                 (alias, group_measures),
@@ -366,7 +365,7 @@ class SqlGenerator:
 
         for m in group.measures:
             measure_expr = self._build_measure_expr(m, plan, sources)
-            select_cols.append(f"{measure_expr} AS {m.name}")
+            select_cols.append(f"{measure_expr} AS {self._quote(m.name)}")
 
         parts.append("  SELECT\n    " + ",\n    ".join(select_cols))
 
@@ -494,7 +493,7 @@ class SqlGenerator:
         measure_source_map: dict[str, str] = {}
         for group in plan.measure_groups:
             for m in group.measures:
-                cols.append(f"{result_alias}.{m.name}")
+                cols.append(f"{result_alias}.{self._quote(m.name)}")
                 measure_source_map[m.name] = group.source_name
 
         # Derived measures — wrap cross-fact refs in COALESCE: a fact without the group is NULL.
@@ -517,7 +516,7 @@ class SqlGenerator:
                 replacements = {}
                 for dep_name in m.depends_on:
                     if dep_name in measure_source_map:
-                        ref = f"{result_alias}.{dep_name}"
+                        ref = f"{result_alias}.{self._quote(dep_name)}"
                         if use_coalesce:
                             if dep_name in divisor_deps:
                                 ref = f"NULLIF(COALESCE({ref}, 0), 0)"
@@ -532,7 +531,7 @@ class SqlGenerator:
                         replacements[dep_name] = ref
                 expr = self._substitute_measure_refs(m.expr, replacements)
                 derived_inline_map[m.name] = expr
-                cols.append(f"{expr} AS {m.name}")
+                cols.append(f"{expr} AS {self._quote(m.name)}")
 
         return cols, derived_inline_map
 
@@ -681,7 +680,7 @@ class SqlGenerator:
             cols.append(f"{expr} AS {self._dimension_alias(dim, colliding)}")
 
         for name, expr in self._measure_exprs(plan, sources).items():
-            cols.append(f"{expr} AS {name}")
+            cols.append(f"{expr} AS {self._quote(name)}")
 
         return cols
 
@@ -769,11 +768,9 @@ class SqlGenerator:
             if column.table == m.source_name
         ]
         if not all(isinstance(node, _EQUI_JOIN) for node in on.walk()):
-            source = quote_name(m.source_name, self.dialect)
+            source = self._quote(m.source_name)
             columns += [
-                self._qualify_expr(
-                    f"{source}.{quote_name(name, self.dialect)}", sources
-                )
+                self._qualify_expr(f"{source}.{self._quote(name)}", sources)
                 for name in sources[m.source_name].grain
             ]
         row_exists = " OR ".join(f"{c} IS NOT NULL" for c in dict.fromkeys(columns))
@@ -1116,8 +1113,9 @@ class SqlGenerator:
         else:
             alias = leaf
         if dim.granularity:
-            alias = f"{alias}_{dim.granularity}"
-        return alias
+            alias = f"{alias.strip('"`[]')}_{dim.granularity}"
+        already_quoted = alias[0] in '"`['
+        return alias if already_quoted else self._quote(alias)
 
     def _build_order_by(self, plan: ResolvedPlan) -> str:
         """Build ORDER BY for the requested fields, with groups without data last.
@@ -1126,7 +1124,7 @@ class SqlGenerator:
         write it as a CASE on the dimension's expression, which MySQL rejects for a
         computed one such as a month, and SQL Server rejects with SELECT DISTINCT.
         """
-        measures = {m.name for m in plan.measures}
+        measures = {self._quote(m.name) for m in plan.measures}
         order_parts = []
         for ob in plan.order_by:
             part = self._resolve_order_field(ob.field, plan)
@@ -1144,19 +1142,19 @@ class SqlGenerator:
         field_lower = _unquoted(field)
         for measure in plan.measures:
             if field_lower == _unquoted(measure.name):
-                return measure.name
+                return self._quote(measure.name)
             if field_lower == _unquoted(measure.original_expr or measure.expr):
-                return measure.name
+                return self._quote(measure.name)
             if measure.qualified_ref and field_lower == _unquoted(
                 measure.qualified_ref
             ):
-                return measure.name
+                return self._quote(measure.name)
             source_ref = _unquoted(f"{measure.source_name}.{measure.name}")
             if (
                 measure.source_name not in {"__derived__", ""}
                 and field_lower == source_ref
             ):
-                return measure.name
+                return self._quote(measure.name)
 
         for dim in plan.dimensions:
             alias = self._dimension_alias(dim, colliding)
@@ -1281,12 +1279,13 @@ class SqlGenerator:
                     if m.qualified_ref:
                         replacement_map[m.qualified_ref.lower()] = derived_expr
                 continue
+            column = f"{result_alias}.{self._quote(m.name)}"
             # With several facts, NULL from a fact without the group should
             # be treated as 0 so that filters like "count(x) = 0" work.
             if len(plan.measure_groups) > 1:
-                cte_ref = f"COALESCE({result_alias}.{m.name}, 0)"
+                cte_ref = f"COALESCE({column}, 0)"
             else:
-                cte_ref = f"{result_alias}.{m.name}"
+                cte_ref = column
             replacement_map[m.expr.lower()] = cte_ref
             if m.qualified_ref:
                 replacement_map[m.qualified_ref.lower()] = cte_ref
@@ -1418,7 +1417,7 @@ class SqlGenerator:
 
     def _source_ref(self, name: str, sources: dict[str, SourceDefinition]) -> str:
         """Get the FROM reference for a source (table or CTE name)."""
-        qname = _qi(name, self.dialect)
+        qname = quote_name(name, self.dialect)
         src = sources.get(name)
         if not src and name in self._alias_map:
             actual_name = self._alias_map[name]
@@ -1430,7 +1429,7 @@ class SqlGenerator:
                 )
             if actual_src.is_table_source and actual_src.table:
                 return f"{_table_ref(actual_src, self.dialect)} AS {qname}"
-            return f"{_qi(actual_name, self.dialect)} AS {qname}"
+            return f"{quote_name(actual_name, self.dialect)} AS {qname}"
         if not src:
             raise ValueError(f"Cannot generate SQL: source '{name}' is not defined")
         if src.is_sql_source:
@@ -1475,8 +1474,7 @@ class SqlGenerator:
                 read=self.dialect,
             )
 
-            reserved = source_name.lower() in _SQL_RESERVED
-            source = exp.to_identifier(source_name, quoted=reserved or None)
+            source = source_identifier(source_name, self.dialect)
 
             # On BigQuery `a`.`b` is a path into a STRUCT, unless `a` is a table.
             root = tree.expressions[0]
