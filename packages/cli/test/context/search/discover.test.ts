@@ -59,12 +59,37 @@ describe('createKtxDiscoverDataService', () => {
     );
   }
 
+  async function seedSchema(): Promise<void> {
+    await project.fileStore.writeFile(
+      'semantic-layer/warehouse/_schema/public.yaml',
+      [
+        'tables:',
+        '  orders:',
+        '    table: public.orders',
+        '    descriptions:',
+        '      db: Orders table from warehouse',
+        '      ai: Purchases with freight charges',
+        '    columns:',
+        '      - name: id',
+        '        type: number',
+        '      - name: status',
+        '        type: string',
+        '        descriptions:',
+        '          db: Order status',
+        '          ai: Fulfilment stage of the parcel',
+        '',
+      ].join('\n'),
+      'ktx',
+      'ktx@example.com',
+      'seed manifest',
+    );
+  }
+
   async function seedScan(input: {
     connectionId?: string;
     syncId: string;
     tableName?: string;
     comment?: string;
-    sampleValues?: string[];
   }): Promise<void> {
     const connectionId = input.connectionId ?? 'warehouse';
     const root = `raw-sources/${connectionId}/live-database/${input.syncId}`;
@@ -95,7 +120,6 @@ describe('createKtxDiscoverDataService', () => {
           kind: 'table',
           comment: input.comment ?? 'Orders table from warehouse',
           estimatedRows: 123,
-          descriptions: { db: input.comment ?? 'Orders table from warehouse' },
           columns: [
             {
               name: 'id',
@@ -114,7 +138,6 @@ describe('createKtxDiscoverDataService', () => {
               nullable: false,
               primaryKey: false,
               comment: 'Order status',
-              sampleValues: input.sampleValues ?? ['paid', 'pending'],
             },
           ],
           foreignKeys: [],
@@ -188,20 +211,20 @@ describe('createKtxDiscoverDataService', () => {
   it('returns unified ranked refs across wiki, semantic-layer, and raw schema', async () => {
     await seedWiki();
     await seedSl();
-    await seedScan({ syncId: 'sync-1', sampleValues: ['paid', 'refunded'] });
+    await seedScan({ syncId: 'sync-1' });
     const service = createKtxDiscoverDataService(project, { userId: 'local-user' });
 
     const results = await service.search({ query: 'paid orders', connectionId: 'warehouse', limit: 10 });
 
     expect(results.map((result) => result.kind)).toEqual(
-      expect.arrayContaining(['wiki', 'sl_source', 'sl_measure', 'sl_dimension', 'table', 'column']),
+      expect.arrayContaining(['wiki', 'sl_source', 'sl_measure', 'sl_dimension', 'column']),
     );
     expect(results.every((result) => result.score >= 0 && result.score <= 1)).toBe(true);
     expect(results.every((result) => result.snippet === null || result.snippet.length <= 200)).toBe(true);
     expect(results).toContainEqual(
       expect.objectContaining({
-        kind: 'table',
-        id: 'public.orders',
+        kind: 'sl_source',
+        id: 'orders',
         connectionId: 'warehouse',
         tableRef: { catalog: null, db: 'public', name: 'orders' },
         matchedOn: expect.stringMatching(/name|description|comment|display/),
@@ -210,10 +233,10 @@ describe('createKtxDiscoverDataService', () => {
     expect(results).toContainEqual(
       expect.objectContaining({
         kind: 'column',
-        id: 'public.orders.status',
+        id: 'public.orders.id',
         connectionId: 'warehouse',
-        columnName: 'status',
-        matchedOn: expect.stringMatching(/name|comment|description|sample_value/),
+        columnName: 'id',
+        matchedOn: expect.stringMatching(/name|display|comment|description/),
       }),
     );
     expect(results).toContainEqual(
@@ -226,6 +249,44 @@ describe('createKtxDiscoverDataService', () => {
         matchedOn: expect.stringMatching(/name|description|expr/),
       }),
     );
+  });
+
+  it('finds raw tables and columns by their ktx description', async () => {
+    await seedScan({ syncId: 'sync-1' });
+    await seedSchema();
+    const service = createKtxDiscoverDataService(project);
+    const search = (query: string) =>
+      service.search({ query, connectionId: 'warehouse', kinds: ['table', 'column'] });
+
+    await expect(search('freight')).resolves.toEqual([
+      expect.objectContaining({
+        kind: 'table',
+        id: 'public.orders',
+        summary: 'Purchases with freight charges',
+        matchedOn: 'description',
+      }),
+    ]);
+    await expect(search('parcel')).resolves.toEqual([
+      expect.objectContaining({
+        kind: 'column',
+        id: 'public.orders.status',
+        summary: 'Fulfilment stage of the parcel',
+        matchedOn: 'description',
+      }),
+    ]);
+  });
+
+  it('lists a scanned table and its columns once across the semantic layer and the raw schema', async () => {
+    await seedScan({ syncId: 'sync-1' });
+    await seedSchema();
+
+    const results = await createKtxDiscoverDataService(project).search({ query: 'orders', connectionId: 'warehouse' });
+
+    expect(results.map((result) => [result.kind, result.id, result.tableRef?.name, result.columnName])).toEqual([
+      ['sl_source', 'orders', 'orders', undefined],
+      ['sl_dimension', 'orders.id', 'orders', 'id'],
+      ['sl_dimension', 'orders.status', 'orders', 'status'],
+    ]);
   });
 
   it('honors kind filters and connection scope', async () => {

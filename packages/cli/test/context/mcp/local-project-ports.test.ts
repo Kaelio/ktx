@@ -779,7 +779,15 @@ describe('createLocalProjectMcpContextPorts', () => {
               nullable: false,
               primaryKey: false,
               comment: 'Order status',
-              sampleValues: ['paid'],
+            },
+            {
+              name: 'paid_at',
+              nativeType: 'timestamptz',
+              normalizedType: 'timestamptz',
+              dimensionType: 'time',
+              nullable: true,
+              primaryKey: false,
+              comment: null,
             },
           ],
           foreignKeys: [],
@@ -856,7 +864,7 @@ describe('createLocalProjectMcpContextPorts', () => {
       expect.arrayContaining([
         expect.objectContaining({ kind: 'wiki', id: 'orders-playbook' }),
         expect.objectContaining({ kind: 'sl_source', id: 'orders', connectionId: 'warehouse' }),
-        expect.objectContaining({ kind: 'table', id: 'public.orders', connectionId: 'warehouse' }),
+        expect.objectContaining({ kind: 'column', id: 'public.orders.paid_at', connectionId: 'warehouse' }),
       ]),
     );
   });

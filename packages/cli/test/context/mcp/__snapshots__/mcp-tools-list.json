@@ -529,7 +529,7 @@
   {
     "name": "entity_details",
     "title": "Entity Details",
-    "description": "Read table and column metadata from the latest live-database scan snapshot. Example: entity_details({ connectionId: \"warehouse\", entities: [{ table: { catalog: null, db: \"public\", name: \"orders\" }, columns: [\"id\"] }] }).",
+    "description": "Read table and column metadata from the latest live-database scan snapshot: types, keys, the database's own comment, and the ktx description. Example: entity_details({ connectionId: \"warehouse\", entities: [{ table: { catalog: null, db: \"public\", name: \"orders\" }, columns: [\"id\"] }] }).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -667,6 +667,12 @@
                       "null"
                     ]
                   },
+                  "description": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "estimatedRows": {
                     "type": [
                       "number",
@@ -707,6 +713,12 @@
                             "string",
                             "null"
                           ]
+                        },
+                        "description": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
                         }
                       },
                       "required": [
@@ -716,7 +728,8 @@
                         "dimensionType",
                         "nullable",
                         "primaryKey",
-                        "comment"
+                        "comment",
+                        "description"
                       ],
                       "additionalProperties": false
                     }
@@ -796,6 +809,7 @@
                   "display",
                   "kind",
                   "comment",
+                  "description",
                   "estimatedRows",
                   "columns",
                   "foreignKeys",
@@ -1252,7 +1266,6 @@
                   "description",
                   "comment",
                   "expr",
-                  "sample_value",
                   "body"
                 ]
               },
