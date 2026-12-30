@@ -252,7 +252,7 @@ class TestSnowflakeCTE:
         assert "AGE" not in result.sql.upper()
 
     def test_sql_source_with_datediff_in_ctes(self):
-        """DATEDIFF inside inner CTEs must survive CTE promotion."""
+        """DATEDIFF inside inner CTEs must stay as written."""
         sources = {
             "retention": SourceDefinition(
                 name="retention",
@@ -277,8 +277,6 @@ class TestSnowflakeCTE:
         )
         assert_valid_snowflake_sql(result.sql)
         assert "DATEDIFF" in result.sql.upper()
-        # Inner CTE should be promoted with prefix
-        assert "retention__spine" in result.sql
 
 
 # ── Aggregate functions ──────────────────────────────────────────────

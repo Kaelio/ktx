@@ -43,6 +43,9 @@ from semantic_layer.parser import (
 
 logger = logging.getLogger(__name__)
 
+# T-SQL only reads a WITH clause at the start of a statement.
+_NO_NESTED_WITH = ("fabric", "tsql")
+
 # An expression built only from these is NULL when its columns are NULL.
 _NULL_PROPAGATING = (
     exp.Add,
@@ -111,11 +114,17 @@ class SqlGenerator:
         return quote_name(name, self.dialect)
 
     def generate(self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]) -> str:
+        native_source_ctes = self._build_source_ctes(plan, sources)
+        sources = {
+            name: src.model_copy(update={"sql": None, "table": self._cte_name(name)})
+            if src.is_sql_source
+            else src
+            for name, src in sources.items()
+        }
         if plan.has_fan_out and plan.measure_groups:
             outer_sql = self._generate_with_locality(plan, sources)
         else:
             outer_sql = self._generate_simple(plan, sources)
-        native_source_ctes = self._build_source_ctes(plan, sources)
 
         if self._needs_join_nulls(plan):
             outer_sql += "\nSETTINGS join_use_nulls = 1"
@@ -310,7 +319,8 @@ class SqlGenerator:
                             )
 
         # Pre-aggregation CTEs for each measure group
-        assigned_aliases: set[str] = set(sources) | set(plan.sources_used)
+        tables = {src.table.split(".")[-1] for src in sources.values() if src.table}
+        assigned_aliases: set[str] = {*sources, *plan.sources_used, *tables}
         cte_aliases: list[str] = []
         for group in plan.measure_groups:
             alias = self._unique_cte_alias(
@@ -583,7 +593,7 @@ class SqlGenerator:
     def _build_source_ctes(
         self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]
     ) -> list[str]:
-        """Build CTEs for SQL-based sources, flattening inner WITH clauses."""
+        """Build CTEs for SQL-based sources."""
 
         def _cte(cte_name: str, body: str) -> str:
             # The setting of the outer query reaches into its CTEs. Keep the joins
@@ -593,40 +603,30 @@ class SqlGenerator:
             return f"{cte_name} AS (\n{body}\n)"
 
         ctes = []
-        for name in plan.sources_used:
-            src = sources.get(name)
-            if src and src.is_sql_source and src.sql:
-                sql_text = src.sql.strip()
-                cte_name = quote_name(name, self.dialect)
-                inner_ctes, final_select = self._extract_inner_ctes(sql_text)
-                if inner_ctes:
-                    # Promote inner CTEs with prefixed names
-                    renames: list[tuple[str, str]] = []
-                    for inner_name, inner_body in inner_ctes:
-                        prefixed = to_alias(f"{name}__{inner_name}")
-                        renames.append((inner_name, prefixed))
-
-                    # Apply all renames to inner CTE bodies and final SELECT
-                    promoted: list[tuple[str, str]] = []
-                    for inner_name, inner_body in inner_ctes:
-                        renamed_body = inner_body
-                        for old, new in renames:
-                            renamed_body = self._rename_table_ref(
-                                renamed_body, old, new
-                            )
-                        prefixed = to_alias(f"{name}__{inner_name}")
-                        promoted.append((prefixed, renamed_body))
-
-                    renamed_final = final_select
-                    for old, new in renames:
-                        renamed_final = self._rename_table_ref(renamed_final, old, new)
-
-                    for prefixed, body in promoted:
-                        ctes.append(_cte(prefixed, body))
-                    ctes.append(_cte(cte_name, renamed_final))
-                else:
-                    ctes.append(_cte(cte_name, sql_text))
+        for name in sorted({self._alias_map.get(s, s) for s in plan.sources_used}):
+            src = sources[name]
+            if not src.sql:
+                continue
+            body = src.sql.strip()
+            if self.dialect in _NO_NESTED_WITH:
+                inner_ctes, body = self._extract_inner_ctes(body)
+                renames = {
+                    inner: to_alias(f"{name}__{inner}") for inner, _ in inner_ctes
+                }
+                for old, new in renames.items():
+                    inner_ctes = [
+                        (inner, self._rename_table_ref(inner_body, old, new))
+                        for inner, inner_body in inner_ctes
+                    ]
+                    body = self._rename_table_ref(body, old, new)
+                ctes += [_cte(renames[n], inner_body) for n, inner_body in inner_ctes]
+            ctes.append(_cte(self._cte_name(name), body))
         return ctes
+
+    @staticmethod
+    def _cte_name(source_name: str) -> str:
+        """The CTE of a `sql:` source, which must not hide a table of the same name."""
+        return to_alias(f"ktx_{source_name}")
 
     def _has_join(self, sql_text: str) -> bool:
         try:
@@ -1025,18 +1025,7 @@ class SqlGenerator:
         required: bool,
     ) -> str:
         join_type = "JOIN" if required else "LEFT JOIN"
-        # If to_source is an alias, resolve the actual source for the table ref
-        actual_source = self._alias_map.get(join.to_source, join.to_source)
-        if actual_source != join.to_source:
-            # This is an aliased join: JOIN actual_table AS alias
-            src = sources.get(actual_source)
-            alias = quote_name(join.to_source, self.dialect)
-            if src and src.is_table_source and src.table:
-                join_ref = f"{_table_ref(src, self.dialect)} AS {alias}"
-            else:
-                join_ref = f"{quote_name(actual_source, self.dialect)} AS {alias}"
-        else:
-            join_ref = self._source_ref(join.to_source, sources)
+        join_ref = self._source_ref(join.to_source, sources)
         on = self._expand_computed_columns(join.on, sources)
         return f"{join_type} {join_ref} ON {on}"
 
@@ -1297,25 +1286,11 @@ class SqlGenerator:
         ]
 
     def _source_ref(self, name: str, sources: dict[str, SourceDefinition]) -> str:
-        """Get the FROM reference for a source (table or CTE name)."""
-        qname = quote_name(name, self.dialect)
-        src = sources.get(name)
-        if not src and name in self._alias_map:
-            actual_name = self._alias_map[name]
-            actual_src = sources.get(actual_name)
-            if actual_src is None:
-                raise ValueError(
-                    f"Cannot generate SQL: alias '{name}' refers to source "
-                    f"'{actual_name}', which is not defined"
-                )
-            if actual_src.is_table_source and actual_src.table:
-                return f"{_table_ref(actual_src, self.dialect)} AS {qname}"
-            return f"{quote_name(actual_name, self.dialect)} AS {qname}"
-        if not src:
+        """The table to read for a source or a join alias, under that name."""
+        src = sources.get(name) or sources.get(self._alias_map.get(name, name))
+        if src is None:
             raise ValueError(f"Cannot generate SQL: source '{name}' is not defined")
-        if src.is_sql_source:
-            return qname  # references the CTE
-        return f"{_table_ref(src, self.dialect)} AS {qname}" if src.table else qname
+        return f"{_table_ref(src, self.dialect)} AS {self._quote(name)}"
 
     # ── Computed column expansion ─────────────────────────────────────
 

@@ -1945,7 +1945,7 @@ class TestMedianPercentile:
 
 
 class TestSqlSourceWithClause:
-    """BUG 3: SQL sources with inner WITH clauses should not produce nested WITH."""
+    """T-SQL can't read a WITH clause inside a CTE, so its CTEs move to the top."""
 
     def test_sql_source_with_inner_with_clause(self):
         """SQL source containing WITH base AS (...) SELECT ... should not produce nested WITH."""
@@ -1962,7 +1962,7 @@ class TestSqlSourceWithClause:
                 ],
             },
         }
-        engine = make_engine(sources)
+        engine = make_engine(sources, dialect="tsql")
         result = engine.query(
             {
                 "measures": ["sum(enriched_orders.amount)"],
@@ -1970,7 +1970,7 @@ class TestSqlSourceWithClause:
             }
         )
         sql = result.sql
-        assert_valid_sql(sql)
+        sqlglot.parse_one(sql, read="tsql")
         # Should NOT have nested WITH (WITH ... WITH ...)
         # The inner WITH should be promoted/flattened
         upper_sql = sql.upper()
@@ -2026,7 +2026,7 @@ class TestSqlSourceWithClause:
                 ],
             },
         }
-        engine = make_engine(sources)
+        engine = make_engine(sources, dialect="tsql")
         result = engine.query(
             {
                 "measures": ["sum(analysis.amount)"],
@@ -2034,7 +2034,7 @@ class TestSqlSourceWithClause:
             }
         )
         sql = result.sql
-        assert_valid_sql(sql)
+        sqlglot.parse_one(sql, read="tsql")
         assert "analysis__q" in sql
         assert "analysis__filtered" in sql
         # Unaliased CTE refs should get AS old_name so column qualifiers work
