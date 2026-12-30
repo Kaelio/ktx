@@ -3,8 +3,10 @@ import { createHash } from 'node:crypto';
 import { access, appendFile, chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import Database from 'better-sqlite3';
 import { gunzipSync, strFromU8, unzipSync } from 'fflate';
 import { z } from 'zod';
 import { KtxExpectedError } from './errors.js';
@@ -517,27 +519,32 @@ async function ensureUv(input: {
   }
 }
 
-export async function installManagedPythonRuntime(
-  options: ManagedPythonRuntimeInstallOptions,
-): Promise<ManagedPythonRuntimeInstallResult> {
-  const layout = managedPythonRuntimeLayout(options);
-  const exec = options.exec ?? defaultExec;
-  const features = normalizeFeatures(options.features);
-  const asset = await verifyRuntimeAsset({ assetDir: layout.assetDir });
-  const uvEnv = managedRuntimeUvEnv(options.env ?? process.env);
-  const existing = await readInstalledManifest(layout.manifestPath);
-  if (
-    options.force !== true &&
-    existing &&
-    existing.cliVersion === options.cliVersion &&
-    existing.asset.wheel.sha256 === asset.manifest.wheel.sha256 &&
-    hasFeatures(existing, features) &&
-    (await pathExists(existing.python.executable)) &&
-    (await pathExists(existing.python.daemonExecutable))
-  ) {
-    return { status: 'ready', layout, asset, manifest: existing };
+/** Waits for other processes. SQLite's file lock ends with its process, so a crash leaves nothing to clean up. */
+async function acquireInstallLock(path: string): Promise<() => void> {
+  const lock = new Database(path, { timeout: 0 });
+  for (;;) {
+    try {
+      lock.exec('BEGIN EXCLUSIVE');
+      return () => lock.close();
+    } catch (error) {
+      if ((error as { code?: unknown }).code !== 'SQLITE_BUSY') {
+        lock.close();
+        throw error;
+      }
+      await delay(200);
+    }
   }
+}
 
+async function installRuntimeFiles(input: {
+  options: ManagedPythonRuntimeInstallOptions;
+  layout: ManagedPythonRuntimeLayout;
+  asset: ManagedRuntimeAsset;
+  features: KtxRuntimeFeature[];
+}): Promise<InstalledKtxRuntimeManifest> {
+  const { options, layout, asset, features } = input;
+  const exec = options.exec ?? defaultExec;
+  const uvEnv = managedRuntimeUvEnv(options.env ?? process.env);
   // uv is acquired before the version dir is wiped, so a failed acquisition
   // never destroys a previously installed runtime.
   const { uvPath } = await ensureUv({ exec, uvEnv, options });
@@ -580,7 +587,43 @@ export async function installManagedPythonRuntime(
     installLog: layout.installLogPath,
   };
   await writeFile(layout.manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
-  return { status: 'installed', layout, asset, manifest };
+  return manifest;
+}
+
+export async function installManagedPythonRuntime(
+  options: ManagedPythonRuntimeInstallOptions,
+): Promise<ManagedPythonRuntimeInstallResult> {
+  const layout = managedPythonRuntimeLayout(options);
+  const features = normalizeFeatures(options.features);
+  const asset = await verifyRuntimeAsset({ assetDir: layout.assetDir });
+  const readUsableManifest = async (): Promise<InstalledKtxRuntimeManifest | undefined> => {
+    const existing = await readInstalledManifest(layout.manifestPath);
+    return options.force !== true &&
+      existing &&
+      existing.cliVersion === options.cliVersion &&
+      existing.asset.wheel.sha256 === asset.manifest.wheel.sha256 &&
+      hasFeatures(existing, features) &&
+      (await pathExists(existing.python.executable)) &&
+      (await pathExists(existing.python.daemonExecutable))
+      ? existing
+      : undefined;
+  };
+  const usable = await readUsableManifest();
+  if (usable) {
+    return { status: 'ready', layout, asset, manifest: usable };
+  }
+
+  await mkdir(dirname(layout.versionDir), { recursive: true });
+  const releaseLock = await acquireInstallLock(`${layout.versionDir}.lock`);
+  try {
+    // Another process may have finished the same install while this one waited.
+    const installed = await readUsableManifest();
+    return installed
+      ? { status: 'ready', layout, asset, manifest: installed }
+      : { status: 'installed', layout, asset, manifest: await installRuntimeFiles({ options, layout, asset, features }) };
+  } finally {
+    releaseLock();
+  }
 }
 
 export async function readManagedPythonRuntimeStatus(
