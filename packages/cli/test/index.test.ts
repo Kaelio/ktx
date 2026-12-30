@@ -488,6 +488,20 @@ describe('runKtxCli', () => {
     );
   });
 
+  it.each([
+    ['sl', 'query', '--limit', '2'],
+    ['sl', '--limit', '2', 'query'],
+  ])('passes --limit to the query: %s %s %s %s', async (...args) => {
+    const sl = vi.fn(async () => 0);
+    const io = makeIo();
+    const query = ['--connection-id', 'warehouse', '--measure', 'orders.order_count'];
+    await expect(runKtxCli(['--project-dir', tempDir, ...args, ...query], io.io, { sl })).resolves.toBe(0);
+    expect(sl).toHaveBeenCalledWith(
+      expect.objectContaining({ command: 'query', query: expect.objectContaining({ limit: 2 }) }),
+      io.io,
+    );
+  });
+
   it('rejects conflicting sl query runtime install flags', async () => {
     const io = makeIo();
     const sl = vi.fn(async () => 0);
