@@ -448,6 +448,16 @@ def outermost_aggregates(tree: exp.Expression) -> list[exp.Expression]:
     return [node for node in nodes if _is_aggregate_call(node)]
 
 
+def _is_local_to_subquery(column: exp.Column) -> bool:
+    select = column.parent_select
+    while select:
+        relations = [select.args.get("from_"), *(select.args.get("joins") or [])]
+        if any(r and r.this.alias_or_name == column.table for r in relations):
+            return True
+        select = select.parent_select
+    return False
+
+
 def aggregate_key(node: exp.Expression, dialect: str) -> str:
     """Text that is equal for two ways to write the same aggregate call."""
     node = node.copy()
@@ -539,10 +549,12 @@ class ExpressionParser:
         return result
 
     def extract_source_refs(self, expr: str) -> set[str]:
-        """Quick extraction of source names from an expression."""
+        """The sources that an expression needs, without tables a subquery reads itself."""
         if not expr or not expr.strip():
             return set()
         tree = self._parse_as_select(expr)
         return {
-            _strip_quotes(col.table) for col in tree.find_all(exp.Column) if col.table
+            _strip_quotes(col.table)
+            for col in tree.find_all(exp.Column)
+            if col.table and not _is_local_to_subquery(col)
         }

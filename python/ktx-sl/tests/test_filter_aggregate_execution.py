@@ -170,3 +170,16 @@ def test_ratio_of_a_group_without_rows_does_not_divide_by_zero():
     }
     sql = make_engine(SOURCES).query(query).sql
     assert "NULLIF(COALESCE(merged_facts.ktx_filter, 0), 0)" in sql
+
+
+@pytest.mark.parametrize(
+    "filter_sql",
+    [
+        "sum(orders.amount) > (select max(tickets.id) * 400 from tickets)",
+        "sum(orders.amount) > (select max(t.id) * 400 from customers join tickets t)",
+        "orders.id in (select tickets.id from tickets where tickets.id < 3)",
+        "exists (select 1 from tickets t where t.id = orders.id and t.id < 3)",
+    ],
+)
+def test_tables_of_a_subquery_are_not_joined(run, filter_sql):
+    assert run(["orders.revenue"], filter_sql) == [{"plan": "Pro", "revenue": 1500}]
