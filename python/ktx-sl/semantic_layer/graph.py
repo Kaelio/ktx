@@ -112,7 +112,7 @@ class JoinGraph:
                     alias=join.alias,
                 )
                 self.adjacency.setdefault(target_name, [])
-                self.adjacency[source.name].append(fwd)
+                self._add_edge(fwd)
 
                 # Reverse edge: alias (or target) → source
                 rev = JoinEdge(
@@ -124,7 +124,36 @@ class JoinGraph:
                     relationship=RELATIONSHIP_INVERSE[join.relationship],
                     alias=join.alias,
                 )
-                self.adjacency[target_name].append(rev)
+                self._add_edge(rev)
+
+    def _add_edge(self, edge: JoinEdge) -> None:
+        """Record a join once, also when both of its sources declare it."""
+        edges = self.adjacency[edge.from_source]
+        if not any(
+            e.to_source == edge.to_source
+            and e.relationship == edge.relationship
+            and self._same_condition(e.on, edge.on)
+            for e in edges
+        ):
+            edges.append(edge)
+
+    def _same_condition(self, left: str, right: str) -> bool:
+        return self._condition_terms(left) == self._condition_terms(right)
+
+    def _condition_terms(self, on: str) -> frozenset[frozenset[str]]:
+        condition = sqlglot.parse_one(on, read=self.dialect)
+        terms = condition.flatten() if isinstance(condition, exp.And) else [condition]
+        return frozenset(
+            frozenset(
+                side.sql()
+                for side in (
+                    (term.this, term.expression)
+                    if isinstance(term, exp.EQ)
+                    else (term,)
+                )
+            )
+            for term in (t.unnest() for t in terms)
+        )
 
     def find_path(self, from_source: str, to_source: str) -> JoinPath | None:
         """Dijkstra shortest path between two sources.

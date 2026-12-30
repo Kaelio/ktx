@@ -144,7 +144,7 @@ const slQuerySchema = z.object({
     .default([])
     .describe('Dimensions to group by. Use {field, granularity?} entries.'),
   filters: z
-    .array(z.string().describe('Semantic-layer filter expression, e.g. "orders.status = paid".'))
+    .array(z.string().describe('Semantic-layer filter expression, e.g. "orders.status = \'paid\'". Quote text and date values.'))
     .default([])
     .describe('Semantic-layer filter expressions to apply.'),
   segments: z
@@ -483,9 +483,8 @@ function slQueryNotes(plan: Record<string, unknown> | undefined): string[] {
     const reason = (execution as Record<string, unknown>).reason;
     notes.push(typeof reason === 'string' ? reason : 'Compiled SQL only; no rows were executed.');
   }
-  if (plan.has_fan_out === true) {
-    const description = typeof plan.fan_out_description === 'string' ? plan.fan_out_description.trim() : '';
-    notes.push(description.length > 0 ? description : 'Fan-out detected: measure totals may be inflated by joins.');
+  if (plan.has_fan_out === true && typeof plan.fan_out_description === 'string') {
+    notes.push(plan.fan_out_description);
   }
   return notes;
 }

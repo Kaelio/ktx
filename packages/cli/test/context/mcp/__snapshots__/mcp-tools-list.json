@@ -398,7 +398,7 @@
           "type": "array",
           "items": {
             "type": "string",
-            "description": "Semantic-layer filter expression, e.g. \"orders.status = paid\"."
+            "description": "Semantic-layer filter expression, e.g. \"orders.status = 'paid'\". Quote text and date values."
           }
         },
         "segments": {

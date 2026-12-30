@@ -538,7 +538,7 @@ class TestPlannerEdgeCases:
             measures=["orders.nonexistent"],
             dimensions=["orders.status"],
         )
-        with pytest.raises(ValueError, match="not a pre-defined measure"):
+        with pytest.raises(ValueError, match=r"not a pre-defined measure .* \(revenue"):
             _planner.plan(query)
 
     def test_duplicate_dimension_names(self, _planner):

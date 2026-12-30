@@ -825,9 +825,11 @@ class QueryPlanner:
         if not parsed.is_aggregate and not tree.find(exp.Anonymous):
             if parsed.column_refs:
                 src = sorted(parsed.column_refs)[0].split(".", 1)[0]
+                measures = self.sources[src].measures if src in self.sources else []
+                listed = f" ({', '.join(m.name for m in measures)})" if measures else ""
                 raise ValueError(
-                    f"Measure '{expr}' is not a pre-defined measure on source '{src}' "
-                    f"and has no aggregate function. Use an aggregate like "
+                    f"Measure '{expr}' is not a pre-defined measure on source '{src}'"
+                    f"{listed} and has no aggregate function. Use an aggregate like "
                     f"sum({expr}), count({expr}), avg({expr}), etc."
                 )
             raise ValueError(f"Measure '{expr}' does not reference any source")
@@ -1325,7 +1327,8 @@ class QueryPlanner:
         return (
             True,
             measure_groups,
-            f"Chasm trap: {len(merged_groups)} independent measure sources ({', '.join(merged_groups.keys())})",
+            f"Measures of {', '.join(merged_groups)} were each totaled separately "
+            f"before joining, so joins repeat no rows in these totals.",
             locality_descs,
         )
 
