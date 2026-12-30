@@ -28,6 +28,7 @@ type MeasureDefinition =
       dependsOn?: string[];
       label?: string;
       description?: string;
+      filter?: string;
     };
 
 export interface ParsedMetricflowRelationship {
@@ -96,15 +97,15 @@ interface MetricFlowMeasure {
   };
 }
 
+type MetricFlowFilter = string | string[] | { where_filters: Array<{ where_sql_template: string }> };
+
 interface MetricFlowMetricInput {
   name: string;
   alias?: string;
   offset_window?: string;
   offset_to_grain?: string;
-  filter?: string | string[];
+  filter?: MetricFlowFilter;
 }
-
-type MetricFlowFilter = string | string[] | { where_filters: Array<{ where_sql_template: string }> };
 
 interface MetricFlowMetric {
   name: string;
@@ -112,7 +113,7 @@ interface MetricFlowMetric {
   description?: string;
   type: 'simple' | 'derived' | 'cumulative' | 'ratio' | 'conversion';
   type_params: {
-    measure?: string | { name: string; filter?: unknown; alias?: string };
+    measure?: string | { name: string; filter?: MetricFlowFilter; alias?: string };
     expr?: string;
     metrics?: MetricFlowMetricInput[];
     numerator?: MetricFlowMetricInput;
@@ -430,23 +431,37 @@ class MetricflowDeepParser {
     return [];
   }
 
+  /** Combine filters into one SQL predicate that requires all of them. */
+  private translateFilters(...filters: Array<MetricFlowFilter | undefined>): string | undefined {
+    const clauses = filters
+      .flatMap((filter) => this.normalizeFilter(filter))
+      .map((clause) => this.translateJinjaFilter(clause));
+    if (clauses.length < 2) {
+      return clauses[0];
+    }
+    return clauses.map((clause) => (/\bor\b/i.test(clause) ? `(${clause})` : clause)).join(' AND ');
+  }
+
+  /** The filter of a simple or cumulative metric: its own and the one on its measure input. */
+  private translateMeasureMetricFilter(metric: MetricFlowMetric): string | undefined {
+    const measure = metric.type_params.measure;
+    return this.translateFilters(typeof measure === 'object' ? measure.filter : undefined, metric.filter);
+  }
+
   /**
-   * For ratio metrics, build the referenced metrics list from numerator/denominator.
-   * For derived metrics, use type_params.metrics directly.
+   * The input metrics of a ratio (numerator and denominator) or derived metric.
+   * `role` identifies an input within its metric, which can use the same metric twice.
    */
-  private getReferencedMetrics(metric: MetricFlowMetric): MetricFlowMetricInput[] {
+  private getReferencedMetrics(metric: MetricFlowMetric): Array<MetricFlowMetricInput & { role: string }> {
     if (metric.type === 'derived') {
-      return metric.type_params.metrics ?? [];
+      return (metric.type_params.metrics ?? []).map((ref) => ({ ...ref, role: ref.alias ?? ref.name }));
     }
     if (metric.type === 'ratio') {
-      const refs: MetricFlowMetricInput[] = [];
-      if (metric.type_params.numerator) {
-        refs.push(metric.type_params.numerator);
-      }
-      if (metric.type_params.denominator) {
-        refs.push(metric.type_params.denominator);
-      }
-      return refs;
+      const { numerator, denominator } = metric.type_params;
+      return [
+        ...(numerator ? [{ ...numerator, role: 'numerator' }] : []),
+        ...(denominator ? [{ ...denominator, role: 'denominator' }] : []),
+      ];
     }
     return [];
   }
@@ -487,6 +502,34 @@ class MetricflowDeepParser {
     return metrics.filter((metric) => !reasons.has(metric.name));
   }
 
+  /**
+   * The measure that provides an input. An input with a filter needs a measure of its own:
+   * the metric that it filters keeps its value everywhere else.
+   */
+  private resolveInputMeasure(
+    metric: MetricFlowMetric,
+    ref: MetricFlowMetricInput & { role: string },
+    measureName: string,
+    model: ParsedSemanticModel,
+  ): string {
+    const filter = this.translateFilters(ref.filter);
+    if (!filter) {
+      return measureName;
+    }
+    // MetricFlow reserves double underscores, so no metric or measure can have this name.
+    const name = `${metric.name}__${ref.role}`;
+    model.measures.push({
+      type: 'derived',
+      name,
+      expr: measureName,
+      dependsOn: [measureName],
+      label: this.toTitleCase(name),
+      description: `${ref.name} as filtered in ${metric.name}`,
+      filter,
+    });
+    return name;
+  }
+
   private resolveMetrics(
     allMetrics: MetricFlowMetric[],
     measureToModel: Map<string, string>,
@@ -517,12 +560,7 @@ class MetricflowDeepParser {
       if (metric.type === 'simple') {
         const measureName = this.extractMeasureName(metric.type_params.measure);
         if (measureName) {
-          const filterClauses = this.normalizeFilter(metric.filter);
-          if (filterClauses.length > 0) {
-            metricToMeasureName.set(metric.name, metric.name);
-          } else {
-            metricToMeasureName.set(metric.name, measureName);
-          }
+          metricToMeasureName.set(metric.name, this.translateMeasureMetricFilter(metric) ? metric.name : measureName);
         }
       }
     }
@@ -549,11 +587,10 @@ class MetricflowDeepParser {
           continue;
         }
 
-        const filterClauses = this.normalizeFilter(metric.filter);
+        const filter = this.translateMeasureMetricFilter(metric);
 
-        if (filterClauses.length > 0 && baseMeasure.type === 'simple') {
+        if (filter && baseMeasure.type === 'simple') {
           // Filtered metric: create a NEW measure (copy of base with metric's identity + filter)
-          const translatedFilter = filterClauses.map((f) => this.translateJinjaFilter(f)).join(' AND ');
           const newMeasure: MeasureDefinition = {
             type: 'simple' as const,
             name: metric.name,
@@ -561,7 +598,7 @@ class MetricflowDeepParser {
             aggregation: baseMeasure.aggregation,
             label: metric.label ?? this.toTitleCase(metric.name),
             description: metric.description?.trim() || baseMeasure.description,
-            filter: translatedFilter,
+            filter,
           };
 
           if (metric.name === baseMeasure.name) {
@@ -604,24 +641,22 @@ class MetricflowDeepParser {
             continue;
           }
 
-          const dependsOn = referencedMetrics.map((ref) => metricToMeasureName.get(ref.name) ?? ref.name);
+          const dependsOn = referencedMetrics.map((ref) =>
+            this.resolveInputMeasure(metric, ref, metricToMeasureName.get(ref.name) ?? ref.name, model),
+          );
 
-          let expr = metric.type_params.expr ?? '';
-
-          // For ratio metrics without an explicit expr, generate "numerator / denominator"
+          let expr: string;
           if (metric.type === 'ratio' && !metric.type_params.expr) {
+            // For ratio metrics without an explicit expr, generate "numerator / denominator"
             const [numName, denName] = dependsOn;
             expr = numName && denName ? `${numName} / NULLIF(${denName}, 0)` : dependsOn.join(' / ');
+          } else {
+            // Replace metric names and aliases with measure names, all at once: a measure can
+            // have the name of another input.
+            const measureNames = new Map(referencedMetrics.map((ref, i) => [ref.alias ?? ref.name, dependsOn[i]]));
+            expr = (metric.type_params.expr ?? '').replace(/\w+/g, (word) => measureNames.get(word) ?? word);
           }
-
-          // Replace metric name aliases with actual measure names in expression
-          for (const ref of referencedMetrics) {
-            const actualName = metricToMeasureName.get(ref.name) ?? ref.name;
-            const aliasOrName = ref.alias ?? ref.name;
-            if (aliasOrName !== actualName) {
-              expr = expr.replace(new RegExp(`\\b${aliasOrName}\\b`, 'g'), actualName);
-            }
-          }
+          const filter = this.translateFilters(metric.filter);
 
           const derivedMeasure: MeasureDefinition = {
             type: 'derived' as const,
@@ -630,6 +665,7 @@ class MetricflowDeepParser {
             dependsOn,
             label: metric.label ?? this.toTitleCase(metric.name),
             description: metric.description?.trim() || undefined,
+            ...(filter ? { filter } : {}),
           };
 
           model.measures.push(derivedMeasure);
@@ -643,10 +679,6 @@ class MetricflowDeepParser {
             return { metricName: ownerModel ?? ref.name, alias: ref.alias };
           });
 
-          const filterClauses = this.normalizeFilter(metric.filter);
-          const filter =
-            filterClauses.length > 0 ? filterClauses.map((f) => this.translateJinjaFilter(f)).join(' AND ') : null;
-
           crossModelMetrics.push({
             name: metric.name,
             label: metric.label ?? null,
@@ -654,7 +686,7 @@ class MetricflowDeepParser {
             type: 'derived',
             expr: metric.type_params.expr ?? '',
             dependsOn,
-            filter,
+            filter: this.translateFilters(metric.filter) ?? null,
           });
         }
       }

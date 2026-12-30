@@ -57,6 +57,7 @@ export function mapSemanticModelToSource(model: ParsedSemanticModel, tableRef?: 
         name: m.name,
         expr: m.expr,
         ...(m.description ? { description: m.description } : {}),
+        ...(m.filter ? { filter: m.filter } : {}),
       };
     }),
     joins: [],
@@ -193,6 +194,7 @@ function buildMetricflowMeasures(model: ParsedSemanticModel): SemanticLayerSourc
       name: measure.name,
       expr: measure.expr,
       ...(measure.description ? { description: measure.description } : {}),
+      ...(measure.filter ? { filter: measure.filter } : {}),
     };
   });
 }

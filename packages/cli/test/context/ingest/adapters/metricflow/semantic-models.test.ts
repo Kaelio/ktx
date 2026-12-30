@@ -38,6 +38,7 @@ const ordersModel: ParsedSemanticModel = {
       name: 'average_revenue',
       expr: 'total_revenue / NULLIF(order_count, 0)',
       dependsOn: ['total_revenue', 'order_count'],
+      filter: "channel = 'web'",
     },
   ],
   entities: [],
@@ -68,6 +69,7 @@ describe('metricflow semantic model mapping', () => {
         {
           name: 'average_revenue',
           expr: 'total_revenue / NULLIF(order_count, 0)',
+          filter: "channel = 'web'",
         },
       ],
       joins: [],
@@ -232,6 +234,7 @@ describe('metricflow semantic model mapping', () => {
       joins: [{ to: 'customers', on: 'orders.customer_id = customers.id', relationship: 'many_to_one' }],
       descriptions: { dbt: 'dbt-described orders' },
     });
+    expect(overlay.measures?.map((measure) => measure.filter)).toEqual(["status = 'completed'", "channel = 'web'"]);
 
     const composed = composeOverlay(manifestSource, overlay);
     expect(composed.columns.map((column) => column.name)).toEqual(['id', 'customer_id']);
