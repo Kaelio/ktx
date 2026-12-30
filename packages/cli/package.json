@@ -73,7 +73,7 @@
     "handlebars": "^4.7.10",
     "ink": "^8.0.0",
     "lookml-parser": "10.0.0",
-    "minimatch": "^11.0.19",
+    "minimatch": "^11.0.25",
     "mongodb": "^7.10.1",
     "mssql": "^12.8.9",
     "mysql2": "^3.27.0",
