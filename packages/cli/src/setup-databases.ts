@@ -54,12 +54,10 @@ import { isDemoConnection } from './telemetry/demo-detect.js';
 import { emitTelemetryEvent } from './telemetry/index.js';
 import {
   createKtxSetupPromptAdapter,
-  createKtxSetupUiAdapter,
   type KtxSetupPromptOption,
 } from './setup-prompts.js';
 
 const HISTORIC_SQL_WORK_UNIT_MAX_CONCURRENCY = 6;
-const KTX_DEMO_START_URL = 'https://www.kaelio.com/start';
 const execFileAsync = promisify(execFileCallback);
 
 export type KtxSetupDatabaseDriver =
@@ -2150,11 +2148,6 @@ async function chooseDrivers(
     return 'missing-input';
   }
   const initialValues = unique(options?.initialDrivers ?? []);
-  createKtxSetupUiAdapter().note(
-    `Get demo credentials: ${KTX_DEMO_START_URL}`,
-    '🎁 Need a warehouse to play with?',
-    io,
-  );
   const choices = await prompts.multiselect({
     message: withMultiselectNavigation('Which databases should ktx connect to?'),
     options: [...DRIVER_OPTIONS],
