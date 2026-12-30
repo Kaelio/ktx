@@ -17,15 +17,13 @@ interface MeasureKtxUnmatchedJoinRowsInput {
   progress?: KtxProgressPort;
 }
 
-/** Counts the rows of one side of the join, and those that match a row on the other side. */
-function matchedRowsSql(
+/** Counts the rows of one side of the join that match a row on the other side. */
+export function matchedRowCountSql(
   dialect: KtxSqlDialect,
-  side: number,
   table: KtxRelationshipEndpoint,
   other: KtxRelationshipEndpoint,
-  keyFormat: JoinKeyFormat | undefined,
+  keyFormat?: JoinKeyFormat,
 ): string {
-  const tableSql = dialect.formatTableName(table.table);
   const otherSql = dialect.formatTableName(other.table);
   const keys = table.columns.map((column) => joinKeySql(`t.${dialect.quoteIdentifier(column)}`, keyFormat));
   const otherKeys = other.columns.map((column) => joinKeySql(dialect.quoteIdentifier(column), keyFormat));
@@ -37,10 +35,20 @@ function matchedRowsSql(
           `INNER JOIN (SELECT DISTINCT ${otherKeys.map((key, index) => `${key} AS k${index}`).join(', ')} FROM ${otherSql}) AS other_keys`,
           `ON ${keys.map((key, index) => `${key} = other_keys.k${index}`).join(' AND ')}`,
         ].join(' ');
+  return `SELECT COUNT(*) FROM ${dialect.formatTableName(table.table)} AS t ${matched}`;
+}
+
+function sideRowsSql(
+  dialect: KtxSqlDialect,
+  side: number,
+  table: KtxRelationshipEndpoint,
+  other: KtxRelationshipEndpoint,
+  keyFormat: JoinKeyFormat | undefined,
+): string {
   return [
     `SELECT ${side} AS side,`,
-    `(SELECT COUNT(*) FROM ${tableSql}) AS all_rows,`,
-    `(SELECT COUNT(*) FROM ${tableSql} AS t ${matched}) AS matched_rows`,
+    `(SELECT COUNT(*) FROM ${dialect.formatTableName(table.table)}) AS all_rows,`,
+    `(${matchedRowCountSql(dialect, table, other, keyFormat)}) AS matched_rows`,
   ].join(' ');
 }
 
@@ -56,8 +64,8 @@ async function measure(
 ): Promise<KtxEnrichedRelationship> {
   const { from, to, keyFormat } = relationship;
   const sql = [
-    matchedRowsSql(input.dialect, 0, from, to, keyFormat),
-    matchedRowsSql(input.dialect, 1, to, from, keyFormat),
+    sideRowsSql(input.dialect, 0, from, to, keyFormat),
+    sideRowsSql(input.dialect, 1, to, from, keyFormat),
   ].join(' UNION ALL ');
   const result = await input.executor.executeReadOnly({ connectionId: input.connectionId, sql, maxRows: 2 }, input.ctx);
   const shareOf = (side: number): number | null => {

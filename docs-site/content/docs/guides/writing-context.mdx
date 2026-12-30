@@ -261,6 +261,10 @@ Here 15% of the orders match no customer, because their `customer_id` is empty
 or isn't in `customers`. The number is as of the last scan that detected joins.
 **ktx** writes it to `_schema/` files; don't add it to your own joins.
 
+A few unmatched rows don't stop ingest from finding a join. When the column is
+named after the other table, such as `customer_id` and `customers`, up to 5% of
+the rows that have an ID may point to a missing one.
+
 ### Tables with the same name in two schemas
 
 A scanned table becomes a source with the table's name. When two schemas both
