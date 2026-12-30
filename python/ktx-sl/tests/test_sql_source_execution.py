@@ -79,3 +79,20 @@ def test_recursive_sql_source():
         select id, 1 as customer_id, id * 10 as amount from days
     """
     assert _run([_orders("plan", sql=sql)], {"measures": ["plan.revenue"]}) == [(100,)]
+
+
+def test_sql_sources_with_similar_names_are_kept_apart():
+    sources = [
+        CUSTOMERS,
+        _orders("big orders", sql="select * from orders where amount > 50"),
+        _orders("big_orders", sql="select * from orders where amount < 50"),
+    ]
+    for name, revenue in (("big orders", 200), ("big_orders", -2990)):
+        assert _run(sources, {"measures": [f"{name}.revenue"]}) == [(revenue,)]
+    joined = [
+        CUSTOMERS,
+        _orders("big orders", sql=sources[1]["sql"], joins=[_join("customers", "id")]),
+        _orders("big_orders", sql=sources[2]["sql"], joins=[_join("customers", "id")]),
+    ]
+    query = {"measures": ["big orders.revenue", "big_orders.revenue"]}
+    assert _run(joined, query) == [(200, -2990)]

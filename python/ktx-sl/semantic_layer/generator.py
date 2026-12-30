@@ -28,6 +28,7 @@ from semantic_layer.parser import (
     quote_reserved_identifiers,
     source_identifier,
     to_alias,
+    value_without_rows,
 )
 
 # DIALECT CONVENTION:
@@ -95,9 +96,10 @@ class SqlGenerator:
         return quote_name(name, self.dialect)
 
     def generate(self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]) -> str:
-        native_source_ctes = self._build_source_ctes(plan, sources)
+        cte_names = self._source_cte_names(sources)
+        native_source_ctes = self._build_source_ctes(plan, sources, cte_names)
         sources = {
-            name: src.model_copy(update={"sql": None, "table": self._cte_name(name)})
+            name: src.model_copy(update={"sql": None, "table": cte_names[name]})
             if src.is_sql_source
             else src
             for name, src in sources.items()
@@ -289,7 +291,9 @@ class SqlGenerator:
         # Fold the per-fact aggregates into one relation, two at a time
         dim_aliases = [dk["alias"] for dk in all_dim_keys]
         result_alias = cte_aliases[0]
-        result_measures = [self._quote(m.name) for m in plan.measure_groups[0].measures]
+        result_measures = self._values_without_rows(
+            plan.measure_groups[0], plan, sources
+        )
         merged = plan.measure_groups[1:]
         if plan.empty_groups:
             alias = self._unique_cte_alias("all_groups", assigned_aliases)
@@ -300,7 +304,7 @@ class SqlGenerator:
             cte_parts.append(f"{alias} AS (\n{cte_sql}\n)")
             merged = [*merged, plan.empty_groups]
         for alias, group in zip(cte_aliases[1:], merged):
-            group_measures = [self._quote(m.name) for m in group.measures]
+            group_measures = self._values_without_rows(group, plan, sources)
             merge_sql = self._build_merge_cte(
                 (result_alias, result_measures),
                 (alias, group_measures),
@@ -308,7 +312,7 @@ class SqlGenerator:
                 plan.include_empty,
             )
             result_alias = self._unique_cte_alias("merged_facts", assigned_aliases)
-            result_measures = result_measures + group_measures
+            result_measures = {**result_measures, **group_measures}
             cte_parts.append(f"{result_alias} AS (\n{merge_sql}\n)")
 
         if cte_parts:
@@ -403,25 +407,26 @@ class SqlGenerator:
 
     @staticmethod
     def _build_merge_cte(
-        left: tuple[str, list[str]],
-        right: tuple[str, list[str]],
+        left: tuple[str, dict[str, str]],
+        right: tuple[str, dict[str, str]],
         dim_aliases: list[str],
         include_empty: bool,
     ) -> str:
         """Combine two aggregates, each unique per dimension tuple, into one.
 
+        Each comes with its measures and their values in a group that it lacks.
         Window partitions match NULL dimension values, which join equality does
         not, and FIRST_VALUE accepts measure types that MAX rejects. Only two
         inputs are unioned because Postgres types a column that is NULL in the
         first two branches as text.
         """
-        measures = left[1] + right[1]
+        measures = {**left[1], **right[1]}
         branches = []
         for side, (alias, own_measures) in enumerate((left, right)):
             cols = [f"{alias}.{d}" for d in dim_aliases]
             cols += [
-                f"{alias}.{m}" if m in own_measures else f"NULL AS {m}"
-                for m in measures
+                f"{alias}.{m}" if m in own_measures else f"{missing} AS {m}"
+                for m, missing in measures.items()
             ]
             cols.append(f"{side} AS ktx_side")
             branches.append(f"      SELECT {', '.join(cols)} FROM {alias}")
@@ -472,21 +477,14 @@ class SqlGenerator:
         """Build SELECT columns for the final query over the combined aggregates."""
         cols = [f"{result_alias}.{alias} AS {alias}" for alias in dim_aliases]
 
-        fills_gaps = len(plan.measure_groups) > 1 or plan.empty_groups is not None
         measure_source_map: dict[str, str] = {}
         unknown_without_rows: set[str] = set()
-        counts: set[str] = set()
         filter_only = {m.name for m in plan.filter_measures}
         for group in plan.measure_groups:
             for m in group.measures:
                 if m.name in filter_only:
                     continue
-                ref = f"{result_alias}.{self._quote(m.name)}"
-                if self._is_count(m):
-                    counts.add(m.name)
-                if fills_gaps and m.name in counts:
-                    ref = f"COALESCE({ref}, 0) AS {self._quote(m.name)}"
-                cols.append(ref)
+                cols.append(f"{result_alias}.{self._quote(m.name)}")
                 measure_source_map[m.name] = group.source_name
                 if not self._is_zero_without_rows(m):
                     unknown_without_rows.add(m.name)
@@ -512,12 +510,9 @@ class SqlGenerator:
                 for dep_name in m.depends_on:
                     if dep_name in measure_source_map:
                         ref = f"{result_alias}.{self._quote(dep_name)}"
-                        if use_coalesce:
-                            if dep_name not in unknown_without_rows:
-                                ref = f"COALESCE({ref}, 0)"
-                        if dep_name in divisor_deps and (
-                            use_coalesce or dep_name in counts
-                        ):
+                        if use_coalesce and dep_name not in unknown_without_rows:
+                            ref = f"COALESCE({ref}, 0)"
+                        if dep_name in divisor_deps:
                             ref = f"NULLIF({ref}, 0)"
                         replacements[dep_name] = ref
                     elif dep_name in derived_inline_map:
@@ -532,11 +527,19 @@ class SqlGenerator:
 
         return cols, derived_inline_map
 
-    def _is_count(self, m: ResolvedMeasure) -> bool:
-        call = parse_predicate(m.expr, self.dialect)
-        return isinstance(call, (exp.Count, exp.CountIf, exp.ApproxDistinct)) or (
-            call.name.lower().startswith(("count", "uniq"))
-        )
+    def _values_without_rows(
+        self,
+        group: MeasureGroup,
+        plan: ResolvedPlan,
+        sources: dict[str, SourceDefinition],
+    ) -> dict[str, str]:
+        """What each measure is where no row is measured, such as 0 for a count."""
+        values = {}
+        for m in group.measures:
+            expr = self._build_measure_expr(m, plan, sources)
+            value = value_without_rows(parse_predicate(expr, self.dialect))
+            values[self._quote(m.name)] = value.sql(dialect=self.dialect)
+        return values
 
     def _is_zero_without_rows(self, m: ResolvedMeasure) -> bool:
         """Whether a group without rows means 0, as for a total but not an average."""
@@ -567,7 +570,10 @@ class SqlGenerator:
     # ── Shared helpers ─────────────────────────────────────────────────
 
     def _build_source_ctes(
-        self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]
+        self,
+        plan: ResolvedPlan,
+        sources: dict[str, SourceDefinition],
+        cte_names: dict[str, str],
     ) -> list[str]:
         """Build CTEs for SQL-based sources."""
 
@@ -587,7 +593,8 @@ class SqlGenerator:
             if self.dialect in _NO_NESTED_WITH:
                 inner_ctes, body = self._extract_inner_ctes(body)
                 renames = {
-                    inner: to_alias(f"{name}__{inner}") for inner, _ in inner_ctes
+                    inner: to_alias(f"{cte_names[name]}__{inner}")
+                    for inner, _ in inner_ctes
                 }
                 for old, new in renames.items():
                     inner_ctes = [
@@ -596,13 +603,17 @@ class SqlGenerator:
                     ]
                     body = self._rename_table_ref(body, old, new)
                 ctes += [_cte(renames[n], inner_body) for n, inner_body in inner_ctes]
-            ctes.append(_cte(self._cte_name(name), body))
+            ctes.append(_cte(cte_names[name], body))
         return ctes
 
-    @staticmethod
-    def _cte_name(source_name: str) -> str:
-        """The CTE of a `sql:` source, which must not hide a table of the same name."""
-        return to_alias(f"ktx_{source_name}")
+    def _source_cte_names(self, sources: dict[str, SourceDefinition]) -> dict[str, str]:
+        """The CTEs of `sql:` sources, which must not hide a table of the same name."""
+        taken: set[str] = set()
+        return {
+            name: self._unique_cte_alias(to_alias(f"ktx_{name.lower()}"), taken)
+            for name, src in sources.items()
+            if src.is_sql_source
+        }
 
     def _has_join(self, sql_text: str) -> bool:
         try:
@@ -1179,9 +1190,7 @@ class SqlGenerator:
             )
             # With several facts, NULL from a fact without the group should
             # be treated as 0 so that filters like "count(x) = 0" work.
-            if (fills_gaps and self._is_zero_without_rows(m)) or (
-                plan.empty_groups and self._is_count(m)
-            ):
+            if fills_gaps and self._is_zero_without_rows(m):
                 values[m.name] = exp.Coalesce(
                     this=values[m.name], expressions=[exp.Literal.number(0)]
                 )

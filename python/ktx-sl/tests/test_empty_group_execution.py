@@ -183,3 +183,42 @@ def test_orders_without_a_customer_are_an_empty_group(
     """)
     assert {row["segment"]: row[measure] for row in db.execute(sql)} == expected
     db.close()
+
+
+@pytest.mark.parametrize(
+    ("expr", "free"),
+    [
+        ("count(*) + 1", 1),
+        ("order_count + 1", 1),
+        ("coalesce(sum(amount), 0)", 0),
+        ("round(coalesce(sum(amount), 0) * 2, 1)", 0),
+        ("coalesce(max(status), 'none')", "none"),
+        ("case when count(*) = 0 then 'new' else 'active' end", "new"),
+        ("sum(amount) + count(*)", None),
+        ("100.0 * count(amount) / count(*)", None),
+        ("nullif(count(*), 0)", None),
+        ("case when count(*) > 1 then avg(amount) end", None),
+    ],
+)
+@pytest.mark.parametrize("dialect", ["sqlite", "postgres"])
+def test_measure_of_a_customer_without_orders(expr, free, dialect):
+    measures = [*ORDERS["measures"], {"name": "m", "expr": expr}]
+    engine = make_engine(
+        {"customers": CUSTOMERS, "orders": {**ORDERS, "measures": measures}},
+        dialect=dialect,
+    )
+    query = {"measures": ["orders.m"], "dimensions": ["customers.segment"]}
+    sql = engine.query(query).sql
+    if dialect == "postgres":
+        # Postgres can't type NULL * NULL, so an unknown value must be a plain NULL.
+        assert ("NULL AS m" in sql) == (free is None)
+        return
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        CREATE TABLE customers (id, segment);
+        INSERT INTO customers VALUES (1, 'Free');
+        CREATE TABLE orders (coupon, customer_id, amount, status, cancelled_at);
+    """)
+    assert [row["m"] for row in db.execute(sql)] == [free]
+    db.close()

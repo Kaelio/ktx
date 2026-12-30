@@ -448,6 +448,58 @@ def outermost_aggregates(tree: exp.Expression) -> list[exp.Expression]:
     return [node for node in nodes if _is_aggregate_call(node)]
 
 
+def value_without_rows(tree: exp.Expression) -> exp.Expression:
+    """What an aggregate expression returns for no rows, such as 0 + 1 for COUNT(*) + 1.
+
+    NULL is passed on here, because Postgres can't type NULL * NULL.
+    """
+    root = exp.Paren(this=tree.copy())
+    for call in outermost_aggregates(root):
+        function = call.this if isinstance(call, exp.Filter) else call
+        is_count = isinstance(function, (exp.Count, exp.CountIf, exp.ApproxDistinct))
+        if is_count or function.name.lower().startswith(("count", "uniq")):
+            call.replace(exp.Literal.number(0))
+        else:
+            call.replace(exp.Null())
+    for node in reversed(list(root.this.walk())):
+        if _is_null(node):
+            node.replace(exp.Null())
+    return exp.Null() if root.find(exp.Column) else root.this
+
+
+_PASSES_NULL_ON = (
+    exp.Abs,
+    exp.Add,
+    exp.Cast,
+    exp.Ceil,
+    exp.Div,
+    exp.Floor,
+    exp.Mod,
+    exp.Mul,
+    exp.Neg,
+    exp.Paren,
+    exp.Round,
+    exp.Sub,
+)
+
+
+def _is_null(node: exp.Expression) -> bool:
+    """Whether `node` is NULL, given that its operands are already simplified."""
+    if isinstance(node, exp.Case):
+        results = [branch.args["true"] for branch in node.args["ifs"]]
+        results.append(node.args.get("default") or exp.Null())
+        return all(isinstance(result, exp.Null) for result in results)
+    if isinstance(node, exp.Coalesce):
+        return all(isinstance(n, exp.Null) for n in (node.this, *node.expressions))
+    if isinstance(node, exp.Nullif):
+        return isinstance(node.this, exp.Null) or node.this == node.expression
+    if isinstance(node, exp.Div) and node.expression == exp.Literal.number(0):
+        return True
+    return isinstance(node, _PASSES_NULL_ON) and any(
+        isinstance(n, exp.Null) for n in (node.this, node.args.get("expression"))
+    )
+
+
 def _is_local_to_subquery(column: exp.Column) -> bool:
     select = column.parent_select
     while select:
