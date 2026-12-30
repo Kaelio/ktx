@@ -1084,7 +1084,7 @@ class TestBrainstormExamples:
 
     def test_single_source_fanout_to_product_category_is_rejected(self):
         engine = SemanticEngine(SOURCES_DIR, dialect="postgres")
-        with pytest.raises(ValueError, match="cannot safely reach 'products'"):
+        with pytest.raises(ValueError, match="can't be split by products.category"):
             engine.query(
                 {
                     "measures": ["churn_risk.avg_risk"],

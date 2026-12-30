@@ -72,7 +72,7 @@ const toolDescriptions = {
   sl_read_source:
     'Read a semantic-layer YAML source by connection id and source name. Example: sl_read_source({ connectionId: "warehouse", sourceName: "orders" }).',
   sl_query:
-    'Execute a semantic-layer query and return headers, rows, and total row count, plus correctness notes (e.g. compile-only or fan-out) when relevant. The generated SQL and full query plan are omitted by default; request them with include: ["sql"] and/or include: ["plan"]. Example: sl_query({ connectionId: "warehouse", measures: ["orders.order_count"], dimensions: [{ field: "orders.created_at", granularity: "month" }], include: ["sql"] }).',
+    'Execute a semantic-layer query and return headers, rows, and total row count, plus notes on how the totals were computed when relevant. Take the names of measures and columns from sl_read_source. The generated SQL and full query plan are omitted by default; request them with include: ["sql"] and/or include: ["plan"]. Example: sl_query({ connectionId: "warehouse", measures: ["your_source.your_measure"], dimensions: [{ field: "your_source.your_time_column", granularity: "month" }], include: ["sql"] }).',
   sql_execution:
     'Execute one parser-validated read-only SQL query against a configured ktx connection. Example: sql_execution({ connectionId: "warehouse", sql: "select count(*) from public.orders", maxRows: 100 }).',
   sql_dialect_notes:
@@ -108,15 +108,15 @@ const slReadSourceSchema = z.object({
 });
 
 const slQueryMeasureSchema = z.union([
-  z.string().describe('Semantic-layer measure key, e.g. "orders.order_count".'),
+  z.string().describe('Semantic-layer measure key, as "your_source.your_measure".'),
   z.object({
-    expr: z.string().min(1).describe('Ad hoc aggregate expression, e.g. "sum(orders.amount)".'),
+    expr: z.string().min(1).describe('Ad hoc aggregate expression, e.g. "sum(your_source.your_column)".'),
     name: z.string().min(1).describe('Alias for the ad hoc measure, e.g. "gross_revenue".'),
   }),
 ]);
 
 const slQueryDimensionSchema = z.object({
-    field: z.string().min(1).describe('Dimension to group by, e.g. "orders.created_at" or "orders.status".'),
+    field: z.string().min(1).describe('Dimension to group by, as "your_source.your_column".'),
     granularity: z
       .string()
       .min(1)
@@ -129,7 +129,7 @@ const slQueryOrderBySchema = z.object({
       .string()
       .min(1)
       .describe(
-        'Field/measure/dimension id to order by, e.g. "orders.created_at", a dimension key like "mart_nrr_quarterly.quarter_label", or a measure alias.',
+        'Field/measure/dimension id to order by, as "your_source.your_column", "your_source.your_measure", or a measure alias.',
       ),
     direction: z.enum(['asc', 'desc']).default('asc').describe('Sort direction for this field.'),
   });
@@ -144,7 +144,7 @@ const slQuerySchema = z.object({
     .default([])
     .describe('Dimensions to group by. Use {field, granularity?} entries.'),
   filters: z
-    .array(z.string().describe('Semantic-layer filter expression, e.g. "orders.status = paid".'))
+    .array(z.string().describe('Semantic-layer filter expression, e.g. "your_source.your_column = \'paid\'". Quote text and date values.'))
     .default([])
     .describe('Semantic-layer filter expressions to apply.'),
   segments: z
@@ -483,9 +483,8 @@ function slQueryNotes(plan: Record<string, unknown> | undefined): string[] {
     const reason = (execution as Record<string, unknown>).reason;
     notes.push(typeof reason === 'string' ? reason : 'Compiled SQL only; no rows were executed.');
   }
-  if (plan.has_fan_out === true) {
-    const description = typeof plan.fan_out_description === 'string' ? plan.fan_out_description.trim() : '';
-    notes.push(description.length > 0 ? description : 'Fan-out detected: measure totals may be inflated by joins.');
+  if (plan.has_fan_out === true && typeof plan.fan_out_description === 'string') {
+    notes.push(plan.fan_out_description);
   }
   return notes;
 }

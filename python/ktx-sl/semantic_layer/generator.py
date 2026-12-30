@@ -246,8 +246,10 @@ class SqlGenerator:
                 dim_sources = self._parser.extract_source_refs(dk["expr"])
                 source_names = [g.source_name for g in plan.measure_groups]
                 raise ValueError(
-                    f"Aggregate locality cannot safely reach '{', '.join(dim_sources)}' from "
-                    f"any measure source ({', '.join(source_names)}) without traversing one_to_many edges"
+                    f"Measures of {', '.join(source_names)} can't be split by "
+                    f"{dk['expr']}: '{', '.join(sorted(dim_sources))}' can have several "
+                    f"rows per measured row, which would count values more than once. "
+                    f"Use a measure defined on a source at that level of detail."
                 )
 
         # Shared dimensions: reachable from ALL CTEs (the merge key)
@@ -276,16 +278,18 @@ class SqlGenerator:
                         }
                         missing_from_other = non_shared - other_aliases
                         if missing_from_other:
+                            shared = self._sources_every_group_joins(plan, safe_adj)
+                            advice = (
+                                f"Group by columns of {' or '.join(shared)} instead, or query"
+                                if shared
+                                else "Query"
+                            )
                             raise ValueError(
-                                f"Asymmetric dimension grain in chasm trap: "
-                                f"'{group.source_name}' groups by {sorted(cte_dim_aliases)} "
-                                f"but '{other_group.source_name}' cannot reach "
-                                f"{sorted(missing_from_other)}. "
-                                f"Combining on shared dimensions ({sorted(shared_dim_aliases)}) "
-                                f"would fan out '{other_group.source_name}' measures across "
-                                f"the extra dimensions, producing incorrect results. "
-                                f"Remove the asymmetric dimensions or query each measure "
-                                f"source separately."
+                                f"Measures of '{other_group.source_name}' can't be split by "
+                                f"{', '.join(sorted(missing_from_other))}, which "
+                                f"'{group.source_name}' is grouped by, because no join "
+                                f"leads there without repeating rows. {advice} the "
+                                f"measures of each source separately."
                             )
 
         # Pre-aggregation CTEs for each measure group
@@ -1308,6 +1312,20 @@ class SqlGenerator:
             if divisor.find(exp.Column) and not isinstance(divisor, exp.Nullif):
                 zero = exp.Literal.number(0)
                 node.set("expression", exp.Nullif(this=divisor, expression=zero))
+
+    def _sources_every_group_joins(
+        self, plan: ResolvedPlan, safe_adj: dict[str, list[tuple[str, ResolvedJoin]]]
+    ) -> list[str]:
+        """Sources whose columns can split the measures of every group."""
+        return [
+            source
+            for source in sorted(plan.sources_used)
+            if all(
+                group.source_name == source
+                or self._find_join_path_steps(group.source_name, source, safe_adj)
+                for group in plan.measure_groups
+            )
+        ]
 
     def _build_group_join_steps(
         self,

@@ -328,7 +328,7 @@
   {
     "name": "sl_query",
     "title": "Semantic Layer Query",
-    "description": "Execute a semantic-layer query and return headers, rows, and total row count, plus correctness notes (e.g. compile-only or fan-out) when relevant. The generated SQL and full query plan are omitted by default; request them with include: [\"sql\"] and/or include: [\"plan\"]. Example: sl_query({ connectionId: \"warehouse\", measures: [\"orders.order_count\"], dimensions: [{ field: \"orders.created_at\", granularity: \"month\" }], include: [\"sql\"] }).",
+    "description": "Execute a semantic-layer query and return headers, rows, and total row count, plus notes on how the totals were computed when relevant. Take the names of measures and columns from sl_read_source. The generated SQL and full query plan are omitted by default; request them with include: [\"sql\"] and/or include: [\"plan\"]. Example: sl_query({ connectionId: \"warehouse\", measures: [\"your_source.your_measure\"], dimensions: [{ field: \"your_source.your_time_column\", granularity: \"month\" }], include: [\"sql\"] }).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -344,7 +344,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "description": "Semantic-layer measure key, e.g. \"orders.order_count\"."
+                "description": "Semantic-layer measure key, as \"your_source.your_measure\"."
               },
               {
                 "type": "object",
@@ -352,7 +352,7 @@
                   "expr": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Ad hoc aggregate expression, e.g. \"sum(orders.amount)\"."
+                    "description": "Ad hoc aggregate expression, e.g. \"sum(your_source.your_column)\"."
                   },
                   "name": {
                     "type": "string",
@@ -379,7 +379,7 @@
               "field": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Dimension to group by, e.g. \"orders.created_at\" or \"orders.status\"."
+                "description": "Dimension to group by, as \"your_source.your_column\"."
               },
               "granularity": {
                 "description": "Time grain for time dimensions: day, week, month, quarter, or year.",
@@ -398,7 +398,7 @@
           "type": "array",
           "items": {
             "type": "string",
-            "description": "Semantic-layer filter expression, e.g. \"orders.status = paid\"."
+            "description": "Semantic-layer filter expression, e.g. \"your_source.your_column = 'paid'\". Quote text and date values."
           }
         },
         "segments": {
@@ -420,7 +420,7 @@
               "field": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Field/measure/dimension id to order by, e.g. \"orders.created_at\", a dimension key like \"mart_nrr_quarterly.quarter_label\", or a measure alias."
+                "description": "Field/measure/dimension id to order by, as \"your_source.your_column\", \"your_source.your_measure\", or a measure alias."
               },
               "direction": {
                 "default": "asc",

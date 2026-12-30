@@ -611,7 +611,7 @@ class TestFactSideDimensionsInChasm:
             dimensions=["fact_a.category"],
         )
         plan = planner.plan(query)
-        with pytest.raises(ValueError, match="Asymmetric dimension grain"):
+        with pytest.raises(ValueError, match="Group by columns of hub instead"):
             gen.generate(plan, sources)
 
     def test_shared_and_local_dims_in_chasm_raises_error(self):
@@ -664,7 +664,7 @@ class TestFactSideDimensionsInChasm:
             dimensions=["hub.segment", "fact_a.category"],
         )
         plan = planner.plan(query)
-        with pytest.raises(ValueError, match="Asymmetric dimension grain"):
+        with pytest.raises(ValueError, match="Group by columns of hub instead"):
             gen.generate(plan, sources)
 
 

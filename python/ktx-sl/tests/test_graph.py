@@ -545,6 +545,32 @@ class TestAmbiguousPathDetection:
         assert path is not None
         assert path.is_ambiguous is True
 
+    def test_join_declared_by_both_sources_is_one_path(self):
+        """Database scans write every join on both of its tables."""
+        sources = self._diamond_sources()
+        del sources["a"].joins[1:]
+        sources["b"].joins.append(
+            JoinDeclaration(to="a", on="id = a.b_id", relationship="one_to_many")
+        )
+        g = JoinGraph(sources)
+        g.build()
+        for start, end in (("a", "d"), ("d", "a"), ("b", "a")):
+            path = g.find_path(start, end)
+            assert path is not None
+            assert path.is_ambiguous is False
+
+    def test_two_joins_on_different_keys_stay_ambiguous(self):
+        sources = self._diamond_sources()
+        sources["a"].joins = [
+            JoinDeclaration(to="b", on="b_id = b.id", relationship="many_to_one"),
+            JoinDeclaration(to="b", on="c_id = b.id", relationship="many_to_one"),
+        ]
+        g = JoinGraph(sources)
+        g.build()
+        path = g.find_path("a", "b")
+        assert path is not None
+        assert path.is_ambiguous is True
+
     def test_linear_graph_not_ambiguous(self):
         """A → B → C: single path, no ambiguity."""
         sources = {
