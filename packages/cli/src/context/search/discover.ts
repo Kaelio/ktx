@@ -1,14 +1,17 @@
 import type { KtxEmbeddingPort } from '../../context/core/embedding.js';
+import { buildTableRef } from '../../context/ingest/adapters/live-database/manifest.js';
 import type { KtxLocalProject } from '../../context/project/project.js';
-import type { KtxScanReport, KtxSchemaColumn, KtxSchemaTable, KtxTableRef } from '../../context/scan/types.js';
+import type { KtxScanReport, KtxSchemaTable, KtxTableRef } from '../../context/scan/types.js';
 import { DEFAULT_PRIORITY, resolveDescription } from '../../context/sl/descriptions.js';
 import { loadLocalSlSourceRecords } from '../../context/sl/local-sl.js';
+import { manifestColumnRenames } from '../../context/sl/semantic-layer.service.js';
+import { loadTableDescriptions, type TableDescriptions } from '../../context/sl/table-descriptions.js';
 import { readLocalKnowledgePage, searchLocalKnowledgePages } from '../wiki/local-knowledge.js';
 import { HybridSearchCore } from '../../context/search/hybrid-search-core.js';
 import type { FusedSearchCandidate, SearchCandidateGenerator } from '../../context/search/types.js';
 
 type KtxDiscoverDataKind = 'wiki' | 'sl_source' | 'sl_measure' | 'sl_dimension' | 'table' | 'column';
-type KtxDiscoverDataMatchedOn = 'name' | 'display' | 'description' | 'comment' | 'expr' | 'sample_value' | 'body';
+type KtxDiscoverDataMatchedOn = 'name' | 'display' | 'description' | 'comment' | 'expr' | 'body';
 
 export interface KtxDiscoverDataInput {
   query: string;
@@ -37,19 +40,17 @@ export interface KtxDiscoverDataServiceOptions {
 }
 
 interface CandidateRecord {
+  /** Set when the ref stands for a scanned table or column; equal across the semantic layer and the raw schema. */
+  physicalKey?: string;
   ref: Omit<KtxDiscoverDataRef, 'score'>;
   rankScore: number;
 }
 
-type RawTable = KtxSchemaTable & {
-  descriptions?: Record<string, string>;
-  columns: Array<KtxSchemaColumn & { descriptions?: Record<string, string>; sampleValues?: unknown[] }>;
-};
-
 interface LatestScan {
   report: KtxScanReport;
   rawSourcesDir: string;
-  tables: RawTable[];
+  tables: KtxSchemaTable[];
+  descriptions: TableDescriptions;
 }
 
 const ALL_KINDS: KtxDiscoverDataKind[] = ['wiki', 'sl_source', 'sl_measure', 'sl_dimension', 'table', 'column'];
@@ -123,6 +124,14 @@ function tableRef(table: KtxSchemaTable): KtxTableRef {
   return { catalog: table.catalog, db: table.db, name: table.name };
 }
 
+function physicalKey(connectionId: string, table: string, column?: string): string {
+  return JSON.stringify([connectionId, table, column ?? null]);
+}
+
+function withoutQuotes(table: string): string {
+  return table.replace(/(^|\.)["`[](.+?)["`\]](?=\.|$)/g, '$1$2');
+}
+
 async function readJson<T>(project: KtxLocalProject, path: string): Promise<T> {
   return JSON.parse((await project.fileStore.readFile(path)).content) as T;
 }
@@ -146,11 +155,11 @@ async function latestScan(project: KtxLocalProject, connectionId: string): Promi
   const report = await readJson<KtxScanReport>(project, reportPath);
   const rawSourcesDir = report.artifactPaths.rawSourcesDir ?? reportPath.slice(0, -'/scan-report.json'.length);
   const listedTables = await project.fileStore.listFiles(`${rawSourcesDir}/tables`);
-  const tables: RawTable[] = [];
+  const tables: KtxSchemaTable[] = [];
   for (const path of listedTables.files.filter((file) => file.endsWith('.json')).sort()) {
-    tables.push(await readJson<RawTable>(project, path));
+    tables.push(await readJson<KtxSchemaTable>(project, path));
   }
-  return { report, rawSourcesDir, tables };
+  return { report, rawSourcesDir, tables, descriptions: await loadTableDescriptions(project.fileStore, connectionId) };
 }
 
 function configuredConnectionIds(project: KtxLocalProject, connectionId?: string): string[] {
@@ -207,6 +216,7 @@ async function slCandidates(
     const sources = await loadLocalSlSourceRecords(project, { connectionId });
     for (const sourceRecord of sources) {
       const source = sourceRecord.source;
+      const table = source.table && withoutQuotes(source.table);
       if (hasKind(kinds, 'sl_source')) {
         const description = resolveDescription(source.descriptions, { priority: DEFAULT_PRIORITY });
         const matched = bestField(
@@ -220,6 +230,7 @@ async function slCandidates(
         if (matched) {
           records.push({
             rankScore: matched.score,
+            ...(table ? { physicalKey: physicalKey(connectionId, table) } : {}),
             ref: {
               kind: 'sl_source',
               id: source.name,
@@ -283,6 +294,7 @@ async function slCandidates(
           if (matched) {
             records.push({
               rankScore: matched.score,
+              ...(table ? { physicalKey: physicalKey(connectionId, table, column.name) } : {}),
               ref: {
                 kind: 'sl_dimension',
                 id: `${source.name}.${column.name}`,
@@ -315,7 +327,7 @@ async function rawCandidates(
     for (const table of scan.tables) {
       const ref = tableRef(table);
       const display = displayForTable(ref);
-      const tableDescription = resolveDescription(table.descriptions, { priority: DEFAULT_PRIORITY }) ?? table.comment;
+      const tableDescription = scan.descriptions.table(ref);
       if (hasKind(kinds, 'table')) {
         const matched = bestField(
           [
@@ -329,12 +341,13 @@ async function rawCandidates(
         if (matched) {
           records.push({
             rankScore: matched.score,
+            physicalKey: physicalKey(connectionId, buildTableRef(ref.name, ref.catalog, ref.db)),
             ref: {
               kind: 'table',
               id: display,
               connectionId,
               tableRef: ref,
-              summary: tableDescription,
+              summary: tableDescription ?? table.comment,
               snippet:
                 matched.matchedOn === 'description' || matched.matchedOn === 'comment'
                   ? snippetAround(matched.text, terms)
@@ -346,35 +359,33 @@ async function rawCandidates(
       }
 
       if (hasKind(kinds, 'column')) {
+        const aliases = manifestColumnRenames(table.columns.map((column) => column.name));
         for (const column of table.columns) {
-          const columnDescription = resolveDescription(column.descriptions, { priority: DEFAULT_PRIORITY }) ?? column.comment;
-          const samples = (column.sampleValues ?? []).map((value) => String(value)).slice(0, 5);
+          const columnDescription = scan.descriptions.column(ref, column.name);
           const matched = bestField(
             [
               { matchedOn: 'name', text: column.name, weight: 1.2 },
               { matchedOn: 'display', text: `${display}.${column.name}`, weight: 1.1 },
               { matchedOn: 'description', text: columnDescription, weight: 1 },
               { matchedOn: 'comment', text: column.comment, weight: 1 },
-              { matchedOn: 'sample_value', text: samples.join(' '), weight: 1.3 },
             ],
             terms,
           );
           if (matched) {
             records.push({
               rankScore: matched.score,
+              physicalKey: physicalKey(connectionId, buildTableRef(ref.name, ref.catalog, ref.db), aliases.get(column.name) ?? column.name),
               ref: {
                 kind: 'column',
                 id: `${display}.${column.name}`,
                 connectionId,
                 tableRef: ref,
                 columnName: column.name,
-                summary: columnDescription,
+                summary: columnDescription ?? column.comment,
                 snippet:
-                  matched.matchedOn === 'sample_value'
-                    ? cap200(`${column.nativeType} - samples: ${samples.join(', ')}`)
-                    : matched.matchedOn === 'description' || matched.matchedOn === 'comment'
-                      ? snippetAround(matched.text, terms)
-                      : cap200(column.nativeType),
+                  matched.matchedOn === 'description' || matched.matchedOn === 'comment'
+                    ? snippetAround(matched.text, terms)
+                    : cap200(column.nativeType),
                 matchedOn: matched.matchedOn,
               },
             });
@@ -386,21 +397,18 @@ async function rawCandidates(
   return records.sort((left, right) => right.rankScore - left.rankScore || left.ref.id.localeCompare(right.ref.id));
 }
 
-function generator(
-  name: string,
-  candidates: CandidateRecord[],
-  refsByKey: Map<string, Omit<KtxDiscoverDataRef, 'score'>>,
-): SearchCandidateGenerator {
-  candidates.forEach((candidate) =>
-    refsByKey.set(`${candidate.ref.kind}:${candidate.ref.connectionId ?? ''}:${candidate.ref.id}`, candidate.ref),
-  );
+function candidateId({ ref }: CandidateRecord): string {
+  return `${ref.kind}:${ref.connectionId ?? ''}:${ref.id}`;
+}
+
+function generator(lane: string, candidates: CandidateRecord[]): SearchCandidateGenerator {
   return {
-    lane: name,
+    lane,
     weight: 1,
     async generate() {
       return {
         candidates: candidates.map((candidate, index) => ({
-          id: `${candidate.ref.kind}:${candidate.ref.connectionId ?? ''}:${candidate.ref.id}`,
+          id: candidateId(candidate),
           rank: index + 1,
           rawScore: candidate.rankScore,
         })),
@@ -409,24 +417,46 @@ function generator(
   };
 }
 
+/**
+ * Lists each table and column once: where the semantic layer covers a raw hit,
+ * its ref takes the better of the two positions and carries the physical name.
+ */
 function hydrate(
   fused: FusedSearchCandidate[],
-  refsByKey: Map<string, Omit<KtxDiscoverDataRef, 'score'>>,
+  semanticLayer: CandidateRecord[],
+  rawSchema: CandidateRecord[],
+  others: CandidateRecord[],
 ): KtxDiscoverDataRef[] {
+  const byId = new Map([...others, ...semanticLayer, ...rawSchema].map((record) => [candidateId(record), record]));
+  const rawByKey = new Map(rawSchema.map((record) => [record.physicalKey, record]));
+  const coveredBy = new Map<CandidateRecord, CandidateRecord>();
+  for (const record of semanticLayer) {
+    const raw = record.physicalKey === undefined ? undefined : rawByKey.get(record.physicalKey);
+    if (raw && !coveredBy.has(raw)) {
+      coveredBy.set(raw, record);
+    }
+  }
+
   const maxScore = Math.max(...fused.map((candidate) => candidate.score), 0);
-  return fused
-    .map((candidate) => {
-      const ref = refsByKey.get(candidate.id);
-      if (!ref) {
-        return null;
-      }
-      return {
-        ...ref,
-        // 3 decimals is plenty for a relative-rank hint; 6 just spent bytes on noise.
-        score: maxScore > 0 ? Number((candidate.score / maxScore).toFixed(3)) : 0,
-      };
-    })
-    .filter((result): result is KtxDiscoverDataRef => result !== null);
+  const listed = new Set<CandidateRecord>();
+  const refs: KtxDiscoverDataRef[] = [];
+  for (const candidate of fused) {
+    const hit = byId.get(candidate.id);
+    const record = hit && (coveredBy.get(hit) ?? hit);
+    if (!record || listed.has(record)) {
+      continue;
+    }
+    listed.add(record);
+    const raw = record.physicalKey === undefined ? undefined : rawByKey.get(record.physicalKey);
+    refs.push({
+      ...record.ref,
+      ...(raw?.ref.tableRef ? { tableRef: raw.ref.tableRef } : {}),
+      ...(raw?.ref.columnName ? { columnName: raw.ref.columnName } : {}),
+      // 3 decimals is plenty for a relative-rank hint; 6 just spent bytes on noise.
+      score: maxScore > 0 ? Number((candidate.score / maxScore).toFixed(3)) : 0,
+    });
+  }
+  return refs;
 }
 
 export function createKtxDiscoverDataService(
@@ -442,29 +472,25 @@ export function createKtxDiscoverDataService(
       }
       const kinds = new Set(input.kinds ?? ALL_KINDS);
       const terms = queryTerms(query);
-      const refsByKey = new Map<string, Omit<KtxDiscoverDataRef, 'score'>>();
-      const generators: SearchCandidateGenerator[] = [];
-
-      if (hasKind(kinds, 'wiki')) {
-        generators.push(generator('wiki', await wikiCandidates(project, { ...input, limit }, options, terms), refsByKey));
-      }
-      if (hasKind(kinds, 'sl_source') || hasKind(kinds, 'sl_measure') || hasKind(kinds, 'sl_dimension')) {
-        generators.push(generator('semantic_layer', await slCandidates(project, { ...input, limit }, kinds, terms), refsByKey));
-      }
-      if (hasKind(kinds, 'table') || hasKind(kinds, 'column')) {
-        generators.push(generator('raw_schema', await rawCandidates(project, { ...input, limit }, kinds, terms), refsByKey));
-      }
-      if (generators.length === 0) {
-        return [];
-      }
+      const wiki = hasKind(kinds, 'wiki') ? await wikiCandidates(project, { ...input, limit }, options, terms) : [];
+      const semanticLayer =
+        hasKind(kinds, 'sl_source') || hasKind(kinds, 'sl_measure') || hasKind(kinds, 'sl_dimension')
+          ? await slCandidates(project, input, kinds, terms)
+          : [];
+      const rawSchema =
+        hasKind(kinds, 'table') || hasKind(kinds, 'column') ? await rawCandidates(project, input, kinds, terms) : [];
 
       const result = await new HybridSearchCore().search({
         queryText: query,
-        limit,
-        generators,
+        limit: wiki.length + semanticLayer.length + rawSchema.length,
+        generators: [
+          generator('wiki', wiki),
+          generator('semantic_layer', semanticLayer),
+          generator('raw_schema', rawSchema),
+        ],
         laneWeights: { wiki: 1, semantic_layer: 1, raw_schema: 1 },
       });
-      return hydrate(result.results, refsByKey);
+      return hydrate(result.results, semanticLayer, rawSchema, wiki).slice(0, limit);
     },
   };
 }

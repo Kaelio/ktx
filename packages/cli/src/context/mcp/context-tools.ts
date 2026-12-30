@@ -66,7 +66,7 @@ const toolDescriptions = {
     'Search only the wiki pages of a ktx project for reusable business context. Many projects have few or no wiki pages; tables, columns, and semantic-layer sources are found with discover_data, which also covers the wiki. Pass connectionId to scope results to one warehouse (unscoped pages plus pages tagged with that connection) when a concept name collides across databases. Example: wiki_search({ query: "revenue recognition", connectionId: "warehouse", limit: 5 }).',
   wiki_read: 'Read a ktx wiki page by key returned from wiki_search. Example: wiki_read({ key: "global/revenue" }).',
   entity_details:
-    'Read table and column metadata from the latest live-database scan snapshot. Example: entity_details({ connectionId: "warehouse", entities: [{ table: { catalog: null, db: "public", name: "orders" }, columns: ["id"] }] }).',
+    'Read table and column metadata from the latest live-database scan snapshot: types, keys, the database\'s own comment, and the ktx description. Example: entity_details({ connectionId: "warehouse", entities: [{ table: { catalog: null, db: "public", name: "orders" }, columns: ["id"] }] }).',
   dictionary_search:
     'Search warehouse column values to find which columns hold a business value. Covers text columns with up to 200 distinct values as of the last scan; ID, date, contact, and free-text columns are left out. When fullyListedColumns equals profiledColumns, a miss means that none of the covered columns holds the value. Example: dictionary_search({ values: ["Acme Corp"], connectionId: "warehouse" }).',
   sl_read_source:
@@ -324,6 +324,7 @@ const entityDetailsColumnOutputSchema = z.object({
   nullable: z.boolean(),
   primaryKey: z.boolean(),
   comment: z.string().nullable(),
+  description: z.string().nullable(),
 });
 
 const entityDetailsForeignKeyOutputSchema = z.object({
@@ -345,6 +346,7 @@ const entityDetailsOutputSchema = z.object({
         display: z.string(),
         kind: z.enum(['table', 'view', 'external', 'event_stream']),
         comment: z.string().nullable(),
+        description: z.string().nullable(),
         estimatedRows: z.number().nullable(),
         columns: z.array(entityDetailsColumnOutputSchema),
         foreignKeys: z.array(entityDetailsForeignKeyOutputSchema),
@@ -411,7 +413,7 @@ const discoverDataOutputSchema = z.object({
       score: z.number(),
       summary: z.string().nullable(),
       snippet: z.string().nullable(),
-      matchedOn: z.enum(['name', 'display', 'description', 'comment', 'expr', 'sample_value', 'body']),
+      matchedOn: z.enum(['name', 'display', 'description', 'comment', 'expr', 'body']),
       connectionId: z.string().optional(),
       tableRef: tableRefSchema.optional(),
       columnName: z.string().optional(),

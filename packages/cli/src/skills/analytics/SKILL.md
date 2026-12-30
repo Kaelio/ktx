@@ -252,7 +252,7 @@ GROUP BY r.region_id, r.region_name;
 
 **Workflow:**
 1. `discover_data({ query: "events table" })` returns a `table` ref.
-2. `entity_details({ connectionId: "warehouse", entities: [{ table: "analytics.events" }] })` returns columns, types, and foreign keys.
+2. `entity_details({ connectionId: "warehouse", entities: [{ table: "analytics.events" }] })` returns columns, types, descriptions, and foreign keys.
 3. Answer directly. No query is needed.
 
 ---
