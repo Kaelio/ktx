@@ -1,6 +1,8 @@
 import type { KtxEmbeddingPort } from '../../context/core/embedding.js';
 import { buildTableRef } from '../../context/ingest/adapters/live-database/manifest.js';
 import type { KtxLocalProject } from '../../context/project/project.js';
+import { scannedColumnSimilarities } from '../../context/scan/column-similarity.js';
+import { columnId } from '../../context/scan/local-enrichment.js';
 import type { KtxScanReport, KtxSchemaTable, KtxTableRef } from '../../context/scan/types.js';
 import { DEFAULT_PRIORITY, resolveDescription } from '../../context/sl/descriptions.js';
 import { loadLocalSlSourceRecords, localSlSourceSimilarities } from '../../context/sl/local-sl.js';
@@ -57,8 +59,10 @@ interface Item {
   /** Set when the item stands for a scanned table or column; equal across the semantic layer and the raw schema. */
   physicalKey?: string;
   fields: TextField[];
-  /** Embedding similarity to the query: the page's own, or that of the source a table, column or measure belongs to. */
+  /** Embedding similarity to the query. A table, a measure or a column without its own takes that of its source. */
   similarity?: number;
+  /** The similarity is the item's own, so it can bring the item in without a word in common. */
+  ownSimilarity?: boolean;
   physical?: Pick<KtxDiscoverDataRef, 'tableRef' | 'columnName'>;
   ref(match: FieldMatch): Omit<KtxDiscoverDataRef, 'score' | 'kind' | 'matchedOn'>;
 }
@@ -67,13 +71,18 @@ interface LatestScan {
   report: KtxScanReport;
   rawSourcesDir: string;
   tables: KtxSchemaTable[];
+  /** Path of the scan's column embeddings, when it has any. */
+  embeddingsPath: string | null;
   descriptions: TableDescriptions;
 }
 
 const PROSE: ReadonlySet<KtxDiscoverDataMatchedOn> = new Set(['description', 'comment', 'expr', 'body']);
 
-// A page has far more text for a question to match than a table or column has.
-const PAGE_WEIGHT = 0.8;
+// A page has far more words for a question to match than a table or column has.
+const PAGE_WORDS_WEIGHT = 0.8;
+
+// Questions often use other words than the schema does, so meaning counts twice as much as shared words.
+const SIMILARITY_WEIGHT = 2 / 3;
 
 const ALL_KINDS: KtxDiscoverDataKind[] = ['wiki', 'sl_source', 'sl_measure', 'sl_dimension', 'table', 'column'];
 
@@ -205,6 +214,11 @@ function bestField(fields: readonly TextField[], terms: readonly string[]): Fiel
   return scored[0] ?? null;
 }
 
+function proseField(fields: readonly TextField[]): FieldMatch {
+  const { matchedOn, text } = fields.find((field) => field.text && PROSE.has(field.matchedOn)) ?? fields[0]!;
+  return { matchedOn, text: text ?? null };
+}
+
 function displayForTable(table: KtxTableRef): string {
   return [table.catalog, table.db, table.name].filter((part): part is string => Boolean(part)).join('.');
 }
@@ -248,7 +262,14 @@ async function latestScan(project: KtxLocalProject, connectionId: string): Promi
   for (const path of listedTables.files.filter((file) => file.endsWith('.json')).sort()) {
     tables.push(await readJson<KtxSchemaTable>(project, path));
   }
-  return { report, rawSourcesDir, tables, descriptions: await loadTableDescriptions(project.fileStore, connectionId) };
+  const embeddingsPath = `${rawSourcesDir}/enrichment/embeddings.json`;
+  return {
+    report,
+    rawSourcesDir,
+    tables,
+    embeddingsPath: files.includes(embeddingsPath) ? embeddingsPath : null,
+    descriptions: await loadTableDescriptions(project.fileStore, connectionId),
+  };
 }
 
 /** Pages and sources are compared with the same query, so the provider embeds it once. */
@@ -287,6 +308,7 @@ async function wikiItems(
       kind: 'wiki',
       names: title ? [result.key, title] : [result.key],
       similarity: result.similarity,
+      ownSimilarity: true,
       fields: [
         { matchedOn: 'name', text: result.key, weight: 1.1 },
         { matchedOn: 'name', text: title, weight: 1.1 },
@@ -408,6 +430,7 @@ async function slItems(
 async function rawItems(
   project: KtxLocalProject,
   input: KtxDiscoverDataInput,
+  options: KtxDiscoverDataServiceOptions,
   kinds: ReadonlySet<KtxDiscoverDataKind>,
   terms: readonly string[],
 ): Promise<Item[]> {
@@ -421,6 +444,18 @@ async function rawItems(
     if (!scan) {
       continue;
     }
+    const queryEmbedding =
+      scan.embeddingsPath && hasKind(kinds, 'column')
+        ? await options.embeddingService?.computeEmbedding(input.query).catch(() => null)
+        : null;
+    const similarities = queryEmbedding
+      ? await scannedColumnSimilarities(project, {
+          connectionId,
+          runId: scan.report.runId,
+          artifactPath: scan.embeddingsPath!,
+          queryEmbedding,
+        })
+      : null;
     for (const table of scan.tables) {
       const ref = tableRef(table);
       const display = displayForTable(ref);
@@ -450,10 +485,13 @@ async function rawItems(
         const aliases = manifestColumnRenames(table.columns.map((column) => column.name));
         for (const column of table.columns) {
           const description = scan.descriptions.column(ref, column.name);
+          const similarity = similarities?.get(columnId(table, column));
           items.push({
             kind: 'column',
             names: [`${table.name}.${column.name}`, `${display}.${column.name}`],
             bareName: column.name,
+            similarity,
+            ownSimilarity: similarity !== undefined && similarity > 0,
             physicalKey: physicalKey(
               connectionId,
               buildTableRef(ref.name, ref.catalog, ref.db),
@@ -494,6 +532,8 @@ function mergePhysical(semanticLayer: readonly Item[], rawSchema: readonly Item[
       ...item,
       names: [...item.names, ...raw.names],
       fields: [...item.fields, ...raw.fields],
+      similarity: raw.similarity ?? item.similarity,
+      ownSimilarity: raw.ownSimilarity,
       physical: raw.physical,
     };
   });
@@ -533,17 +573,19 @@ function rankItems(query: string, terms: readonly string[], items: readonly Item
 
   const ranked = items
     .flatMap((item): RankedRef[] => {
-      // Similar meaning alone brings in pages; every column of a similar table would crowd out the rest.
-      const match = bestField(item.fields, terms) ?? (item.kind === 'wiki' ? { matchedOn: 'body' as const, text: null } : null);
+      // Without a word in common, only an item's own similarity counts: its table's would bring in every column.
+      const match = bestField(item.fields, terms) ?? (item.ownSimilarity ? proseField(item.fields) : null);
       if (!match) {
         return [];
       }
-      const words = (relevance.get(item) ?? 0) / topRelevance;
+      const words = ((relevance.get(item) ?? 0) / topRelevance) * (item.kind === 'wiki' ? PAGE_WORDS_WEIGHT : 1);
       const relevant =
-        item.similarity === undefined ? words : (words + Math.max(0, item.similarity) / topSimilarity) / 2;
+        item.similarity === undefined
+          ? words
+          : words * (1 - SIMILARITY_WEIGHT) + (Math.max(0, item.similarity) / topSimilarity) * SIMILARITY_WEIGHT;
       const share = shares.get(item) ?? 0;
       // A name that makes up half the query goes first; one mentioned in a longer question only settles ties.
-      const score = share >= 0.5 ? 1 + share : relevant * (item.kind === 'wiki' ? PAGE_WEIGHT : 1);
+      const score = share >= 0.5 ? 1 + share : relevant;
       return [{ ref: { kind: item.kind, ...item.ref(match), matchedOn: match.matchedOn, ...item.physical }, share, score }];
     })
     .sort(
@@ -582,7 +624,7 @@ export function createKtxDiscoverDataService(
           ? await slItems(project, scope, lookup, kinds, terms)
           : [];
       const rawSchema =
-        hasKind(kinds, 'table') || hasKind(kinds, 'column') ? await rawItems(project, scope, kinds, terms) : [];
+        hasKind(kinds, 'table') || hasKind(kinds, 'column') ? await rawItems(project, scope, lookup, kinds, terms) : [];
       return rankItems(query, terms, [...wiki, ...mergePhysical(semanticLayer, rawSchema)]).slice(0, limit);
     },
   };

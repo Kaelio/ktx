@@ -7,6 +7,7 @@ import type { KtxLocalProject } from '../../context/project/project.js';
 import { isOverlaySource } from '../../context/sl/schemas.js';
 import { isSlYamlPath, listSlSourceFiles, slSourceNameForFile } from '../../context/sl/source-files.js';
 import { deriveFederatedConnection } from '../connections/federation.js';
+import { columnEmbeddingsArtifact } from './column-similarity.js';
 import { foreignKeyTarget, groupForeignKeyColumns } from './foreign-keys.js';
 import { type KtxTableRefKey, tableRefFromKey, tableRefKey } from './table-ref.js';
 import type { KtxLocalScanEnrichmentResult } from './local-enrichment.js';
@@ -587,7 +588,7 @@ async function writeEnrichmentDescriptionArtifacts(input: {
     await writeJsonArtifact(
       input.project,
       embeddingsArtifact,
-      input.enrichment.embeddingUpdates,
+      columnEmbeddingsArtifact(input.project.config.scan.enrichment, input.enrichment.embeddingUpdates),
       `scan(${LIVE_DATABASE_ADAPTER}): write enrichment embeddings syncId=${input.syncId}`,
     );
   }

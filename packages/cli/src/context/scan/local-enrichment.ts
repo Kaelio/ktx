@@ -133,7 +133,7 @@ function tableId(table: KtxSchemaTable): string {
   return [table.catalog, table.db, table.name].filter((value): value is string => Boolean(value)).join('.');
 }
 
-function columnId(table: KtxSchemaTable, column: KtxSchemaColumn): string {
+export function columnId(table: KtxSchemaTable, column: KtxSchemaColumn): string {
   return `${tableId(table)}.${column.name}`;
 }
 
