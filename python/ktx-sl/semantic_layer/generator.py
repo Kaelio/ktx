@@ -1077,7 +1077,16 @@ class SqlGenerator:
             return f"DATE_TRUNC({field}, {self._bigquery_date_part(g)})"
         if self.dialect == "mysql":
             return self._mysql_time_trunc(g, field)
+        if g.startswith("week_"):
+            # Only BigQuery has WEEK(<weekday>); DATE_TRUNC('week_monday', ...)
+            # is rejected by Postgres, DuckDB and the rest.
+            raise self._unsupported_grain(g)
         return f"DATE_TRUNC('{g}', {field})"
+
+    def _unsupported_grain(self, granularity: str) -> ValueError:
+        return ValueError(
+            f"Granularity '{granularity}' is not supported on {self.dialect}"
+        )
 
     def _sqlite_time_trunc(self, granularity: str, field: str) -> str:
         """SQLite time truncation using strftime / date arithmetic."""
@@ -1092,10 +1101,7 @@ class SqlGenerator:
         if granularity == "week":
             # 'weekday 1' leaves a Monday unchanged, so step back before it, not after.
             return f"DATE({field}, '-6 days', 'weekday 1')"
-        logger.warning(
-            "Unsupported SQLite granularity '%s', returning raw field", granularity
-        )
-        return field
+        raise self._unsupported_grain(granularity)
 
     _MYSQL_DATE_FORMAT: dict[str, str] = {
         "year": "%Y-01-01",
@@ -1124,10 +1130,7 @@ class SqlGenerator:
             if granularity in ("hour", "minute", "second"):
                 return formatted
             return f"DATE({formatted})"
-        logger.warning(
-            "Unsupported MySQL granularity '%s', returning raw field", granularity
-        )
-        return field
+        raise self._unsupported_grain(granularity)
 
     def _colliding_dim_leaves(self, dims: list[QueryDimension]) -> set[str]:
         leaves = [d.field.split(".")[-1] if "." in d.field else d.field for d in dims]

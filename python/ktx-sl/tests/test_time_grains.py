@@ -29,7 +29,11 @@ EVENTS = {
 
 def _sql(dialect: str, *grains: str) -> str:
     dims = [{"field": "events.ts", "granularity": g} for g in grains]
-    return make_engine(EVENTS, dialect).query({"measures": ["events.n"], "dimensions": dims}).sql
+    return (
+        make_engine(EVENTS, dialect)
+        .query({"measures": ["events.n"], "dimensions": dims})
+        .sql
+    )
 
 
 def test_grain_case_gives_one_column():
@@ -77,3 +81,22 @@ def test_mysql_minute_and_second_keep_time_of_day():
     # sqlglot writes %H:%i:%s as the equivalent %T
     assert "DATE_FORMAT(events.ts, '%Y-%m-%d %T')" in second
     assert "DATE(DATE_FORMAT" not in minute + second
+
+
+@pytest.mark.parametrize(
+    ("dialect", "grain"),
+    [
+        ("sqlite", "week_monday"),
+        ("sqlite", "millisecond"),
+        ("mysql", "week_monday"),
+        ("postgres", "week_monday"),
+        ("duckdb", "week_sunday"),
+    ],
+)
+def test_unsupported_grain_names_grain_and_dialect(dialect, grain):
+    with pytest.raises(ValueError, match=f"'{grain}' is not supported on {dialect}"):
+        _sql(dialect, grain)
+
+
+def test_bigquery_keeps_weekday_weeks():
+    assert "WEEK(MONDAY)" in _sql("bigquery", "week_monday")
