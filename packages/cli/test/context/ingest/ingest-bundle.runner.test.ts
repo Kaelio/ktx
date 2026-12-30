@@ -188,6 +188,7 @@ const makeDeps = () => {
   };
   const semanticLayerService = {
     forWorktree: vi.fn(),
+    readSourceFile: vi.fn().mockResolvedValue({ content: 'name: source', path: 'source.yaml' }),
     listFilesForConnection: vi
       .fn()
       .mockImplementation((connectionId: string) =>
