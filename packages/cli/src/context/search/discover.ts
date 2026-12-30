@@ -40,6 +40,8 @@ export interface KtxDiscoverDataServiceOptions {
 }
 
 interface CandidateRecord {
+  /** What people call the item: a table, column or measure name, or a page's key and title. */
+  names: string[];
   /** Set when the ref stands for a scanned table or column; equal across the semantic layer and the raw schema. */
   physicalKey?: string;
   ref: Omit<KtxDiscoverDataRef, 'score'>;
@@ -99,6 +101,50 @@ function textScore(value: string | null | undefined, terms: readonly string[]): 
   }
   const matched = terms.filter((term) => haystack.includes(term)).length;
   return matched / terms.length;
+}
+
+function nameWords(value: string): string[] {
+  const words = value
+    .replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2')
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean)
+    .map((word) => word.replace(/ies$/, 'y').replace(/(ch|sh|s|x)es$/, '$1').replace(/s$/, ''));
+  return [...new Set(words)];
+}
+
+/**
+ * Share of the query taken up by a name that it spells out in full, per ref.
+ * A name that several refs of a kind carry (`status`, `id`) singles none of them
+ * out, so it doesn't count.
+ */
+function namedShares(query: string, candidates: readonly CandidateRecord[]): Map<CandidateRecord, number> {
+  const queryWords = new Set(nameWords(query));
+  const byName = new Map<string, { share: number; records: Set<CandidateRecord> }>();
+  for (const record of candidates) {
+    for (const name of record.names) {
+      const words = nameWords(name);
+      if (words.length === 0 || !words.every((word) => queryWords.has(word))) {
+        continue;
+      }
+      const key = JSON.stringify([record.ref.kind, words]);
+      const entry = byName.get(key) ?? { share: words.length / queryWords.size, records: new Set() };
+      entry.records.add(record);
+      byName.set(key, entry);
+    }
+  }
+  const shares = new Map<CandidateRecord, number>();
+  for (const { share, records } of byName.values()) {
+    const [record] = records;
+    if (record && records.size === 1) {
+      shares.set(record, Math.max(share, shares.get(record) ?? 0));
+    }
+  }
+  return shares;
+}
+
+function pageTitle(content: string): string | null {
+  return content.match(/^#\s+(.+)$/m)?.[1] ?? null;
 }
 
 function bestField(
@@ -183,15 +229,18 @@ async function wikiCandidates(
   for (const result of searchResults) {
     const page = await readLocalKnowledgePage(project, { key: result.key, userId: options.userId });
     const content = page?.content ?? '';
+    const title = pageTitle(content);
     const matched = bestField(
       [
         { matchedOn: 'name', text: result.key, weight: 1.1 },
+        { matchedOn: 'name', text: title, weight: 1.1 },
         { matchedOn: 'description', text: result.summary, weight: 1 },
         { matchedOn: 'body', text: content, weight: 0.8 },
       ],
       terms,
     );
     records.push({
+      names: title ? [result.key, title] : [result.key],
       rankScore: result.score + (matched?.score ?? 0),
       ref: {
         kind: 'wiki',
@@ -229,6 +278,7 @@ async function slCandidates(
         );
         if (matched) {
           records.push({
+            names: [source.name],
             rankScore: matched.score,
             ...(table ? { physicalKey: physicalKey(connectionId, table) } : {}),
             ref: {
@@ -265,6 +315,7 @@ async function slCandidates(
           );
           if (matched) {
             records.push({
+              names: [measure.name],
               rankScore: matched.score,
               ref: {
                 kind: 'sl_measure',
@@ -293,6 +344,7 @@ async function slCandidates(
           );
           if (matched) {
             records.push({
+              names: [column.name],
               rankScore: matched.score,
               ...(table ? { physicalKey: physicalKey(connectionId, table, column.name) } : {}),
               ref: {
@@ -340,6 +392,7 @@ async function rawCandidates(
         );
         if (matched) {
           records.push({
+            names: [table.name],
             rankScore: matched.score,
             physicalKey: physicalKey(connectionId, buildTableRef(ref.name, ref.catalog, ref.db)),
             ref: {
@@ -373,6 +426,7 @@ async function rawCandidates(
           );
           if (matched) {
             records.push({
+              names: [column.name],
               rankScore: matched.score,
               physicalKey: physicalKey(connectionId, buildTableRef(ref.name, ref.catalog, ref.db), aliases.get(column.name) ?? column.name),
               ref: {
@@ -422,12 +476,14 @@ function generator(lane: string, candidates: CandidateRecord[]): SearchCandidate
  * its ref takes the better of the two positions and carries the physical name.
  */
 function hydrate(
+  query: string,
   fused: FusedSearchCandidate[],
   semanticLayer: CandidateRecord[],
   rawSchema: CandidateRecord[],
   others: CandidateRecord[],
 ): KtxDiscoverDataRef[] {
-  const byId = new Map([...others, ...semanticLayer, ...rawSchema].map((record) => [candidateId(record), record]));
+  const all = [...others, ...semanticLayer, ...rawSchema];
+  const byId = new Map(all.map((record) => [candidateId(record), record]));
   const rawByKey = new Map(rawSchema.map((record) => [record.physicalKey, record]));
   const coveredBy = new Map<CandidateRecord, CandidateRecord>();
   for (const record of semanticLayer) {
@@ -437,13 +493,22 @@ function hydrate(
     }
   }
 
-  const maxScore = Math.max(...fused.map((candidate) => candidate.score), 0);
+  // Lanes hold different things, so their ranks alone can't tell a page about the
+  // query from a column that shares one word with it. Refs the query names go first.
+  const shares = namedShares(query, all);
+  const maxFused = Math.max(...fused.map((candidate) => candidate.score), 0);
+  const ranked = fused
+    .flatMap((candidate) => {
+      const hit = byId.get(candidate.id);
+      return hit ? [{ hit, score: shares.has(hit) ? 1 + shares.get(hit)! : candidate.score / maxFused }] : [];
+    })
+    .sort((left, right) => right.score - left.score);
+  const maxScore = ranked[0]?.score ?? 0;
   const listed = new Set<CandidateRecord>();
   const refs: KtxDiscoverDataRef[] = [];
-  for (const candidate of fused) {
-    const hit = byId.get(candidate.id);
-    const record = hit && (coveredBy.get(hit) ?? hit);
-    if (!record || listed.has(record)) {
+  for (const { hit, score } of ranked) {
+    const record = coveredBy.get(hit) ?? hit;
+    if (listed.has(record)) {
       continue;
     }
     listed.add(record);
@@ -453,7 +518,7 @@ function hydrate(
       ...(raw?.ref.tableRef ? { tableRef: raw.ref.tableRef } : {}),
       ...(raw?.ref.columnName ? { columnName: raw.ref.columnName } : {}),
       // 3 decimals is plenty for a relative-rank hint; 6 just spent bytes on noise.
-      score: maxScore > 0 ? Number((candidate.score / maxScore).toFixed(3)) : 0,
+      score: Number((score / maxScore).toFixed(3)),
     });
   }
   return refs;
@@ -490,7 +555,7 @@ export function createKtxDiscoverDataService(
         ],
         laneWeights: { wiki: 1, semantic_layer: 1, raw_schema: 1 },
       });
-      return hydrate(result.results, semanticLayer, rawSchema, wiki).slice(0, limit);
+      return hydrate(query, result.results, semanticLayer, rawSchema, wiki).slice(0, limit);
     },
   };
 }
