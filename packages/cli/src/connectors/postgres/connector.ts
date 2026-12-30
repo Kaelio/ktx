@@ -114,7 +114,6 @@ interface KtxPostgresClient {
 interface KtxPostgresPool {
   connect(): Promise<KtxPostgresClient>;
   end(): Promise<void>;
-  on?(event: 'error', listener: (error: Error) => void): void;
 }
 
 export interface KtxPostgresPoolFactory {
@@ -224,7 +223,12 @@ interface PostgresStatsRow {
 
 class DefaultPostgresPoolFactory implements KtxPostgresPoolFactory {
   createPool(config: KtxPostgresPoolConfig): KtxPostgresPool {
-    return new Pool({ ...config, types: POSTGRES_RESULT_TYPES });
+    const pool = new Pool({ ...config, types: POSTGRES_RESULT_TYPES });
+    // Without these listeners, a dropped connection ends the process. The pool replaces the
+    // connection, and a query running on it rejects by itself.
+    pool.on('error', () => {});
+    pool.on('connect', (client) => client.on('error', () => {}));
+    return pool;
   }
 }
 
@@ -355,6 +359,15 @@ function searchPathSchemasFromConnection(connection: KtxPostgresConnectionConfig
   return schemas.includes('public') ? schemas : [...schemas, 'public'];
 }
 
+function quotedSchema(schema: string): string {
+  return `"${schema.replaceAll('"', '""')}"`;
+}
+
+/** The server splits its options at spaces that aren't escaped with a backslash. */
+function serverOptionValue(value: string): string {
+  return value.replace(/[\\\s]/g, '\\$&');
+}
+
 export function isKtxPostgresConnectionConfig(
   connection: KtxPostgresConnectionConfig | undefined,
 ): connection is KtxPostgresConnectionConfig {
@@ -412,7 +425,7 @@ export function postgresPoolConfigFromConfig(input: {
   // the server itself aborts a runaway query and frees the connection cleanly.
   const serverOptions = [`-c statement_timeout=${resolveQueryDeadlineMs(merged)}`];
   if (searchPathSchemas.length > 0) {
-    serverOptions.unshift(`-c search_path=${searchPathSchemas.join(',')}`);
+    serverOptions.unshift(`-c search_path=${serverOptionValue(searchPathSchemas.map(quotedSchema).join(','))}`);
   }
   config.options = serverOptions.join(' ');
   if (merged.ssl && sslmode !== 'prefer' && sslmode !== 'disable') {
@@ -443,7 +456,6 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
   private readonly deadlineMs: number;
   private readonly dialect = getSqlDialectForDriver('postgres');
   private pool: KtxPostgresPool | null = null;
-  private lastIdlePoolError: Error | null = null;
   private resolvedEndpoint: KtxPostgresResolvedEndpoint | null = null;
 
   constructor(options: KtxPostgresScanConnectorOptions) {
@@ -821,15 +833,11 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
         config = { ...config, host: endpoint.host, port: endpoint.port };
       }
       this.pool = this.poolFactory.createPool(config);
-      this.pool.on?.('error', (error) => {
-        this.lastIdlePoolError = error;
-      });
     }
     return this.pool;
   }
 
   private async queryRaw<T>(sql: string, params?: unknown[]): Promise<T[]> {
-    this.throwIdlePoolErrorIfPresent();
     const pool = await this.getPool();
     const client = await pool.connect();
     try {
@@ -841,7 +849,6 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
   }
 
   private async query(sql: string, params?: Record<string, unknown> | unknown[]): Promise<KtxQueryResult> {
-    this.throwIdlePoolErrorIfPresent();
     const pool = await this.getPool();
     const client = await pool.connect();
     try {
@@ -870,14 +877,5 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
     if (connectionId !== this.connectionId) {
       throw new Error(`PostgreSQL connector ${this.connectionId} cannot run scan for ${connectionId}`);
     }
-  }
-
-  private throwIdlePoolErrorIfPresent(): void {
-    if (!this.lastIdlePoolError) {
-      return;
-    }
-    const error = this.lastIdlePoolError;
-    this.lastIdlePoolError = null;
-    throw error;
   }
 }
