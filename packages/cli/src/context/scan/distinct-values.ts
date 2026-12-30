@@ -6,10 +6,11 @@ import {
 } from './data-dictionary.js';
 import type { KtxEnrichedSchema } from './enrichment-types.js';
 import { type KtxRelationshipDetectionBudget, mapWithBudget } from './relationship-detection-budget.js';
-import type {
-  KtxRelationshipColumnProfile,
-  KtxRelationshipProfileArtifact,
-  KtxRelationshipReadOnlyExecutor,
+import {
+  columnProfile,
+  type KtxRelationshipColumnProfile,
+  type KtxRelationshipProfileArtifact,
+  type KtxRelationshipReadOnlyExecutor,
 } from './relationship-profiling.js';
 import type { KtxProgressPort, KtxScanContext, KtxScanWarning, KtxTableRef } from './types.js';
 
@@ -44,8 +45,8 @@ function listableTables(input: ListKtxDistinctValuesInput): ListableTable[] {
     .map((table) => ({
       ref: table.ref,
       columns: table.columns
-        .map((column) => input.profile.columns[`${table.ref.name}.${column.name}`])
-        .filter((column) => column !== undefined && column.table === table.ref && isListable(column)),
+        .flatMap((column) => columnProfile(input.profile, table.ref, column.name) ?? [])
+        .filter(isListable),
     }))
     .filter((table) => table.columns.length > 0);
 }

@@ -1,7 +1,9 @@
 import type { KtxSqlDialect } from '../connections/dialects.js';
 import { isBigQueryArray } from '../connections/bigquery-types.js';
+import { buildTableRef } from '../ingest/adapters/live-database/manifest.js';
 import type { KtxEnrichedColumn, KtxEnrichedSchema, KtxEnrichedTable } from './enrichment-types.js';
 import { type KtxRelationshipDetectionBudget, mapWithBudget } from './relationship-detection-budget.js';
+import { tableRefKey } from './table-ref.js';
 import type {
   KtxConnectionDriver,
   KtxProgressPort,
@@ -125,8 +127,24 @@ function numberAt(result: KtxQueryResult, header: string): number {
   return numberFromValue(valueAt(result, firstRow(result), header));
 }
 
-function columnKey(table: KtxEnrichedTable, column: KtxEnrichedColumn): string {
-  return `${table.ref.name}.${column.name}`;
+function columnKey({ catalog, db, name }: KtxTableRef, column: string): string {
+  return `${buildTableRef(name, catalog, db)}.${column}`;
+}
+
+export function columnProfile(
+  profiles: Pick<KtxRelationshipProfileArtifact, 'columns'>,
+  table: KtxTableRef,
+  column: string,
+): KtxRelationshipColumnProfile | undefined {
+  return profiles.columns[columnKey(table, column)];
+}
+
+export function profiledRowCount(
+  profiles: Pick<KtxRelationshipProfileArtifact, 'tables'>,
+  table: KtxTableRef,
+): number | null {
+  const key = tableRefKey(table);
+  return profiles.tables.find((profile) => tableRefKey(profile.table) === key)?.rowCount ?? null;
 }
 
 function tableProfileCacheKey(input: {
@@ -300,7 +318,7 @@ async function queryTableProfile(input: {
     const nullCount = numberFromValue(valueAt(result, row, 'null_count'));
     const distinctCount = numberFromValue(valueAt(result, row, 'distinct_count'));
     tableRowCount = Math.max(tableRowCount, numberFromValue(valueAt(result, row, 'table_row_count')));
-    profiles[columnKey(input.table, column)] = {
+    profiles[columnKey(input.table.ref, column.name)] = {
       table: input.table.ref,
       column: column.name,
       nativeType: column.nativeType,

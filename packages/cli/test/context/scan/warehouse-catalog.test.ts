@@ -135,6 +135,28 @@ describe('WarehouseCatalogService', () => {
     expect(hits[0]).not.toHaveProperty(['connection', 'Name'].join(''));
   });
 
+  it('does not show the profile of a table with the same name in another schema', async () => {
+    await seedLiveDatabaseScan('warehouse', 'sync-1');
+    await project.fileStore.writeFile(
+      'raw-sources/warehouse/live-database/sync-1/enrichment/relationship-profile.json',
+      JSON.stringify({
+        columns: {
+          'orders.status': {
+            table: { catalog: null, db: 'archive', name: 'orders' },
+            column: 'status',
+            sampleValues: ['purged'],
+          },
+        },
+      }),
+      'ktx',
+      'ktx@example.com',
+      'seed profile of another table',
+    );
+    const catalog = new WarehouseCatalogService({ fileStore: project.fileStore });
+    const detail = await catalog.getTable({ connectionId: 'warehouse', catalog: null, db: 'public', name: 'orders' });
+    expect(detail?.columns.find((column) => column.name === 'status')?.sampleValues).toEqual([]);
+  });
+
   it('returns scanAvailable=false when no live-database scan exists', async () => {
     const catalog = new WarehouseCatalogService({ fileStore: project.fileStore });
     await expect(catalog.getTable({ connectionId: 'missing', catalog: null, db: 'public', name: 'orders' })).resolves.toBeNull();

@@ -65,7 +65,7 @@ function planCodeProfiles(): KtxRelationshipProfileArtifact {
     ],
     warnings: [],
     columns: {
-      'stg_plans.plan_code': {
+      'public.stg_plans.plan_code': {
         table: { catalog: null, db: 'public', name: 'stg_plans' },
         column: 'plan_code',
         nativeType: 'TEXT',
@@ -79,7 +79,7 @@ function planCodeProfiles(): KtxRelationshipProfileArtifact {
         minTextLength: 4,
         maxTextLength: 10,
       },
-      'stg_plans.created_at': {
+      'public.stg_plans.created_at': {
         table: { catalog: null, db: 'public', name: 'stg_plans' },
         column: 'created_at',
         nativeType: 'TEXT',
@@ -93,7 +93,7 @@ function planCodeProfiles(): KtxRelationshipProfileArtifact {
         minTextLength: 10,
         maxTextLength: 10,
       },
-      'stg_plans.email': {
+      'public.stg_plans.email': {
         table: { catalog: null, db: 'public', name: 'stg_plans' },
         column: 'email',
         nativeType: 'TEXT',
@@ -107,7 +107,7 @@ function planCodeProfiles(): KtxRelationshipProfileArtifact {
         minTextLength: 14,
         maxTextLength: 14,
       },
-      'stg_plans.is_deleted': {
+      'public.stg_plans.is_deleted': {
         table: { catalog: null, db: 'public', name: 'stg_plans' },
         column: 'is_deleted',
         nativeType: 'TEXT',
@@ -121,7 +121,7 @@ function planCodeProfiles(): KtxRelationshipProfileArtifact {
         minTextLength: 9,
         maxTextLength: 9,
       },
-      'mart_account_segments.current_plan_code': {
+      'public.mart_account_segments.current_plan_code': {
         table: { catalog: null, db: 'public', name: 'mart_account_segments' },
         column: 'current_plan_code',
         nativeType: 'TEXT',
@@ -135,7 +135,7 @@ function planCodeProfiles(): KtxRelationshipProfileArtifact {
         minTextLength: 4,
         maxTextLength: 10,
       },
-      'mart_account_segments.normalized_plan_code': {
+      'public.mart_account_segments.normalized_plan_code': {
         table: { catalog: null, db: 'public', name: 'mart_account_segments' },
         column: 'normalized_plan_code',
         nativeType: 'TEXT',
@@ -149,7 +149,7 @@ function planCodeProfiles(): KtxRelationshipProfileArtifact {
         minTextLength: 4,
         maxTextLength: 10,
       },
-      'stg_plan_segment_mapping.canonical_plan_code': {
+      'public.stg_plan_segment_mapping.canonical_plan_code': {
         table: { catalog: null, db: 'public', name: 'stg_plan_segment_mapping' },
         column: 'canonical_plan_code',
         nativeType: 'TEXT',
@@ -163,7 +163,7 @@ function planCodeProfiles(): KtxRelationshipProfileArtifact {
         minTextLength: 4,
         maxTextLength: 10,
       },
-      'stg_plans.canonical_plan_code': {
+      'public.stg_plans.canonical_plan_code': {
         table: { catalog: null, db: 'public', name: 'stg_plans' },
         column: 'canonical_plan_code',
         nativeType: 'TEXT',
@@ -442,7 +442,7 @@ describe('relationship discovery candidates', () => {
       tables: [],
       warnings: [],
       columns: {
-        'dim_countries.iso_code': {
+        'public.dim_countries.iso_code': {
           table: { catalog: null, db: 'public', name: 'dim_countries' },
           column: 'iso_code',
           nativeType: 'TEXT',
@@ -456,7 +456,7 @@ describe('relationship discovery candidates', () => {
           minTextLength: 2,
           maxTextLength: 2,
         },
-        'fct_accounts.country_code': {
+        'public.fct_accounts.country_code': {
           table: { catalog: null, db: 'public', name: 'fct_accounts' },
           column: 'country_code',
           nativeType: 'TEXT',
@@ -669,7 +669,7 @@ describe('relationship discovery candidates', () => {
       ...planCodeProfiles(),
       columns: {
         ...planCodeProfiles().columns,
-        'users.id': {
+        'public.users.id': {
           table: { catalog: null, db: 'public', name: 'users' },
           column: 'id',
           nativeType: 'INTEGER',
@@ -683,7 +683,7 @@ describe('relationship discovery candidates', () => {
           minTextLength: 1,
           maxTextLength: 1,
         },
-        'plans.plan_code': {
+        'public.plans.plan_code': {
           table: { catalog: null, db: 'public', name: 'plans' },
           column: 'plan_code',
           nativeType: 'INTEGER',

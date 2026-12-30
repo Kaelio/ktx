@@ -531,6 +531,57 @@ describe('production relationship discovery', () => {
     });
   });
 
+  it('joins to the right one of two tables with the same name', async () => {
+    executor = new InMemorySqliteExecutor();
+    executor.db.exec(`
+      ATTACH ':memory:' AS fin;
+      ATTACH ':memory:' AS ops;
+      CREATE TABLE fin.region (region_id INTEGER);
+      CREATE TABLE ops.region (region_id INTEGER);
+      CREATE TABLE fin.invoice (region_id INTEGER);
+      INSERT INTO fin.region VALUES (71), (72), (73), (74), (75), (76);
+      INSERT INTO ops.region VALUES (1), (1), (NULL), (2), (2), (NULL);
+      INSERT INTO fin.invoice VALUES (71), (71), (72), (73), (74), (75), (76);
+    `);
+    const table = (db: string, name: string): KtxSchemaSnapshot['tables'][number] => ({
+      catalog: null,
+      db,
+      name,
+      kind: 'table',
+      comment: null,
+      estimatedRows: null,
+      foreignKeys: [],
+      columns: [
+        {
+          name: 'region_id',
+          nativeType: 'INTEGER',
+          normalizedType: 'integer',
+          dimensionType: 'number',
+          nullable: true,
+          primaryKey: false,
+          comment: null,
+        },
+      ],
+    });
+    const schema = { ...snapshot(), tables: [table('fin', 'region'), table('fin', 'invoice'), table('ops', 'region')] };
+    const dialect = getSqlDialectForDriver('sqlite');
+    vi.spyOn(dialect, 'formatTableName').mockImplementation((ref) => `"${ref.db}"."${ref.name}"`);
+
+    const result = await discoverKtxRelationships({
+      connectionId: 'warehouse',
+      dialect,
+      connector: { ...connector(executor), introspect: async () => schema },
+      schema: snapshotToKtxEnrichedSchema(schema),
+      context: { runId: 'same-name-run' },
+      settings: relationshipSettings(),
+    });
+    vi.restoreAllMocks();
+
+    expect(result.relationshipUpdate.accepted.map(({ from, to }) => [from.tableId, to.tableId])).toEqual([
+      ['fin.invoice', 'fin.region'],
+    ]);
+  });
+
   it('accepts an embedding-driven relationship without declared metadata or LLM proposals', async () => {
     executor = new InMemorySqliteExecutor();
     executor.db.exec(`
