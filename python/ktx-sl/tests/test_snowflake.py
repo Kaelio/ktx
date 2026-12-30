@@ -130,24 +130,24 @@ class TestSnowflakeBasic:
         assert "total_cost" in sql
 
     def test_include_empty_false(self, sf_engine):
-        result_left = sf_engine.query(
+        result_all = sf_engine.query(
             {
                 "measures": ["sum(orders.amount)"],
                 "dimensions": ["customers.segment"],
                 "include_empty": True,
             }
         )
-        result_inner = sf_engine.query(
+        result_measured = sf_engine.query(
             {
                 "measures": ["sum(orders.amount)"],
                 "dimensions": ["customers.segment"],
                 "include_empty": False,
             }
         )
-        assert_valid_snowflake_sql(result_left.sql)
-        assert_valid_snowflake_sql(result_inner.sql)
-        assert "LEFT JOIN" in result_left.sql.upper()
-        assert "LEFT JOIN" not in result_inner.sql.upper()
+        assert_valid_snowflake_sql(result_all.sql)
+        assert_valid_snowflake_sql(result_measured.sql)
+        assert "all_groups" in result_all.sql
+        assert "all_groups" not in result_measured.sql
 
 
 # ── Time granularity ─────────────────────────────────────────────────

@@ -46,25 +46,6 @@ logger = logging.getLogger(__name__)
 # T-SQL only reads a WITH clause at the start of a statement.
 _NO_NESTED_WITH = ("fabric", "tsql")
 
-# An expression built only from these is NULL when its columns are NULL.
-_NULL_PROPAGATING = (
-    exp.Add,
-    exp.Cast,
-    exp.Column,
-    exp.DataType,
-    exp.Distinct,
-    exp.Div,
-    exp.Identifier,
-    exp.Literal,
-    exp.Mul,
-    exp.Neg,
-    exp.Paren,
-    exp.Sub,
-)
-
-# A join built only from these matches no row with a NULL key.
-_EQUI_JOIN = (exp.And, exp.Column, exp.EQ, exp.Identifier, exp.Literal, exp.Paren)
-
 
 def _unquoted(ref: str) -> str:
     """A reference in the form used to compare ORDER BY fields."""
@@ -121,7 +102,7 @@ class SqlGenerator:
             else src
             for name, src in sources.items()
         }
-        if plan.has_fan_out and plan.measure_groups:
+        if plan.measure_groups:
             outer_sql = self._generate_with_locality(plan, sources)
         else:
             outer_sql = self._generate_simple(plan, sources)
@@ -166,9 +147,8 @@ class SqlGenerator:
             parts.append(f"FROM {from_ref}")
 
         # JOINs
-        required = self._required_joins(plan, plan.joins)
         for join in plan.joins:
-            parts.append(self._build_join(join, sources, join.to_source in required))
+            parts.append(self._build_join(join, sources))
 
         # WHERE
         if plan.where_filters:
@@ -208,34 +188,9 @@ class SqlGenerator:
         """ClickHouse fills the row a LEFT JOIN adds with 0 and '' unless told not to."""
         if self.dialect != "clickhouse":
             return False
-        if plan.has_fan_out and plan.measure_groups:
-            joined = [self._group_joins(group, plan) for group in plan.measure_groups]
-        else:
-            joined = [plan.joins]
-        return any(
-            join.to_source not in self._required_joins(plan, joins)
-            for joins in joined
-            for join in joins
-        )
-
-    def _required_joins(
-        self, plan: ResolvedPlan, joins: list[ResolvedJoin]
-    ) -> set[str]:
-        """The joined sources that drop a row without a match.
-
-        Those that only measures or filters read must not: another measure still
-        counts the row.
-        """
-        if plan.include_empty and not (plan.has_fan_out and plan.measure_groups):
-            return set()
-        parents = {join.to_source: join.from_source for join in joins}
-        required: set[str] = set()
-        for dim in plan.dimensions:
-            for source in self._parser.extract_source_refs(dim.field):
-                while source in parents and source not in required:
-                    required.add(source)
-                    source = parents[source]
-        return required
+        if plan.measure_groups:
+            return any(self._group_joins(group, plan) for group in plan.measure_groups)
+        return bool(plan.joins)
 
     # ── Path B: Aggregate locality ─────────────────────────────────────
 
@@ -335,7 +290,16 @@ class SqlGenerator:
         dim_aliases = [dk["alias"] for dk in all_dim_keys]
         result_alias = cte_aliases[0]
         result_measures = [self._quote(m.name) for m in plan.measure_groups[0].measures]
-        for alias, group in zip(cte_aliases[1:], plan.measure_groups[1:]):
+        merged = plan.measure_groups[1:]
+        if plan.empty_groups:
+            alias = self._unique_cte_alias("all_groups", assigned_aliases)
+            cte_aliases.append(alias)
+            cte_sql = self._build_agg_cte(
+                plan.empty_groups, plan, sources, all_dim_keys
+            )
+            cte_parts.append(f"{alias} AS (\n{cte_sql}\n)")
+            merged = [*merged, plan.empty_groups]
+        for alias, group in zip(cte_aliases[1:], merged):
             group_measures = [self._quote(m.name) for m in group.measures]
             merge_sql = self._build_merge_cte(
                 (result_alias, result_measures),
@@ -407,11 +371,8 @@ class SqlGenerator:
         parts.append(f"  FROM {from_ref}")
 
         joins = self._group_joins(group, plan)
-        required = self._required_joins(plan, joins)
         for join in joins:
-            parts.append(
-                "  " + self._build_join(join, sources, join.to_source in required)
-            )
+            parts.append("  " + self._build_join(join, sources))
 
         if plan.where_filters:
             where_clauses = [
@@ -511,14 +472,21 @@ class SqlGenerator:
         """Build SELECT columns for the final query over the combined aggregates."""
         cols = [f"{result_alias}.{alias} AS {alias}" for alias in dim_aliases]
 
+        fills_gaps = len(plan.measure_groups) > 1 or plan.empty_groups is not None
         measure_source_map: dict[str, str] = {}
         unknown_without_rows: set[str] = set()
+        counts: set[str] = set()
         filter_only = {m.name for m in plan.filter_measures}
         for group in plan.measure_groups:
             for m in group.measures:
                 if m.name in filter_only:
                     continue
-                cols.append(f"{result_alias}.{self._quote(m.name)}")
+                ref = f"{result_alias}.{self._quote(m.name)}"
+                if self._is_count(m):
+                    counts.add(m.name)
+                if fills_gaps and m.name in counts:
+                    ref = f"COALESCE({ref}, 0) AS {self._quote(m.name)}"
+                cols.append(ref)
                 measure_source_map[m.name] = group.source_name
                 if not self._is_zero_without_rows(m):
                     unknown_without_rows.add(m.name)
@@ -547,8 +515,10 @@ class SqlGenerator:
                         if use_coalesce:
                             if dep_name not in unknown_without_rows:
                                 ref = f"COALESCE({ref}, 0)"
-                            if dep_name in divisor_deps:
-                                ref = f"NULLIF({ref}, 0)"
+                        if dep_name in divisor_deps and (
+                            use_coalesce or dep_name in counts
+                        ):
+                            ref = f"NULLIF({ref}, 0)"
                         replacements[dep_name] = ref
                     elif dep_name in derived_inline_map:
                         # Derived dependency — inline its already-resolved expression
@@ -561,6 +531,12 @@ class SqlGenerator:
                 cols.append(f"{expr} AS {self._quote(m.name)}")
 
         return cols, derived_inline_map
+
+    def _is_count(self, m: ResolvedMeasure) -> bool:
+        call = parse_predicate(m.expr, self.dialect)
+        return isinstance(call, (exp.Count, exp.CountIf, exp.ApproxDistinct)) or (
+            call.name.lower().startswith(("count", "uniq"))
+        )
 
     def _is_zero_without_rows(self, m: ResolvedMeasure) -> bool:
         """Whether a group without rows means 0, as for a total but not an average."""
@@ -720,7 +696,7 @@ class SqlGenerator:
         measure_expr_map: dict[str, str] = {}
         for m in plan.measures:
             if not m.is_derived:
-                expr = self._build_joined_measure_expr(m, plan, sources)
+                expr = self._build_measure_expr(m, plan, sources)
             else:
                 # Derived: substitute dependencies with their expressions
                 expr = self._substitute_measure_refs(
@@ -731,8 +707,6 @@ class SqlGenerator:
                         if dep in measure_expr_map
                     },
                 )
-                if plan.include_empty and plan.joins:
-                    expr = self._guard_count_divisors(expr)
             measure_expr_map[m.name] = expr
 
         return measure_expr_map
@@ -742,7 +716,6 @@ class SqlGenerator:
         m: ResolvedMeasure,
         plan: ResolvedPlan,
         sources: dict[str, SourceDefinition],
-        row_exists: str | None = None,
     ) -> str:
         """Build the SQL expression for a single measure."""
         expr = self._qualify_expr(m.expr, sources)
@@ -766,60 +739,11 @@ class SqlGenerator:
             )
             expr = self._keep_fractions(tree).expressions[0].sql(dialect=self.dialect)
 
-        conditions = []
-        if row_exists and not self._skips_missing_rows(expr, m.source_name):
-            conditions.append(row_exists)
         if m.filter:
-            conditions.append(self._qualify_expr(m.filter, sources))
-        if conditions:
-            return self._apply_measure_filter(expr, self._and_join(conditions))
+            condition = self._qualify_expr(m.filter, sources)
+            return self._apply_measure_filter(expr, condition)
 
         return expr
-
-    def _build_joined_measure_expr(
-        self,
-        m: ResolvedMeasure,
-        plan: ResolvedPlan,
-        sources: dict[str, SourceDefinition],
-    ) -> str:
-        """Build a measure that ignores the row a LEFT JOIN adds when nothing matches."""
-        join = next((j for j in plan.joins if j.to_source == m.source_name), None)
-        if not plan.include_empty or join is None:
-            return self._build_measure_expr(m, plan, sources)
-
-        # A row matched by `a = b` has a non-NULL join key. Any other join, such as
-        # `coalesce(a, -1) = b`, can match a NULL key, so check the grain too. Not
-        # always: without a primary key the grain is every column.
-        on = parse_predicate(
-            self._expand_computed_columns(join.on, sources), self.dialect
-        )
-        columns = [
-            column.sql(dialect=self.dialect)
-            for column in on.find_all(exp.Column)
-            if column.table == m.source_name
-        ]
-        if not all(isinstance(node, _EQUI_JOIN) for node in on.walk()):
-            source = self._quote(m.source_name)
-            columns += [
-                self._qualify_expr(f"{source}.{self._quote(name)}", sources)
-                for name in sources[m.source_name].grain
-            ]
-        row_exists = " OR ".join(f"{c} IS NOT NULL" for c in dict.fromkeys(columns))
-        expr = self._build_measure_expr(m, plan, sources, row_exists=row_exists)
-        return self._guard_count_divisors(expr)
-
-    def _skips_missing_rows(self, expr: str, source_name: str) -> bool:
-        """Whether every aggregate reads NULL from a row that `source_name` lacks."""
-        tree = sqlglot.parse_one(
-            f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
-            read=self.dialect,
-        )
-        return all(
-            any(c.table == source_name for c in value.find_all(exp.Column))
-            and all(isinstance(node, _NULL_PROPAGATING) for node in value.walk())
-            for agg in tree.find_all(exp.AggFunc)
-            for value in self._aggregated_values(agg) or [agg]
-        )
 
     def _guard_count_divisors(self, expr: str) -> str:
         """Divide by NULL instead of 0 where a group without rows has a count of 0."""
@@ -1022,12 +946,10 @@ class SqlGenerator:
         self,
         join: ResolvedJoin,
         sources: dict[str, SourceDefinition],
-        required: bool,
     ) -> str:
-        join_type = "JOIN" if required else "LEFT JOIN"
         join_ref = self._source_ref(join.to_source, sources)
         on = self._expand_computed_columns(join.on, sources)
-        return f"{join_type} {join_ref} ON {on}"
+        return f"LEFT JOIN {join_ref} ON {on}"
 
     def _build_group_by_exprs(
         self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]
@@ -1204,6 +1126,8 @@ class SqlGenerator:
         self, group: MeasureGroup, plan: ResolvedPlan
     ) -> list[ResolvedJoin]:
         """The joins that one pre-aggregation reads, without repeating its rows."""
+        if group is plan.empty_groups:
+            return group.joins
         exprs = [dim.field for dim in plan.dimensions] + plan.where_filters
         for m in group.measures:
             exprs += [m.expr, m.filter or ""]
@@ -1255,7 +1179,9 @@ class SqlGenerator:
             )
             # With several facts, NULL from a fact without the group should
             # be treated as 0 so that filters like "count(x) = 0" work.
-            if fills_gaps and self._is_zero_without_rows(m):
+            if (fills_gaps and self._is_zero_without_rows(m)) or (
+                plan.empty_groups and self._is_count(m)
+            ):
                 values[m.name] = exp.Coalesce(
                     this=values[m.name], expressions=[exp.Literal.number(0)]
                 )
@@ -1461,7 +1387,7 @@ class SqlGenerator:
             for name, expr in self._measure_exprs(plan, sources).items()
         }
         for m in plan.filter_measures:
-            expr = self._build_joined_measure_expr(m, plan, sources)
+            expr = self._build_measure_expr(m, plan, sources)
             values[m.name] = self._parse_operand(expr)
         condition = self._replace_measures(f, plan, values)
         return condition.sql(dialect=self.dialect)

@@ -164,7 +164,7 @@ def test_include_empty_anchors_the_dimension_side():
 
     assert result.resolved_plan.anchor_source == "customers"
     assert "FROM public.customers AS customers" in result.sql
-    assert "LEFT JOIN public.orders AS orders" in result.sql
+    assert "LEFT JOIN public.customers AS customers" in result.sql
     assert_valid_sql(result.sql)
 
 

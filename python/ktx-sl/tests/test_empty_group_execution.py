@@ -144,5 +144,42 @@ def test_ratio_of_counts_cannot_divide_by_zero():
     sql = engine.query(
         {"measures": ["orders.paid_rate"], "dimensions": ["customers.segment"]}
     ).sql
-    count = "COUNT(CASE WHEN orders.customer_id IS NOT NULL THEN 1 END)"
-    assert f"/ NULLIF({count}, 0) AS paid_rate" in sql
+    assert "/ NULLIF(merged_facts.order_count, 0) AS paid_rate" in sql
+
+
+@pytest.mark.parametrize("include_empty", [True, False])
+@pytest.mark.parametrize(
+    ("measure", "filters", "expected"),
+    [
+        ("order_count", [], {"Pro": 1, None: 2}),
+        ("revenue", [], {"Pro": 10, None: 50}),
+        ("avg_order_value", [], {"Pro": 10, None: 25}),
+        ("order_count", ["orders.order_count > 1"], {None: 2}),
+        ("order_count", ["customers.segment = 'Pro'"], {"Pro": 1}),
+    ],
+)
+def test_orders_without_a_customer_are_an_empty_group(
+    measure, filters, expected, include_empty
+):
+    engine = make_engine({"customers": CUSTOMERS, "orders": ORDERS}, dialect="sqlite")
+    sql = engine.query(
+        {
+            "measures": [f"orders.{measure}"],
+            "dimensions": ["customers.segment"],
+            "filters": filters,
+            "include_empty": include_empty,
+        }
+    ).sql
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        CREATE TABLE customers (id, segment);
+        INSERT INTO customers VALUES (1, 'Pro');
+        CREATE TABLE orders (coupon, customer_id, amount, status, cancelled_at);
+        INSERT INTO orders VALUES
+            (NULL, 1, 10, 'paid', NULL),
+            (NULL, NULL, 20, 'paid', NULL),
+            (NULL, 99, 30, 'paid', NULL);
+    """)
+    assert {row["segment"]: row[measure] for row in db.execute(sql)} == expected
+    db.close()

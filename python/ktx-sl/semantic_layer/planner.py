@@ -146,6 +146,9 @@ class QueryPlanner:
             self._detect_fan_out(grouped, dimensions, where_filters)
         )
 
+        shared = [d.field for d in dimensions] + where_filters
+        empty_groups = None
+
         # 8. Join from the measures' own source: the shortest path from a dimension
         # can lead around it, such as customers -> favorite product for orders.
         if measure_groups:
@@ -159,11 +162,23 @@ class QueryPlanner:
                 }.values()
             )
         elif groups := self._by_source(grouped):
-            joins = self._reroot(
-                self._join_tree(source_refs, next(iter(groups))), anchor_source
-            )
+            root, own = next(iter(groups.items()))
+            joins = self._join_tree(source_refs, root)
+            if anchor_source != root:
+                # Neither table has all the groups: an order may lack a customer, and
+                # a customer an order. Read both.
+                measure_groups = [
+                    MeasureGroup(source_name=root, measures=own, joins=joins)
+                ]
+                needed = set().union(*map(self.parser.extract_source_refs, shared))
+                empty_groups = MeasureGroup(
+                    source_name=anchor_source,
+                    measures=[],
+                    joins=self._needed_joins(
+                        self._reroot(joins, anchor_source), needed
+                    ),
+                )
         if measure_groups:
-            shared = [d.field for d in dimensions] + where_filters
             for group in measure_groups:
                 own = [e for m in group.measures for e in (m.expr, m.filter or "")]
                 refs = map(self.parser.extract_source_refs, shared + own)
@@ -208,6 +223,7 @@ class QueryPlanner:
             fan_out_description=fan_out_desc,
             has_fan_out=has_fan_out,
             measure_groups=measure_groups,
+            empty_groups=empty_groups,
             aggregate_locality=locality_descs,
             where_filters=where_filters,
             having_filters=having_filters,
@@ -1231,6 +1247,17 @@ class QueryPlanner:
                     continue
                 reached.append(result[-1].to_source)
         return result
+
+    @staticmethod
+    def _needed_joins(
+        joins: list[ResolvedJoin], needed: set[str]
+    ) -> list[ResolvedJoin]:
+        """The joins that lead to `needed`."""
+        needed = set(needed)
+        for join in reversed(joins):  # a join comes after the one it continues
+            if join.to_source in needed:
+                needed.add(join.from_source)
+        return [join for join in joins if join.to_source in needed]
 
     @staticmethod
     def _by_source(

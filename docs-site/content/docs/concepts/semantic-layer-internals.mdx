@@ -300,6 +300,10 @@ switches to aggregate locality: each fact is pre-aggregated at its own
 grain inside a CTE, and the CTEs are merged on the shared dimension values at
 the end. Rows with no dimension value form one group across all facts.
 
+Groups add up to the total. When you group revenue by customer segment, orders
+without a customer, or with one that isn't in the customers table, are in a
+group with an empty segment. Filter on the segment to leave them out.
+
 | Naive SQL shape | Semantic-layer SQL shape |
 |-----------------|--------------------------|
 | Join facts and dimensions first, then aggregate | Aggregate each fact at its own grain, then merge |

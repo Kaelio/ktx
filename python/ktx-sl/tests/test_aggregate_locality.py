@@ -220,6 +220,7 @@ class TestNoFanOut:
         query = SemanticQuery(
             measures=["sum(orders.amount)"],
             dimensions=["customers.segment"],
+            include_empty=False,
         )
         plan = planner.plan(query)
         sql = gen.generate(plan, ecommerce_sources)
@@ -1691,11 +1692,11 @@ class TestHavingCountZeroInLocality:
         query = SemanticQuery(
             measures=["sum(orders.amount)"],
             dimensions=["customers.segment"],
+            include_empty=False,
             filters=["sum(orders.amount) > 100"],
         )
         plan = planner.plan(query)
         sql = gen.generate(plan, sources)
-        # Single-CTE locality: no COALESCE in HAVING filter
         assert "HAVING" in sql.upper()
-        assert "COALESCE" not in sql.split("HAVING")[1] if "HAVING" in sql else True
+        assert "COALESCE" not in sql.split("HAVING")[1]
         sqlglot.parse(sql)
