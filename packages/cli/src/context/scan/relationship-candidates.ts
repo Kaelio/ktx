@@ -22,6 +22,7 @@ import {
   type KtxRelationshipScoreBreakdown,
   type KtxRelationshipSignalVector,
 } from './relationship-scoring.js';
+import { ktxBaseType } from './type-normalization.js';
 
 type KtxRelationshipDiscoveryCandidateSource =
   | 'exact_column_match'
@@ -90,8 +91,19 @@ interface KtxRelationshipTargetKeyEvidence {
   reasons: string[];
 }
 
-const INTEGER_TYPES = new Set(['integer', 'int', 'bigint', 'smallint', 'tinyint', 'int4', 'int8', 'number']);
-const STRING_TYPES = new Set(['text', 'varchar', 'character varying', 'char', 'character', 'string']);
+// Any width, signed or not: databases compare integer types with each other.
+const INTEGER_TYPE = /^(?:u?(?:tiny|small|medium|big|huge)?int(?:eger)?\d*(?: unsigned)?|number)$/;
+const STRING_TYPES = new Set([
+  'text',
+  'varchar',
+  'nvarchar',
+  'character varying',
+  'char',
+  'nchar',
+  'character',
+  'string',
+  'fixedstring',
+]);
 const UUID_TYPES = new Set(['uuid', 'uniqueidentifier']);
 const SELF_REFERENCE_NAMES = new Set(['parent_id', 'manager_id', 'reported_to_id', 'supervisor_id', 'reports_to_id']);
 const REFERENCE_SUFFIXES: Array<{ suffix: string; reason: string }> = [
@@ -129,21 +141,16 @@ function columnSuffixMatchesTarget(input: { fromColumn: KtxEnrichedColumn; toCol
   return source !== target && target.length > 0 && source.endsWith(`_${target}`);
 }
 
-function normalizeType(column: KtxEnrichedColumn): string {
-  const rawType = (column.normalizedType || column.nativeType || '').toLowerCase().trim();
-  return rawType.includes('(') ? (rawType.split('(')[0] ?? '') : rawType;
-}
-
 function typesCompatible(left: KtxEnrichedColumn, right: KtxEnrichedColumn, driver?: KtxConnectionDriver): boolean {
   if (incompatibleBigQueryKeyTypes(driver, left.nativeType, right.nativeType)) {
     return false;
   }
-  const leftType = normalizeType(left);
-  const rightType = normalizeType(right);
+  const leftType = ktxBaseType(left.normalizedType || left.nativeType);
+  const rightType = ktxBaseType(right.normalizedType || right.nativeType);
   if (leftType === rightType) {
     return true;
   }
-  if (INTEGER_TYPES.has(leftType) && INTEGER_TYPES.has(rightType)) {
+  if (INTEGER_TYPE.test(leftType) && INTEGER_TYPE.test(rightType)) {
     return true;
   }
   if (STRING_TYPES.has(leftType) && STRING_TYPES.has(rightType)) {

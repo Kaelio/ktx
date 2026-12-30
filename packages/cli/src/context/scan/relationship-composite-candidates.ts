@@ -9,6 +9,7 @@ import {
   type KtxRelationshipProfileArtifact,
   type KtxRelationshipReadOnlyExecutor,
 } from './relationship-profiling.js';
+import { ktxBaseType } from './type-normalization.js';
 import type { KtxProgressPort, KtxQueryResult, KtxScanContext, KtxTableRef } from './types.js';
 
 type KtxCompositeRelationshipStatus = 'accepted' | 'review' | 'rejected';
@@ -227,7 +228,7 @@ function buildCompositeCoverageSql(input: {
 function compatibleKeyColumns(dialect: KtxSqlDialect, source: KtxEnrichedColumn, target: KtxEnrichedColumn): boolean {
   return (
     source.dimensionType === target.dimensionType &&
-    (target.dimensionType !== 'time' || source.normalizedType === target.normalizedType) &&
+    (target.dimensionType !== 'time' || ktxBaseType(source.normalizedType) === ktxBaseType(target.normalizedType)) &&
     !incompatibleBigQueryKeyTypes(dialect.type, source.nativeType, target.nativeType)
   );
 }
