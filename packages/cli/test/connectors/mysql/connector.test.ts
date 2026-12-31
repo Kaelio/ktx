@@ -24,12 +24,12 @@ function fakePoolFactory(): KtxMysqlPoolFactory {
     if (sql.includes('INFORMATION_SCHEMA.COLUMNS')) {
       return mysqlResult(
         [
-          { TABLE_NAME: 'customers', COLUMN_NAME: 'id', DATA_TYPE: 'int', IS_NULLABLE: 'NO', COLUMN_COMMENT: 'PK' },
-          { TABLE_NAME: 'customers', COLUMN_NAME: 'name', DATA_TYPE: 'varchar', IS_NULLABLE: 'NO', COLUMN_COMMENT: '' },
-          { TABLE_NAME: 'orders', COLUMN_NAME: 'id', DATA_TYPE: 'int', IS_NULLABLE: 'NO', COLUMN_COMMENT: '' },
-          { TABLE_NAME: 'orders', COLUMN_NAME: 'customer_id', DATA_TYPE: 'int', IS_NULLABLE: 'NO', COLUMN_COMMENT: '' },
-          { TABLE_NAME: 'orders', COLUMN_NAME: 'status', DATA_TYPE: 'varchar', IS_NULLABLE: 'YES', COLUMN_COMMENT: '' },
-          { TABLE_NAME: 'order_summary', COLUMN_NAME: 'status', DATA_TYPE: 'varchar', IS_NULLABLE: 'YES', COLUMN_COMMENT: '' },
+          { TABLE_NAME: 'customers', COLUMN_NAME: 'id', DATA_TYPE: 'int', COLUMN_TYPE: 'int', IS_NULLABLE: 'NO', COLUMN_COMMENT: 'PK' },
+          { TABLE_NAME: 'customers', COLUMN_NAME: 'name', DATA_TYPE: 'varchar', COLUMN_TYPE: 'varchar', IS_NULLABLE: 'NO', COLUMN_COMMENT: '' },
+          { TABLE_NAME: 'orders', COLUMN_NAME: 'id', DATA_TYPE: 'int', COLUMN_TYPE: 'int', IS_NULLABLE: 'NO', COLUMN_COMMENT: '' },
+          { TABLE_NAME: 'orders', COLUMN_NAME: 'customer_id', DATA_TYPE: 'int', COLUMN_TYPE: 'int', IS_NULLABLE: 'NO', COLUMN_COMMENT: '' },
+          { TABLE_NAME: 'orders', COLUMN_NAME: 'status', DATA_TYPE: 'varchar', COLUMN_TYPE: 'varchar', IS_NULLABLE: 'YES', COLUMN_COMMENT: '' },
+          { TABLE_NAME: 'order_summary', COLUMN_NAME: 'status', DATA_TYPE: 'varchar', COLUMN_TYPE: 'varchar', IS_NULLABLE: 'YES', COLUMN_COMMENT: '' },
         ],
         [{ name: 'TABLE_NAME' }, { name: 'COLUMN_NAME' }, { name: 'DATA_TYPE' }, { name: 'IS_NULLABLE' }],
       );
@@ -144,6 +144,7 @@ function multiSchemaMysqlPoolFactory(
             TABLE_NAME: 'customers',
             COLUMN_NAME: 'id',
             DATA_TYPE: 'int',
+            COLUMN_TYPE: 'int',
             IS_NULLABLE: 'NO',
             COLUMN_COMMENT: '',
           },
@@ -152,6 +153,7 @@ function multiSchemaMysqlPoolFactory(
             TABLE_NAME: 'orders',
             COLUMN_NAME: 'id',
             DATA_TYPE: 'int',
+            COLUMN_TYPE: 'int',
             IS_NULLABLE: 'NO',
             COLUMN_COMMENT: '',
           },
@@ -466,6 +468,7 @@ describe('KtxMysqlScanConnector', () => {
                     TABLE_NAME: 'orders',
                     COLUMN_NAME: 'id',
                     DATA_TYPE: 'int',
+                    COLUMN_TYPE: 'int',
                     IS_NULLABLE: 'NO',
                     COLUMN_COMMENT: '',
                   },
@@ -500,6 +503,63 @@ describe('KtxMysqlScanConnector', () => {
     const tablesQuery = queries.find((query) => query.sql.includes('INFORMATION_SCHEMA.TABLES'));
     expect(tablesQuery?.sql).toMatch(/TABLE_NAME IN \(\?\)/);
     expect(tablesQuery?.params).toEqual(['analytics', 'orders']);
+  });
+
+  it('scans TINYINT(1) columns as booleans and other TINYINT columns as numbers', async () => {
+    const column = { TABLE_SCHEMA: 'analytics', TABLE_NAME: 'customers', IS_NULLABLE: 'YES', COLUMN_COMMENT: '' };
+    const query = vi.fn(async (sql: string): Promise<[RowDataPacket[], FieldPacket[]]> => {
+      if (sql.includes('INFORMATION_SCHEMA.TABLES')) {
+        return mysqlResult(
+          [
+            {
+              TABLE_SCHEMA: 'analytics',
+              TABLE_NAME: 'customers',
+              TABLE_TYPE: 'BASE TABLE',
+              TABLE_COMMENT: '',
+              TABLE_ROWS: 2,
+            },
+          ],
+          [],
+        );
+      }
+      if (sql.includes('INFORMATION_SCHEMA.COLUMNS')) {
+        expect(sql).toContain('COLUMN_TYPE');
+        return mysqlResult(
+          [
+            { ...column, COLUMN_NAME: 'is_active', DATA_TYPE: 'tinyint', COLUMN_TYPE: 'tinyint(1)' },
+            { ...column, COLUMN_NAME: 'rating', DATA_TYPE: 'tinyint', COLUMN_TYPE: 'tinyint' },
+          ],
+          [],
+        );
+      }
+      return mysqlResult([], []);
+    });
+    const connector = new KtxMysqlScanConnector({
+      connectionId: 'warehouse',
+      connection: {
+        driver: 'mysql',
+        host: 'db.example.test',
+        database: 'analytics',
+        username: 'reader',
+        password: 'secret', // pragma: allowlist secret
+      },
+      poolFactory: {
+        createPool: vi.fn(() => ({
+          getConnection: vi.fn(async () => ({ query, release: vi.fn() })),
+          end: vi.fn(async () => undefined),
+        })),
+      },
+    });
+
+    const snapshot = await connector.introspect(
+      { connectionId: 'warehouse', driver: 'mysql' },
+      { runId: 'tinyint-test' },
+    );
+
+    expect(snapshot.tables[0]?.columns.map((c) => [c.name, c.nativeType, c.dimensionType])).toEqual([
+      ['is_active', 'tinyint', 'boolean'],
+      ['rating', 'tinyint', 'number'],
+    ]);
   });
 
   it('runs samples, distinct values, read-only SQL, row count, schema list, and cleanup', async () => {

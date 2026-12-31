@@ -129,6 +129,7 @@ interface MysqlColumnRow extends RowDataPacket {
   TABLE_NAME: string;
   COLUMN_NAME: string;
   DATA_TYPE: string;
+  COLUMN_TYPE: string;
   IS_NULLABLE: string;
   COLUMN_COMMENT: string | null;
 }
@@ -486,7 +487,7 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
     );
     const columns = await this.queryRaw<MysqlColumnRow>(
       `
-      SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_COMMENT
+      SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_COMMENT
       FROM INFORMATION_SCHEMA.COLUMNS
       WHERE TABLE_SCHEMA IN (${placeholders}) ${tableNameClause}
       ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION
@@ -749,7 +750,7 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
       name: column.COLUMN_NAME,
       nativeType: column.DATA_TYPE,
       normalizedType: this.dialect.mapDataType(column.DATA_TYPE),
-      dimensionType: this.dialect.mapToDimensionType(column.DATA_TYPE),
+      dimensionType: this.dialect.mapToDimensionType(column.COLUMN_TYPE),
       nullable: column.IS_NULLABLE === 'YES',
       primaryKey: primaryKeys.has(column.COLUMN_NAME),
       comment: column.COLUMN_COMMENT || null,

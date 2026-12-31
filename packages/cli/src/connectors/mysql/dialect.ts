@@ -75,7 +75,7 @@ export class KtxMysqlDialect implements KtxSqlDialect {
       return 'string';
     }
     const lower = nativeType.toLowerCase().trim();
-    if (lower.includes('tinyint(1)')) {
+    if (lower.startsWith('tinyint(1)')) {
       return 'boolean';
     }
     const normalized = lower.includes('(') ? lower.split('(')[0] : lower;
