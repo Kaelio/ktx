@@ -75,6 +75,26 @@ describe('buildLookmlGraph', () => {
     expect(graph.extendsAncestorsByViewName.get('base')?.sort()).toEqual([]);
   });
 
+  it.each([
+    ['/views/*.view.lkml', ['views/a.view.lkml']],
+    ['/views/*.view', ['views/a.view.lkml']],
+    ['/views/a.view', ['views/a.view.lkml']],
+    ['/**/*.view', ['models/c.view.lkml', 'views/a.view.lkml', 'views/sub/b.view.lkml']],
+    ['../views/**/*.view.lkml', ['views/a.view.lkml', 'views/sub/b.view.lkml']],
+    ['*.view', ['models/c.view.lkml']],
+    ['./c.view.lkml', ['models/c.view.lkml']],
+    ['views/*.view', []],
+    ['//views/a.view', []],
+  ])('resolves include "%s" of a model in a folder', (include, expected) => {
+    const viewPaths = ['models/c.view.lkml', 'views/a.view.lkml', 'views/sub/b.view.lkml'];
+    const project = mkProject({
+      models: [{ path: 'models/orders.model.lkml', name: 'orders', includes: [include], explores: [] }],
+      views: viewPaths.map((path) => ({ path, name: path, extendsFrom: [] })),
+      allPaths: ['models/orders.model.lkml', ...viewPaths],
+    });
+    expect(buildLookmlGraph(project).viewsIncludedByModel.get('orders')).toEqual(expected);
+  });
+
   it('resolves glob-style include patterns (views/*.view.lkml) against allPaths', () => {
     const project = mkProject({
       models: [{ path: 'orders.model.lkml', name: 'orders', includes: ['views/*.view.lkml'], explores: [] }],
