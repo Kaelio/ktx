@@ -826,11 +826,18 @@ try {
       ]),
     ),
   );
-  requireSuccess('ktx sl query sqlite execute', sqliteSlQuery);
+  daemonStarted = true;
+  requireSuccessWithStderr('ktx sl query sqlite execute', sqliteSlQuery, /Started ktx daemon: http/);
   requireOutput('ktx sl query sqlite execute', sqliteSlQuery, /"dialect": "sqlite"/);
   requireOutput('ktx sl query sqlite execute', sqliteSlQuery, /"mode": "executed"/);
   requireOutput('ktx sl query sqlite execute', sqliteSlQuery, /"driver": "sqlite"/);
   requireOutput('ktx sl query sqlite execute', sqliteSlQuery, /"rows": \\[\\s*\\[\\s*3\\s*\\]\\s*\\]/);
+  const queryDaemonStop = await run(
+    ...Object.values(pnpmCommand(['exec', 'ktx', 'admin', 'runtime', 'stop', '--project-dir', projectDir])),
+  );
+  requireSuccess('ktx admin runtime stop after query', queryDaemonStop);
+  requireOutput('ktx admin runtime stop after query', queryDaemonStop, /Stopped ktx daemon/);
+  daemonStarted = false;
   process.stdout.write('ktx sl query sqlite execute verified\\n');
 
   const runtimeDoctor = await run(...Object.values(pnpmCommand(['exec', 'ktx', 'admin', 'runtime', 'status'])));
@@ -873,6 +880,11 @@ try {
 } finally {
   if (daemonStarted) {
     await run(...Object.values(pnpmCommand(['exec', 'ktx', 'admin', 'runtime', 'stop'])));
+    await run(
+      ...Object.values(
+        pnpmCommand(['exec', 'ktx', 'admin', 'runtime', 'stop', '--project-dir', join(root, 'project')]),
+      ),
+    );
     await delay(500);
   }
   if (previousRuntimeRoot === undefined) {

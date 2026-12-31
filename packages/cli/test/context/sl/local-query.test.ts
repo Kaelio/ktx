@@ -349,6 +349,7 @@ grain: []
       execute: true,
       maxRows: 10,
       queryExecutor,
+      sqlAnalysis: { analyzeForFingerprint: vi.fn(), analyzeBatch: vi.fn(), validateReadOnly: vi.fn(async () => ({ ok: true })) },
     });
 
     expect(queryExecutor.execute).toHaveBeenCalledWith({
@@ -391,6 +392,7 @@ grain: []
       execute: true,
       maxRows: 10,
       queryExecutor,
+      sqlAnalysis: { analyzeForFingerprint: vi.fn(), analyzeBatch: vi.fn(), validateReadOnly: vi.fn(async () => ({ ok: true })) },
       onProgress: (event) => {
         progress.push({ progress: event.progress, message: event.message });
       },
@@ -414,6 +416,39 @@ grain: []
         execute: true,
       }),
     ).rejects.toThrow('Local semantic-layer execution requires a query executor.');
+  });
+
+  it('runs the read-only guard on compiled SQL and refuses a non-read-only result', async () => {
+    const queryExecutor = { execute: vi.fn() };
+    const validateReadOnly = vi.fn(async () => ({ ok: false, error: 'SQL takes a lock.' }));
+
+    await expect(
+      compileLocalSlQuery(project, {
+        connectionId: 'warehouse',
+        query: { measures: ['orders.order_count'], dimensions: ['orders.status'] },
+        compute,
+        execute: true,
+        queryExecutor,
+        sqlAnalysis: { analyzeForFingerprint: vi.fn(), analyzeBatch: vi.fn(), validateReadOnly },
+      }),
+    ).rejects.toThrow('SQL takes a lock.');
+    expect(validateReadOnly).toHaveBeenCalledWith(
+      'select status, count(*) as order_count from public.orders group by status',
+      'postgres',
+    );
+    expect(queryExecutor.execute).not.toHaveBeenCalled();
+  });
+
+  it('requires a SQL-analysis port for executed mode', async () => {
+    await expect(
+      compileLocalSlQuery(project, {
+        connectionId: 'warehouse',
+        query: { measures: ['orders.order_count'], dimensions: [] },
+        compute,
+        execute: true,
+        queryExecutor: { execute: vi.fn() },
+      }),
+    ).rejects.toThrow('requires a SQL-analysis port');
   });
 
   it('requires connectionId, listing the configured connections, when several exist', async () => {

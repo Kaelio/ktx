@@ -237,6 +237,16 @@ class OrderByClause(BaseModel):
     field: str
     direction: str = "asc"
 
+    @field_validator("direction")
+    @classmethod
+    def _only_asc_or_desc(cls, value: str) -> str:
+        # direction is interpolated into ORDER BY, so only the two keywords are
+        # allowed; anything else (e.g. "desc, (SELECT ...)") is injection.
+        normalized = value.strip().lower()
+        if normalized not in {"asc", "desc"}:
+            raise ValueError("order_by direction must be 'asc' or 'desc'")
+        return normalized
+
 
 class ResolvedPlan(BaseModel):
     sources_used: list[str]

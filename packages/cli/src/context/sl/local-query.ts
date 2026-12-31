@@ -1,5 +1,7 @@
 import type { KtxSqlQueryExecutorPort } from '../../context/connections/query-executor.js';
 import type { KtxSemanticLayerComputePort } from '../../context/daemon/semantic-layer-compute.js';
+import type { SqlAnalysisPort } from '../../context/sql-analysis/ports.js';
+import { KtxQueryError } from '../../errors.js';
 import type { KtxMcpProgressCallback } from '../mcp/types.js';
 import type { KtxLocalProject } from '../../context/project/project.js';
 import { isSqlQueryableDriver } from '../connections/dialects.js';
@@ -48,6 +50,7 @@ export interface CompileLocalSlQueryOptions {
   execute?: boolean;
   maxRows?: number;
   queryExecutor?: KtxSqlQueryExecutorPort;
+  sqlAnalysis?: SqlAnalysisPort;
   onProgress?: KtxMcpProgressCallback;
 }
 
@@ -144,6 +147,17 @@ export async function compileLocalSlQuery(
 
   if (!options.queryExecutor) {
     throw new Error('Local semantic-layer execution requires a query executor.');
+  }
+
+  // Compiled SQL embeds caller filter/dimension text, so it is untrusted:
+  // run the same read-only guard raw SQL gets, so a lock (FOR UPDATE /
+  // TABLOCKX) smuggled through a filter cannot run under any query_policy.
+  if (!options.sqlAnalysis) {
+    throw new Error('Local semantic-layer execution requires a SQL-analysis port.');
+  }
+  const readOnly = await options.sqlAnalysis.validateReadOnly(response.sql, dialect);
+  if (!readOnly.ok) {
+    throw new KtxQueryError(readOnly.error ?? 'Compiled semantic-layer SQL is not read-only.');
   }
 
   const maxRows = options.maxRows ?? options.query.limit;
