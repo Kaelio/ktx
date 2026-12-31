@@ -5,7 +5,7 @@ import { LKML_EXT_RE, type ParsedLookmlProject } from './parse.js';
 export interface LookmlGraph {
   /** For each model name, every view path that model's `include:` directives resolve to. NOT filtered by ownership. */
   viewsIncludedByModel: Map<string, string[]>;
-  /** For each view path, the owning model name (lexicographically-first includer). Absent when no model includes it. */
+  /** For each view path, the owning model name: the first includer by name, mismatched models last. Absent when no model includes it. */
   ownerByViewPath: Map<string, string>;
   /** For each view path, every model name that included it (not only the owner). */
   includersByViewPath: Map<string, string[]>;
@@ -54,14 +54,21 @@ function transitiveAncestors(
   return [...out].sort();
 }
 
-export function buildLookmlGraph(project: ParsedLookmlProject): LookmlGraph {
+export function buildLookmlGraph(
+  project: ParsedLookmlProject,
+  mismatchedModelNames: ReadonlySet<string> = new Set(),
+): LookmlGraph {
   const viewsIncludedByModel = new Map<string, string[]>();
   const ownerByViewPath = new Map<string, string>();
   const includersByViewPath = new Map<string, string[]>();
 
-  // Iterate models in lexicographic-name order so the first-includer-wins rule produces
-  // deterministic ownership.
-  const sortedModels = [...project.models].sort((a, b) => a.name.localeCompare(b.name));
+  // First includer wins. Mismatched models come last: their work units may not write
+  // semantic-layer sources, so they own only views that no other model includes.
+  const sortedModels = [...project.models].sort(
+    (a, b) =>
+      Number(mismatchedModelNames.has(a.name)) - Number(mismatchedModelNames.has(b.name)) ||
+      a.name.localeCompare(b.name),
+  );
 
   for (const model of sortedModels) {
     const includedPaths = new Set<string>();

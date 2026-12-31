@@ -111,6 +111,47 @@ describe('chunkLookmlProject — first run', () => {
     expect(wu.notes).toContain('reason: lookml_connection_mismatch');
     expect(wu.notes).toContain('Do not call sl_write_source or sl_edit_source for this WorkUnit.');
   });
+
+  it('gives a view shared across connections to the matching model, and leaves only unshared views to the mismatched one', () => {
+    const model = (name: string, includes: string[], connectionName: string) => ({
+      path: `${name}.model.lkml`,
+      name,
+      includes,
+      explores: [],
+      connectionName,
+    });
+    const view = (name: string) => ({
+      path: `views/${name}.view.lkml`,
+      name,
+      extendsFrom: [],
+      rawSqlTableName: `public.${name}`,
+    });
+    const project: ParsedLookmlProject = {
+      models: [
+        model('a_other', ['/views/**/*.view'], 'wrong_connection'),
+        model('b_main', ['/views/orders.view'], 'expected_connection'),
+      ],
+      views: [view('only_other'), view('orders')],
+      dashboards: [],
+      allPaths: ['a_other.model.lkml', 'b_main.model.lkml', 'views/only_other.view.lkml', 'views/orders.view.lkml'],
+    };
+
+    const { workUnits } = chunkLookmlProject(project, { mismatchedModelNames: new Set(['a_other']) });
+
+    expect(workUnits).toHaveLength(2);
+    expect(workUnits[0]).toMatchObject({
+      unitKey: 'lookml-a_other',
+      rawFiles: ['a_other.model.lkml', 'views/only_other.view.lkml'],
+      dependencyPaths: ['views/orders.view.lkml'],
+      slDisallowed: true,
+    });
+    expect(workUnits[1]).toMatchObject({
+      unitKey: 'lookml-b_main',
+      rawFiles: ['b_main.model.lkml', 'views/orders.view.lkml'],
+      dependencyPaths: [],
+    });
+    expect(workUnits[1].slDisallowed).toBeUndefined();
+  });
 });
 
 describe('chunkLookmlProject — re-sync', () => {
