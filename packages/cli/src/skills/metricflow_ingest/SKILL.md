@@ -80,7 +80,8 @@ The spec's worked example has `orders`, `orders_ext` (extends orders), and `metr
 
 The `model:` field on a semantic_model is a string like `ref('table_name')`, `source('src','table_name')`, or a literal. Resolve:
 
-- `ref('x')` → table name `x`. Verify via `sl_discover(x)`.
+- `ref('x')` or `ref('project', 'x')` → table name `x`. Verify via `sl_discover(x)`.
+- `ref('x', v=2)` or `ref('x', version=2)` → table name `x_v2`, dbt's default name for version 2 of `x`.
 - `source('s','t')` → table name `t`. Verify via `sl_discover(t)`.
 - Literal (no `ref(...)` / `source(...)`) → treat as the table name directly.
 

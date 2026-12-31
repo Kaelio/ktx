@@ -1,5 +1,6 @@
 import { parse as parseYaml } from 'yaml';
 import { noopLogger, type KtxLogger } from '../../../../context/core/config.js';
+import { dbtTableName } from '../../dbt-shared/refs.js';
 
 interface DimensionDefinition {
   name: string;
@@ -792,21 +793,9 @@ class MetricflowDeepParser {
     return /^[\w."`]+$/.test(expr) ? expr : `(${expr})`;
   }
 
-  /**
-   * Extract model name from ref('model_name') or source('source', 'table').
-   */
+  /** The table of a semantic model: a dbt `ref()` or `source()`, or a plain table name. */
   private extractModelRef(modelStr: string): string {
-    const refMatch = modelStr.match(/ref\s*\(\s*['"]([^'"]+)['"]\s*\)/);
-    if (refMatch) {
-      return refMatch[1];
-    }
-
-    const sourceMatch = modelStr.match(/source\s*\(\s*['"][^'"]+['"]\s*,\s*['"]([^'"]+)['"]\s*\)/);
-    if (sourceMatch) {
-      return sourceMatch[1];
-    }
-
-    return modelStr;
+    return dbtTableName(modelStr) ?? modelStr;
   }
 
   private toTitleCase(snakeCase: string): string {

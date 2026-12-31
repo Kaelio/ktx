@@ -52,6 +52,32 @@ semantic_models:
       expect(result.semanticModels[0].modelRef).toBe('events');
     });
 
+    it.each([
+      ["ref('platform', 'dim_customers')", 'dim_customers'],
+      ["ref('dim_customers', v=2)", 'dim_customers_v2'],
+      ["ref('platform', 'dim_customers', version='1.5')", 'dim_customers_v1_5'],
+    ])('extracts modelRef from %s', (model, expected) => {
+      const result = parseOne(yaml`
+semantic_models:
+  - name: customers
+    model: ${model}
+    entities:
+      - name: customer
+        type: primary
+        expr: id
+  - name: orders
+    model: ref('orders')
+    entities:
+      - name: customer
+        type: foreign
+        expr: customer_id
+`,
+      );
+
+      expect(result.semanticModels[0].modelRef).toBe(expected);
+      expect(result.relationships).toMatchObject([{ fromTable: 'orders', toTable: expected }]);
+    });
+
     it('uses raw string when model is not ref() or source()', () => {
       const result = parseOne(yaml`
 semantic_models:
