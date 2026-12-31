@@ -995,6 +995,9 @@ class SqlGenerator:
     _WEEKDAYS = frozenset(
         {"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"}
     )
+    _VALID_GRAINS = frozenset(
+        {"year", "quarter", "month", "week", "day", "hour", "minute", "second"}
+    )
 
     def _bigquery_date_part(self, granularity: str) -> str:
         # BigQuery spells a week starting on a given weekday as WEEK(MONDAY),
@@ -1008,6 +1011,13 @@ class SqlGenerator:
     def _time_trunc(self, granularity: str, field: str) -> str:
         """Generate dialect-appropriate time truncation expression."""
         g = granularity.lower()
+        # The grain is interpolated into raw SQL below, so only the fixed set of
+        # known grains (plus BigQuery's week_<weekday>) is ever allowed here;
+        # anything else is rejected before it can reach the SQL string.
+        if g not in self._VALID_GRAINS and not (
+            g.startswith("week_") and g[len("week_") :] in self._WEEKDAYS
+        ):
+            raise self._unsupported_grain(g)
         if self.dialect == "sqlite":
             return self._sqlite_time_trunc(g, field)
         if self.dialect == "bigquery":
