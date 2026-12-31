@@ -216,8 +216,16 @@ class MetricflowDeepParser {
     // Build measure→model index for cross-model metric resolution
     const measureToModel = this.buildMeasureIndex(allSemanticModels);
 
+    const nonAdditiveMeasures = new Set(
+      allRelationshipModels
+        .flatMap((model) => model.measures ?? [])
+        .filter((measure) => measure.non_additive_dimension)
+        .map((measure) => measure.name),
+    );
+    const metrics = this.dropUnsupportedMetrics(allMetrics, nonAdditiveMeasures, warnings);
+
     // Absorb simple metrics as labels on existing measures, identify cross-model derived metrics
-    const crossModelMetrics = this.resolveMetrics(allMetrics, measureToModel, allSemanticModels, warnings);
+    const crossModelMetrics = this.resolveMetrics(metrics, measureToModel, allSemanticModels);
     const relationships = this.deduplicateRelationships(this.extractRelationships(allRelationshipModels));
 
     this.logger.log(
@@ -297,6 +305,14 @@ class MetricflowDeepParser {
 
   private convertMeasure(m: MetricFlowMeasure, warnings: string[]): MeasureDefinition | null {
     const column = m.expr ?? m.name;
+
+    // A plain sum would add up a balance once for every day it was recorded.
+    if (m.non_additive_dimension) {
+      const msg = `Measure '${m.name}': non_additive_dimension is not yet supported, skipped`;
+      this.logger.warn(msg);
+      warnings.push(msg);
+      return null;
+    }
 
     if (m.agg === 'percentile') {
       const percentile = m.agg_params?.percentile ?? 0.5;
@@ -472,8 +488,23 @@ class MetricflowDeepParser {
    * measures they would return a number that is not the metric, such as all revenue for
    * revenue to date.
    */
-  private dropUnsupportedMetrics(metrics: MetricFlowMetric[], warnings: string[]): MetricFlowMetric[] {
+  private dropUnsupportedMetrics(
+    metrics: MetricFlowMetric[],
+    nonAdditiveMeasures: Set<string>,
+    warnings: string[],
+  ): MetricFlowMetric[] {
     const reasons = new Map<string, string>();
+    const metricNames = new Set(metrics.map((metric) => metric.name));
+    const findUnsupportedInput = (metric: MetricFlowMetric): string | undefined => {
+      const measureName = this.extractMeasureName(metric.type_params.measure);
+      if (measureName && nonAdditiveMeasures.has(measureName)) {
+        return measureName;
+      }
+      // With `create_metric: true`, a measure is also a metric that the YAML doesn't list.
+      return this.getReferencedMetrics(metric).find(
+        ({ name }) => reasons.has(name) || (nonAdditiveMeasures.has(name) && !metricNames.has(name)),
+      )?.name;
+    };
     for (const metric of metrics) {
       const shifted = this.getReferencedMetrics(metric).find((ref) => ref.offset_window || ref.offset_to_grain);
       if (metric.type === 'conversion' || metric.type === 'cumulative') {
@@ -488,9 +519,9 @@ class MetricflowDeepParser {
     while (changed) {
       changed = false;
       for (const metric of metrics) {
-        const unsupported = this.getReferencedMetrics(metric).find((ref) => reasons.has(ref.name));
+        const unsupported = findUnsupportedInput(metric);
         if (unsupported && !reasons.has(metric.name)) {
-          reasons.set(metric.name, `it uses '${unsupported.name}', which is not supported`);
+          reasons.set(metric.name, `it uses '${unsupported}', which is not supported`);
           changed = true;
         }
       }
@@ -568,13 +599,11 @@ class MetricflowDeepParser {
   }
 
   private resolveMetrics(
-    allMetrics: MetricFlowMetric[],
+    metrics: MetricFlowMetric[],
     measureToModel: Map<string, string>,
     models: ParsedSemanticModel[],
-    warnings: string[],
   ): ParsedCrossModelMetric[] {
     const crossModelMetrics: ParsedCrossModelMetric[] = [];
-    const metrics = this.dropUnsupportedMetrics(allMetrics, warnings);
     const renamedMeasures = this.renameShadowedMeasures(metrics, measureToModel, models);
 
     // Build metric→model index from simple metrics (needed for derived-of-derived resolution)
