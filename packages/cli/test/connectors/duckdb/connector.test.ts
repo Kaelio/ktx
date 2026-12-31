@@ -165,6 +165,26 @@ describe('KtxDuckDbScanConnector', () => {
     await c.cleanup();
   });
 
+  it('reads foreign keys with the names of the columns and referenced table as they were created', async () => {
+    const casingPath = join(dir, 'casing.duckdb');
+    const instance = await DuckDBInstance.create(casingPath);
+    const connection = await instance.connect();
+    await connection.run('CREATE TABLE Regions (Country VARCHAR, Code VARCHAR, PRIMARY KEY (Country, Code))');
+    await connection.run(
+      'CREATE TABLE stores (Land VARCHAR, area VARCHAR, FOREIGN KEY (land, area) REFERENCES regions(COUNTRY, code))',
+    );
+    connection.closeSync();
+    instance.closeSync();
+    const c = connector({ driver: 'duckdb', path: casingPath });
+    const snapshot = await c.introspect({ connectionId: 'warehouse', driver: 'duckdb' }, { runId: 't' });
+    const stores = snapshot.tables.find((t) => t.name === 'stores');
+    expect(stores?.foreignKeys.map((fk) => [fk.fromColumn, fk.toTable, fk.toColumn])).toEqual([
+      ['Land', 'Regions', 'Country'],
+      ['area', 'Regions', 'Code'],
+    ]);
+    await c.cleanup();
+  });
+
   it('lists tables', async () => {
     const c = connector();
     const tables = (await c.listTables()).map((t) => t.name).sort();

@@ -391,15 +391,31 @@ export class KtxDuckDbScanConnector implements KtxScanConnector {
     // information_schema.constraint_column_usage in DuckDB returns the constrained
     // columns (source), not the referenced columns. Use duckdb_constraints() which
     // exposes constraint_column_names and referenced_column_names directly.
+    // It spells names as the FOREIGN KEY clause does, but DuckDB ignores case in
+    // names, so the joins look up the names the tables were created with.
     const result = await this.query(
-      `SELECT unnest(constraint_column_names) AS from_column,
-              referenced_table,
-              unnest(referenced_column_names) AS to_column,
-              constraint_name
-       FROM duckdb_constraints()
-       WHERE schema_name = '${MAIN_SCHEMA}'
-         AND table_name = '${tableName.replaceAll("'", "''")}'
-         AND constraint_type = 'FOREIGN KEY'`,
+      `SELECT from_columns.column_name, to_columns.table_name, to_columns.column_name, keys.constraint_name
+       FROM (
+         SELECT constraint_index,
+                constraint_name,
+                referenced_table,
+                unnest(constraint_column_names) AS from_column,
+                unnest(referenced_column_names) AS to_column,
+                generate_subscripts(constraint_column_names, 1) AS position
+         FROM duckdb_constraints()
+         WHERE schema_name = '${MAIN_SCHEMA}'
+           AND table_name = '${tableName.replaceAll("'", "''")}'
+           AND constraint_type = 'FOREIGN KEY'
+       ) keys
+       JOIN information_schema.columns from_columns
+         ON from_columns.table_schema = '${MAIN_SCHEMA}'
+         AND from_columns.table_name = '${tableName.replaceAll("'", "''")}'
+         AND lower(from_columns.column_name) = lower(keys.from_column)
+       JOIN information_schema.columns to_columns
+         ON to_columns.table_schema = '${MAIN_SCHEMA}'
+         AND lower(to_columns.table_name) = lower(keys.referenced_table)
+         AND lower(to_columns.column_name) = lower(keys.to_column)
+       ORDER BY keys.constraint_index, keys.position`,
     );
     return result.rows.map((row) => ({
       fromColumn: String(row[0]),

@@ -217,6 +217,33 @@ describe('KtxSqliteScanConnector', () => {
     ]);
   });
 
+  it('reads foreign keys with the names of the referenced table and columns as they were created', async () => {
+    const casingDbPath = join(tempDir, 'casing.db');
+    const casingDb = new Database(casingDbPath);
+    casingDb.exec(`
+      CREATE TABLE Customers (Id INTEGER PRIMARY KEY);
+      CREATE TABLE orders (
+        id INTEGER PRIMARY KEY,
+        Buyer INTEGER,
+        payer INTEGER REFERENCES CUSTOMERS,
+        FOREIGN KEY (buyer) REFERENCES customers(ID)
+      );
+    `);
+    casingDb.close();
+    const connector = new KtxSqliteScanConnector({
+      connectionId: 'warehouse',
+      connection: { driver: 'sqlite', path: casingDbPath },
+    });
+
+    const snapshot = await connector.introspect({ connectionId: 'warehouse', driver: 'sqlite' }, { runId: 'scan-run-1' });
+
+    const foreignKeys = snapshot.tables.find((table) => table.name === 'orders')?.foreignKeys ?? [];
+    expect(foreignKeys.map((key) => [key.fromColumn, key.toTable, key.toColumn])).toEqual([
+      ['Buyer', 'Customers', 'Id'],
+      ['payer', 'Customers', 'Id'],
+    ]);
+  });
+
   it('skips an object that fails introspection and ingests the rest with one recoverable warning', async () => {
     const brokenDbPath = join(tempDir, 'broken.db');
     const brokenDb = new Database(brokenDbPath);
