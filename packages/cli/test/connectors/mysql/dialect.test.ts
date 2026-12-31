@@ -15,6 +15,9 @@ describe('KtxMysqlDialect', () => {
 
   it('maps native MySQL types to ktx dimension types', () => {
     expect(dialect.mapToDimensionType('tinyint(1)')).toBe('boolean');
+    expect(dialect.mapToDimensionType('tinyint')).toBe('number');
+    expect(dialect.mapToDimensionType("enum('int','tinyint(1)')")).toBe('string');
+    expect(dialect.mapToDimensionType("set('int','tinyint(1)')")).toBe('string');
     expect(dialect.mapToDimensionType('int')).toBe('number');
     expect(dialect.mapToDimensionType('decimal(10,2)')).toBe('number');
     expect(dialect.mapToDimensionType('timestamp')).toBe('time');
