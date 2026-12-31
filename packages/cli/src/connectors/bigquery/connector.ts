@@ -41,6 +41,7 @@ export interface KtxBigQueryConnectionConfig {
   driver?: string;
   dataset_id?: string;
   dataset_ids?: string[];
+  project_id?: string;
   credentials_json?: string;
   location?: string;
   max_bytes_billed?: number | string;
@@ -50,9 +51,9 @@ export interface KtxBigQueryConnectionConfig {
 
 /**
  * A dataset to introspect, paired with the project that hosts it. `project`
- * defaults to the billing project (`credentials.project_id`) when an entry has
+ * defaults to the billing project (`projectId`) when an entry has
  * no `project.` prefix; a fully-qualified `project.dataset` entry resolves to
- * its own host project. Jobs always bill in `credentials.project_id`.
+ * its own host project. Jobs always bill in `projectId`.
  */
 export interface BigQueryDatasetRef {
   project: string;
@@ -61,7 +62,8 @@ export interface BigQueryDatasetRef {
 
 export interface KtxBigQueryResolvedConnectionConfig {
   projectId: string;
-  credentials: Record<string, unknown>;
+  /** Absent when Google's client library should use Application Default Credentials. */
+  credentials?: Record<string, unknown>;
   datasetIds: BigQueryDatasetRef[];
   location?: string;
 }
@@ -127,7 +129,7 @@ export interface KtxBigQueryClient {
 }
 
 export interface KtxBigQueryClientFactory {
-  createClient(input: { projectId: string; credentials: Record<string, unknown> }): KtxBigQueryClient;
+  createClient(input: { projectId: string; credentials?: Record<string, unknown> }): KtxBigQueryClient;
 }
 
 export interface KtxBigQueryScanConnectorOptions {
@@ -139,11 +141,18 @@ export interface KtxBigQueryScanConnectorOptions {
   maxBytesBilled?: number | string;
 }
 
+function serviceAccountClient(credentials: Record<string, unknown>): JWT {
+  const authClient = new JWT({ scopes: ['https://www.googleapis.com/auth/bigquery'] });
+  authClient.fromJSON(credentials);
+  return authClient;
+}
+
 class DefaultBigQueryClientFactory implements KtxBigQueryClientFactory {
-  createClient(input: { projectId: string; credentials: Record<string, unknown> }): KtxBigQueryClient {
-    const authClient = new JWT({ scopes: ['https://www.googleapis.com/auth/bigquery'] });
-    authClient.fromJSON(input.credentials);
-    const client = new BigQuery({ projectId: input.projectId, authClient });
+  createClient(input: { projectId: string; credentials?: Record<string, unknown> }): KtxBigQueryClient {
+    const client = new BigQuery({
+      projectId: input.projectId,
+      ...(input.credentials ? { authClient: serviceAccountClient(input.credentials) } : {}),
+    });
     return {
       getDatasets: (options) => client.getDatasets(options) as Promise<[Array<{ id?: string }>, ...unknown[]]>,
       dataset: (datasetId, projectId) => {
@@ -332,7 +341,34 @@ export function isKtxBigQueryConnectionConfig(
   return String(connection?.driver ?? '').toLowerCase() === 'bigquery';
 }
 
-/** @internal */
+function resolveBigQueryAuth(
+  connectionId: string,
+  connection: KtxBigQueryConnectionConfig,
+  env: NodeJS.ProcessEnv,
+): Pick<KtxBigQueryResolvedConnectionConfig, 'projectId' | 'credentials'> {
+  const field = `connections.${connectionId}`;
+  if (connection.credentials_json === undefined) {
+    const projectId = stringConfigValue(connection, 'project_id', env);
+    if (!projectId) {
+      throw new Error(
+        `BigQuery needs ${field}.project_id to use Application Default Credentials, or ${field}.credentials_json to use a service account key`,
+      );
+    }
+    return { projectId: normalizeBigQueryProjectId(projectId, `${field}.project_id`) };
+  }
+
+  // A key that is configured but empty must not fall through to whatever default credentials the machine has.
+  const credentialsJson = stringConfigValue(connection, 'credentials_json', env);
+  if (!credentialsJson) {
+    throw new Error(`${field}.credentials_json is empty. Set it, or remove it to use Application Default Credentials`);
+  }
+  const credentials = JSON.parse(credentialsJson) as Record<string, unknown>;
+  if (typeof credentials.project_id !== 'string' || !credentials.project_id) {
+    throw new Error(`Native BigQuery connector requires credentials_json.project_id for ${field}`);
+  }
+  return { projectId: credentials.project_id, credentials };
+}
+
 export function bigQueryConnectionConfigFromConfig(input: {
   connectionId: string;
   connection: KtxBigQueryConnectionConfig | undefined;
@@ -344,18 +380,15 @@ export function bigQueryConnectionConfigFromConfig(input: {
   }
 
   const env = input.env ?? process.env;
-  const credentialsJson = stringConfigValue(input.connection, 'credentials_json', env);
-  if (!credentialsJson) {
-    throw new Error(`Native BigQuery connector requires connections.${input.connectionId}.credentials_json`);
-  }
-  const credentials = JSON.parse(credentialsJson) as Record<string, unknown>;
-  const projectId = typeof credentials.project_id === 'string' ? credentials.project_id : undefined;
-  if (!projectId) {
-    throw new Error(`Native BigQuery connector requires credentials_json.project_id for connections.${input.connectionId}`);
-  }
+  const { projectId, credentials } = resolveBigQueryAuth(input.connectionId, input.connection, env);
   const resolvedDatasetIds = resolveDatasetRefs(input.connection, env, projectId, input.connectionId);
   const location = stringConfigValue(input.connection, 'location', env);
-  return { projectId, credentials, datasetIds: resolvedDatasetIds, ...(location ? { location } : {}) };
+  return {
+    projectId,
+    ...(credentials ? { credentials } : {}),
+    datasetIds: resolvedDatasetIds,
+    ...(location ? { location } : {}),
+  };
 }
 
 export class KtxBigQueryScanConnector implements KtxScanConnector {

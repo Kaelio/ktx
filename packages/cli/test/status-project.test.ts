@@ -351,6 +351,25 @@ function fakeStatusRunner(
   };
 }
 
+describe('buildProjectStatus BigQuery sign-in', () => {
+  it.each([
+    [{ project_id: 'project-1' }, 'ok', 'Application Default Credentials, project: project-1'],
+    [{ credentials_json: '{}', project_id: 'project-1' }, 'ok', 'credentials configured'],
+    [{ credentials_json: 'env:BQ_KEY', project_id: 'project-1' }, 'warn', 'credentials missing (env: BQ_KEY)'],
+    [{}, 'warn', 'project_id not set'],
+  ])('reports %j as %s', async (auth, status, detail) => {
+    const config = baseProjectConfig();
+    const project = projectWithConfig({
+      ...config,
+      connections: { bq: { driver: 'bigquery', dataset_id: 'analytics', ...auth } },
+    });
+
+    const result = await buildProjectStatus(project, { claudeCodeAuthProbe: stubClaudeCodeAuthProbe, env: {} });
+
+    expect(result.connections).toEqual([expect.objectContaining({ name: 'bq', status, detail })]);
+  });
+});
+
 describe('buildProjectStatus query history dispatch', () => {
   it('runs the shared probe for snowflake connections', async () => {
     let probeCalls = 0;

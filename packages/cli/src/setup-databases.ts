@@ -854,22 +854,38 @@ async function buildConnectionConfig(input: {
     });
   }
   if (driver === 'bigquery') {
-    const credentialsPath = await promptText(
-      prompts,
-      'Path to service account JSON file',
-      displayFileReference(stringConfigField(input.existingConnection, 'credentials_json')),
-    );
-    if (credentialsPath === undefined) return 'back';
+    const authChoice = await prompts.select({
+      message: 'How should ktx sign in to BigQuery?',
+      options: [
+        { value: 'adc', label: 'Application Default Credentials (gcloud login or attached service account)' },
+        { value: 'key', label: 'Service account JSON file' },
+        { value: 'back', label: 'Back' },
+      ],
+    });
+    if (authChoice === 'back') return 'back';
+    const usesAdc = authChoice === 'adc';
+    const auth = usesAdc
+      ? await promptText(
+          prompts,
+          'Google Cloud project ID\nQueries run in and bill to this project.',
+          stringConfigField(input.existingConnection, 'project_id'),
+        )
+      : await promptText(
+          prompts,
+          'Path to service account JSON file',
+          displayFileReference(stringConfigField(input.existingConnection, 'credentials_json')),
+        );
+    if (auth === undefined) return 'back';
     const location = await promptText(
       prompts,
       'BigQuery location\nPress Enter for US, or enter a location like EU.',
       stringConfigField(input.existingConnection, 'location') ?? 'US',
     );
     if (location === undefined) return 'back';
-    if (!credentialsPath) return null;
+    if (!auth) return null;
     return {
       driver: 'bigquery',
-      credentials_json: normalizeFileReference(credentialsPath),
+      ...(usesAdc ? { project_id: auth } : { credentials_json: normalizeFileReference(auth) }),
       ...(location ? { location } : {}),
       ...scriptedScopeConfigForDriver('bigquery', args.databaseSchemas),
     };
