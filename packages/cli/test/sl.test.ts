@@ -853,6 +853,7 @@ joins: []
           loadProject,
           createSemanticLayerCompute,
           createQueryExecutor: () => queryExecutor,
+          createSqlAnalysis: () => ({ analyzeForFingerprint: vi.fn(), analyzeBatch: vi.fn(), validateReadOnly: vi.fn(async () => ({ ok: true })) }),
         },
       ),
     ).resolves.toBe(0);
@@ -947,7 +948,10 @@ joins: []
         runtimeInstallPolicy: 'auto',
       },
       { stdout, stderr },
-      { createSemanticLayerCompute },
+      {
+        createSemanticLayerCompute,
+        createSqlAnalysis: () => ({ analyzeForFingerprint: vi.fn(), analyzeBatch: vi.fn(), validateReadOnly: vi.fn(async () => ({ ok: true })) }),
+      },
     );
 
     expect(stderr.write).not.toHaveBeenCalled();
