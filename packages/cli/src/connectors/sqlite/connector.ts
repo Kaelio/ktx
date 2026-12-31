@@ -464,7 +464,10 @@ export class KtxSqliteScanConnector implements KtxScanConnector {
       .sort((a, b) => a.id - b.id || a.seq - b.seq)
       .flatMap((row) => {
         // `REFERENCES parent` without columns has no target column and means the parent's primary key.
-        const toColumn = row.to ?? this.primaryKeyColumns(database, row.table)[row.seq];
+        const toColumn =
+          row.to === null
+            ? this.primaryKeyColumns(database, row.table)[row.seq]
+            : this.createdColumnName(database, row.table, row.to);
         if (toColumn === undefined) {
           return [];
         }
@@ -472,12 +475,27 @@ export class KtxSqliteScanConnector implements KtxScanConnector {
           fromColumn: row.from,
           toCatalog: null,
           toDb: null,
-          toTable: row.table,
+          toTable: this.createdTableName(database, row.table),
           toColumn,
           // SQLite does not report constraint names, so a key with several columns gets one from its id.
           constraintName: multiColumnIds.has(row.id) ? `foreign_key_${row.id}` : null,
         };
       });
+  }
+
+  /** foreign_key_list spells the target as the REFERENCES clause does, but SQLite ignores case in names. */
+  private createdTableName(database: Database.Database, table: string): string {
+    const row = database
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE`)
+      .get(table) as { name: string } | undefined;
+    return row?.name ?? table;
+  }
+
+  private createdColumnName(database: Database.Database, table: string, column: string): string {
+    const row = database
+      .prepare(`SELECT name FROM pragma_table_xinfo(?) WHERE name = ? COLLATE NOCASE`)
+      .get(table, column) as { name: string } | undefined;
+    return row?.name ?? column;
   }
 
   /** table_info leaves out generated columns. Of the hidden values, only 1 marks a column that isn't data. */
