@@ -26,6 +26,7 @@ from semantic_layer.models import (
 )
 from semantic_layer.parser import (
     ExpressionParser,
+    _strip_quotes,
     aggregate_key,
     outermost_aggregates,
     parse_predicate,
@@ -44,6 +45,19 @@ from semantic_layer.parser import (
 #   functions (e.g. BigQuery `TIMESTAMP_SUB`, Snowflake `DATEADD`) survive.
 
 logger = logging.getLogger(__name__)
+
+
+def _contains_sql_comment(text: str, dialect: str) -> bool:
+    """True if the text carries a comment, using the dialect's own tokenizer so
+    every comment form (`--`, `/* */`, `#`, and comments after dialect-specific
+    quoting like E'' or $$) is caught. A tokenizer failure is left for the parse
+    step to reject."""
+    try:
+        tokens = sqlglot.tokenize(text, read=dialect)
+    except (ParseError, TokenError):
+        return False
+    return any(token.comments for token in tokens)
+
 
 # Aggregates whose result stays the same when a row is repeated.
 _IGNORES_REPEATS = (
@@ -96,6 +110,7 @@ class QueryPlanner:
         if query.predefined_measures_only:
             self._reject_composed_measures(raw_measures)
             self._reject_composed_filter_aggregates(query.filters)
+            self._reject_raw_sql_query_inputs(query.filters, dimensions)
 
         raw_measures = self._split_measures_across_sources(raw_measures, dimensions)
 
@@ -472,6 +487,295 @@ class QueryPlanner:
             f"dimensions or columns, or compare a predefined measure by name "
             f"(e.g. 'orders.revenue > 100')."
         )
+
+    # Keys a caller filter (SELECT <proj> WHERE <expr>) or dimension
+    # (SELECT <field>) may carry; any other clause means the caller closed the
+    # WHERE/projection and appended SQL (UNION, ORDER BY, LIMIT, FOR UPDATE, ...).
+    _FILTER_SELECT_ARGS = frozenset({"expressions", "where"})
+    _DIMENSION_SELECT_ARGS = frozenset({"expressions"})
+
+    # Pure scalar functions a caller predicate/expression may use, by sqlglot's
+    # canonical sql_name(). Everything else — aggregates, engine-specific I/O
+    # (read_csv, read_parquet, pg_read_file, dblink, ...), and unknown functions
+    # (sql_name ANONYMOUS) — is refused, so file/SQL-executing functions cannot
+    # slip in on a typed node.
+    _SAFE_FUNCTION_NAMES = frozenset(
+        {
+            "case",
+            "convert",
+            "contains",
+            "array",
+            "date",
+            "now",
+            "datetime_add",
+            "datetime_sub",
+            "timestamp_add",
+            "timestamp_sub",
+            "timestampdiff",
+            "date_from_parts",
+            "ts_or_ds_to_timestamp",
+            "time_str_to_time",
+            "day_of_week",
+            "lower",
+            "upper",
+            "trim",
+            "ltrim",
+            "rtrim",
+            "btrim",
+            "length",
+            "char_length",
+            "character_length",
+            "substring",
+            "substr",
+            "left",
+            "right",
+            "concat",
+            "concat_ws",
+            "replace",
+            "pad",
+            "lpad",
+            "rpad",
+            "initcap",
+            "reverse",
+            "split_part",
+            "str_position",
+            "position",
+            "strpos",
+            "instr",
+            "regexp_replace",
+            "starts_with",
+            "char",
+            "chr",
+            "ascii",
+            "coalesce",
+            "nullif",
+            "ifnull",
+            "nvl",
+            "nvl2",
+            "greatest",
+            "least",
+            "if",
+            "iif",
+            "abs",
+            "round",
+            "floor",
+            "ceil",
+            "ceiling",
+            "mod",
+            "power",
+            "pow",
+            "sqrt",
+            "sign",
+            "trunc",
+            "ln",
+            "log",
+            "log10",
+            "exp",
+            "cast",
+            "try_cast",
+            "extract",
+            "date_part",
+            "date_trunc",
+            "timestamp_trunc",
+            "datetime_trunc",
+            "current_date",
+            "current_timestamp",
+            "current_time",
+            "now",
+            "date_add",
+            "date_sub",
+            "dateadd",
+            "datesub",
+            "datediff",
+            "date_diff",
+            "to_date",
+            "str_to_date",
+            "ts_or_ds_to_date",
+            "to_timestamp",
+            "to_char",
+            "time_to_str",
+            "strftime",
+            "year",
+            "month",
+            "day",
+            "hour",
+            "minute",
+            "second",
+            "quarter",
+            "week",
+            "weekofyear",
+            "dayofweek",
+            "dayofmonth",
+            "dayofyear",
+            "last_day",
+            "make_date",
+        }
+    )
+
+    _POLICY_PREFIX = (
+        "Only predefined semantic-layer measures can be queried on this "
+        "connection (query_policy: semantic-layer-only); "
+    )
+    _POLICY_HINT = (
+        " Filter on declared dimensions or columns, or compare a predefined "
+        "measure by name (e.g. 'orders.revenue > 100')."
+    )
+
+    def _reject_raw_sql_query_inputs(
+        self, filters: list[str], dimensions: list[QueryDimension]
+    ) -> None:
+        # Caller-supplied filters and dimensions are interpolated into the
+        # generated SQL, so under semantic-layer-only each must be one plain
+        # predicate / expression over declared, visible columns and measures:
+        # no extra clause or statement, no subquery or table, no engine-specific
+        # function, no comment. Declared measure/segment expressions are not
+        # caller input and are unaffected.
+        for f in filters:
+            if f and f.strip():
+                self._reject_raw_sql_input(f, kind="filter")
+        for dimension in dimensions:
+            field = dimension.field
+            if field and field.strip():
+                self._reject_raw_sql_input(field, kind="dimension")
+
+    def _reject_raw_sql_input(self, expr: str, *, kind: str) -> None:
+        prefix = self._POLICY_PREFIX
+        hint = self._POLICY_HINT
+        # Scanned on the raw text, not the parsed tree: sqlglot silently drops a
+        # comment inside a call like lower(/* x */ col), but in the interpolated
+        # SQL a comment can still hide appended tokens.
+        if _contains_sql_comment(expr, self.dialect):
+            raise ValueError(f"{prefix}a {kind} may not contain comments: '{expr}'.")
+        wrapped = f"SELECT * WHERE {expr}" if kind == "filter" else f"SELECT {expr}"
+        try:
+            statements = [s for s in sqlglot.parse(wrapped, read=self.dialect) if s]
+        except (ParseError, TokenError) as err:
+            raise ValueError(
+                f"{prefix}a {kind} could not be parsed: '{expr}'."
+            ) from err
+        # Exactly one plain SELECT: a set operation (UNION ...) parses to a
+        # non-Select top node, and a second statement adds to the list.
+        if len(statements) != 1 or type(statements[0]) is not exp.Select:
+            raise ValueError(
+                f"{prefix}a {kind} must be a single expression, not additional "
+                f"SQL: '{expr}'.{hint}"
+            )
+        select = statements[0]
+        allowed = (
+            self._FILTER_SELECT_ARGS
+            if kind == "filter"
+            else self._DIMENSION_SELECT_ARGS
+        )
+        if any(value and key not in allowed for key, value in select.args.items()):
+            raise ValueError(
+                f"{prefix}a {kind} may not add clauses such as UNION, ORDER BY, "
+                f"GROUP BY, LIMIT or FOR UPDATE: '{expr}'.{hint}"
+            )
+        if kind == "filter":
+            node = select.args["where"].this
+        else:
+            projections = select.expressions
+            if len(projections) != 1:
+                raise ValueError(
+                    f"{prefix}a dimension must be a single expression: '{expr}'.{hint}"
+                )
+            node = projections[0]
+        self._reject_unsafe_sql_nodes(node, expr, kind)
+
+    def _reject_unsafe_sql_nodes(
+        self, node: exp.Expression, expr: str, kind: str
+    ) -> None:
+        prefix = self._POLICY_PREFIX
+        hint = self._POLICY_HINT
+        valid_bare = self._declared_bare_names()
+        for sub in node.walk():
+            if isinstance(sub, (exp.Select, exp.Subquery, exp.Table)):
+                raise ValueError(
+                    f"{prefix}a {kind} may not contain a subquery or table "
+                    f"reference: '{expr}'.{hint}"
+                )
+            # `*` (and `tbl.*`), DuckDB's COLUMNS(...), @@-style session
+            # parameters (SessionParameter is not a Parameter subclass), and
+            # placeholders read columns or state the model never declared.
+            if isinstance(
+                sub,
+                (
+                    exp.Star,
+                    exp.Columns,
+                    exp.Parameter,
+                    exp.SessionParameter,
+                    exp.Placeholder,
+                ),
+            ):
+                raise ValueError(
+                    f"{prefix}a {kind} may only name declared columns and "
+                    f"measures: '{expr}'.{hint}"
+                )
+            # Only pure scalar functions on the allowlist are allowed. The name
+            # is the raw name for an unknown function (sql_name is ANONYMOUS) and
+            # the canonical sql_name otherwise, so file/SQL readers are refused
+            # whether unknown (pg_read_file, dblink) or typed (read_csv), while a
+            # legitimate function sqlglot leaves unknown (e.g. MySQL now) still
+            # resolves by name. AND/OR parse as Binary functions, so operators
+            # (Binary/Unary) are not gated here.
+            if isinstance(sub, exp.Func) and not isinstance(
+                sub, (exp.Binary, exp.Unary)
+            ):
+                # A schema-qualified call (schema.now()) parses as a function
+                # under exp.Dot; its own name matches the allowlist but the
+                # database runs the schema's custom function, so refuse it.
+                if isinstance(sub.parent, exp.Dot):
+                    raise ValueError(
+                        f"{prefix}a {kind} may not call this function: '{expr}'.{hint}"
+                    )
+                fname = (
+                    sub.name if isinstance(sub, exp.Anonymous) else sub.sql_name()
+                ).lower()
+                if fname not in self._SAFE_FUNCTION_NAMES:
+                    raise ValueError(
+                        f"{prefix}a {kind} may not call this function: '{expr}'.{hint}"
+                    )
+            if isinstance(sub, exp.Column):
+                name = _strip_quotes(sub.name)
+                if sub.table:
+                    source = _strip_quotes(sub.table)
+                    resolved = self.graph.alias_map.get(source, source)
+                    if not self._is_declared_visible(resolved, name):
+                        raise ValueError(
+                            f"{prefix}'{source}.{name}' is not a declared, visible "
+                            f"column or measure.{hint}"
+                        )
+                elif name not in valid_bare:
+                    raise ValueError(
+                        f"{prefix}'{name}' is not a declared, visible column or "
+                        f"measure.{hint}"
+                    )
+
+    def _declared_bare_names(self) -> set[str]:
+        """Unqualified names a caller filter or dimension may use under the
+        policy: every visible column and every measure, across all sources,
+        minus any name hidden in some source (a bare reference cannot be pinned
+        to a source, so a hidden column must be reached by qualified name or not
+        at all)."""
+        valid: set[str] = set()
+        hidden: set[str] = set()
+        for source in self.sources.values():
+            for col in source.columns:
+                if col.visibility == ColumnVisibility.HIDDEN:
+                    hidden.add(col.name)
+                else:
+                    valid.add(col.name)
+            valid.update(measure.name for measure in source.measures)
+        return valid - hidden
+
+    def _is_declared_visible(self, resolved_source: str, name: str) -> bool:
+        source = self.sources.get(resolved_source)
+        if source is None:
+            return False
+        for col in source.columns:
+            if col.name == name:
+                return col.visibility != ColumnVisibility.HIDDEN
+        return any(measure.name == name for measure in source.measures)
 
     def _name_predefined_measures(
         self, raw: list[str | dict]
@@ -1659,10 +1963,12 @@ class QueryPlanner:
         """Reject queries that reference hidden columns."""
         # Build a set of hidden columns: {source_name: {col_name, ...}}
         hidden: dict[str, set[str]] = {}
+        hidden_names: set[str] = set()
         for source in self.sources.values():
             for col in source.columns:
                 if col.visibility == ColumnVisibility.HIDDEN:
                     hidden.setdefault(source.name, set()).add(col.name)
+                    hidden_names.add(col.name)
 
         if not hidden:
             return
@@ -1682,6 +1988,8 @@ class QueryPlanner:
         all_exprs.extend(query.filters)
 
         for expr in all_exprs:
+            if not expr or not expr.strip():
+                continue
             parsed = self.parser.parse(expr)
             for col_ref in parsed.column_refs:
                 source_name, col_name = col_ref.split(".", 1)
@@ -1690,6 +1998,19 @@ class QueryPlanner:
                     raise ValueError(
                         f"Column '{source_name}.{col_name}' is hidden and cannot be queried"
                     )
+            # A bare name resolves against every source, so refuse it whenever it
+            # is hidden in any source — a visible column of the same name
+            # elsewhere does not make the hidden one reachable unqualified.
+            try:
+                node = parse_predicate(expr, self.dialect)
+            except (ParseError, TokenError):
+                continue
+            for col in node.find_all(exp.Column):
+                if col.table:
+                    continue
+                bare = _strip_quotes(col.name)
+                if bare in hidden_names:
+                    raise ValueError(f"Column '{bare}' is hidden and cannot be queried")
 
     def _build_columns(
         self,
