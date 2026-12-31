@@ -214,7 +214,7 @@ describe('MCP managed daemon recovery through production wiring', () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  it('recovers sql_execution after the recorded daemon is replaced while sl_query stays on the subprocess', async () => {
+  it('recovers sql_execution after the recorded daemon is replaced and sl_query uses it only for the read-only check', async () => {
     const original = await startFakeDaemonServer();
     const replacement = await startFakeDaemonServer();
     await recordDaemon(original, '2026-05-11T00:00:01.000Z');
@@ -234,14 +234,16 @@ describe('MCP managed daemon recovery through production wiring', () => {
     expect(stderr).toContain(`ktx daemon at ${original.baseUrl} (pid ${sleeper.pid}) refused the connection (ECONNREFUSED)`);
     expect(stderr).toContain(`Using existing ktx daemon: ${replacement.baseUrl}`);
 
-    const daemonRequestCount = original.requests.length + replacement.requests.length;
+    const originalRequestCount = original.requests.length;
+    const replacementRequests = [...replacement.requests];
     const semanticQuery = await client.callTool({
       name: 'sl_query',
       arguments: { connectionId: 'warehouse', measures: ['orders.order_count'] },
     });
     expect(semanticQuery.isError).not.toBe(true);
     expect(textOf(semanticQuery)).toContain('order_count');
-    expect(original.requests.length + replacement.requests.length).toBe(daemonRequestCount);
+    expect(original.requests).toHaveLength(originalRequestCount);
+    expect(replacement.requests).toEqual([...replacementRequests, 'POST /sql/validate-read-only']);
 
     expect(stdoutWrite).not.toHaveBeenCalled();
     const events = telemetry.emitTelemetryEvent.mock.calls.map(([input]) => input);
