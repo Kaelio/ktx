@@ -12,7 +12,6 @@ describe('BigQueryJobsByProjectProbeRunner', () => {
     const runner = new BigQueryJobsByProjectProbeRunner({
       createReader,
       createClient: () => ({ client: { executeQuery: vi.fn() }, cleanup }),
-      resolveReference: () => '{"project_id":"project-1"}',
     });
 
     await expect(
@@ -24,7 +23,7 @@ describe('BigQueryJobsByProjectProbeRunner', () => {
           credentials_json: 'env:BQ_CREDENTIALS_JSON',
           location: 'EU',
         },
-        env: {},
+        env: { BQ_CREDENTIALS_JSON: '{"project_id":"project-1"}' },
       }),
     ).resolves.toEqual({ warnings: [], info: ['region: eu'] });
     expect(createReader).toHaveBeenCalledWith({ projectId: 'project-1', region: 'EU' });
@@ -32,14 +31,13 @@ describe('BigQueryJobsByProjectProbeRunner', () => {
     expect(cleanup).toHaveBeenCalledOnce();
   });
 
-  it('uses us as the default BigQuery region', async () => {
+  it('uses us as the default BigQuery region and works with default credentials', async () => {
     const createReader = vi.fn(() => ({
       probe: vi.fn(async () => ({ warnings: [], info: [] })),
     }));
     const runner = new BigQueryJobsByProjectProbeRunner({
       createReader,
       createClient: () => ({ client: {}, cleanup: vi.fn(async () => undefined) }),
-      resolveReference: () => '{"project_id":"project-1"}',
     });
 
     await runner.run({
@@ -47,7 +45,7 @@ describe('BigQueryJobsByProjectProbeRunner', () => {
       connectionId: 'bq',
       connection: {
         driver: 'bigquery',
-        credentials_json: '{"project_id":"project-1"}',
+        project_id: 'project-1',
       },
       env: {},
     });
@@ -59,7 +57,6 @@ describe('BigQueryJobsByProjectProbeRunner', () => {
     const runner = new BigQueryJobsByProjectProbeRunner({
       createReader: vi.fn(),
       createClient: () => ({ client: {}, cleanup: vi.fn() }),
-      resolveReference: () => '{"client_email":"svc@example.test"}',
     });
 
     await expect(
@@ -70,9 +67,9 @@ describe('BigQueryJobsByProjectProbeRunner', () => {
           driver: 'bigquery',
           credentials_json: 'env:BQ_CREDENTIALS_JSON',
         },
-        env: {},
+        env: { BQ_CREDENTIALS_JSON: '{"client_email":"svc@example.test"}' },
       }),
-    ).rejects.toThrow('Query history BigQuery connection bq requires credentials_json.project_id');
+    ).rejects.toThrow('requires credentials_json.project_id for connections.bq');
   });
 
   it('formats successful BigQuery details', () => {

@@ -124,6 +124,44 @@ describe('KtxBigQueryScanConnector', () => {
     });
   });
 
+  it('uses default credentials in project_id when no key is configured', () => {
+    const resolved = bigQueryConnectionConfigFromConfig({
+      connectionId: 'warehouse',
+      connection: { driver: 'bigquery', project_id: 'env:BQ_PROJECT', dataset_ids: ['analytics', 'other.sales'] },
+      env: { BQ_PROJECT: 'project-1' },
+    });
+
+    expect(resolved).toEqual({
+      projectId: 'project-1',
+      datasetIds: [
+        { project: 'project-1', dataset: 'analytics' },
+        { project: 'other', dataset: 'sales' },
+      ],
+    });
+  });
+
+  it('keeps using the project of a configured key over project_id', () => {
+    expect(
+      bigQueryConnectionConfigFromConfig({
+        connectionId: 'warehouse',
+        connection: { ...connection, project_id: 'mapping-only' },
+      }).projectId,
+    ).toBe('project-1');
+  });
+
+  it.each([
+    [{ credentials_json: 'env:BQ_KEY', project_id: 'project-1' }, 'connections.warehouse.credentials_json is empty'],
+    [{}, 'BigQuery needs connections.warehouse.project_id to use Application Default Credentials'],
+  ])('rejects %j instead of guessing credentials', (auth, message) => {
+    expect(() =>
+      bigQueryConnectionConfigFromConfig({
+        connectionId: 'warehouse',
+        connection: { driver: 'bigquery', dataset_id: 'analytics', ...auth },
+        env: {},
+      }),
+    ).toThrow(message);
+  });
+
   it('parses project.dataset entries to host-project pairs and rejects malformed entries', () => {
     expect(
       bigQueryConnectionConfigFromConfig({

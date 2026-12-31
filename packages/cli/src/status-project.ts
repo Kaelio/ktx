@@ -413,10 +413,16 @@ function buildConnectionStatus(
       return warn('account not set', 'Rerun `ktx setup`');
     }
     case 'bigquery': {
-      const cred = resolveRef((conn as Record<string, unknown>).credentials_json, env);
-      if (cred.resolved.length > 0) return ok('credentials configured');
-      const hint = envHint((conn as Record<string, unknown>).credentials_json);
-      return warn(hint ? `credentials missing (env: ${hint})` : 'credentials not set', hint ? `Set ${hint}` : 'Rerun `ktx setup`');
+      const { credentials_json: credentials, project_id: projectId } = conn as Record<string, unknown>;
+      const usesKey = credentials !== undefined;
+      const ref = usesKey ? credentials : projectId;
+      const { resolved } = resolveRef(ref, env);
+      if (resolved.length > 0) {
+        return ok(usesKey ? 'credentials configured' : `Application Default Credentials, project: ${resolved}`);
+      }
+      const label = usesKey ? 'credentials' : 'project_id';
+      const hint = envHint(ref);
+      return warn(hint ? `${label} missing (env: ${hint})` : `${label} not set`, hint ? `Set ${hint}` : 'Rerun `ktx setup`');
     }
     case 'duckdb':
     case 'sqlite': {

@@ -568,7 +568,7 @@ describe('setup databases step', () => {
       },
       {
         driver: 'bigquery',
-        selectValues: ['no'],
+        selectValues: ['key', 'no'],
         textValues: ['', '/path/to/service-account.json', ''],
         expectedTextPrompts: [
           {
@@ -2028,7 +2028,7 @@ describe('setup databases step', () => {
   it('does not prompt for a bootstrap BigQuery dataset before scope discovery', async () => {
     const prompts = makePromptAdapter({
       multiselectValues: [['bigquery']],
-      selectValues: ['no', 'continue'],
+      selectValues: ['key', 'no', 'continue'],
       textValues: ['bigquery-warehouse', '/tmp/service-account.json', 'US'],
     });
     const listSchemas = vi.fn(async () => ['analytics']);
@@ -2047,6 +2047,53 @@ describe('setup databases step', () => {
 
     const textMessages = vi.mocked(prompts.text).mock.calls.map(([options]) => options.message);
     expect(textMessages).not.toContain(textInputPrompt('BigQuery dataset\nFor example analytics.'));
+  });
+
+  it.each([
+    {
+      auth: 'adc',
+      answer: 'my-gcp-project',
+      expected: { driver: 'bigquery', project_id: 'my-gcp-project', location: 'EU' },
+    },
+    {
+      auth: 'key',
+      answer: '/tmp/service-account.json',
+      expected: { driver: 'bigquery', credentials_json: 'file:/tmp/service-account.json', location: 'EU' },
+    },
+  ])('writes only the chosen BigQuery sign-in ($auth)', async ({ auth, answer, expected }) => {
+    const prompts = makePromptAdapter({
+      multiselectValues: [['bigquery']],
+      selectValues: [auth, 'no', 'continue'],
+      textValues: ['bigquery-warehouse', answer, 'EU'],
+    });
+
+    const result = await runKtxSetupDatabasesStep(
+      { projectDir: tempDir, inputMode: 'auto', skipDatabases: false, databaseSchemas: [] },
+      makeIo().io,
+      {
+        prompts,
+        testConnection: vi.fn(async () => 0),
+        scanConnection: vi.fn(async () => 0),
+        listSchemas: vi.fn(async () => ['analytics']),
+        listTables: vi.fn(async () => [
+          { catalog: 'project-1', schema: 'analytics', name: 'orders', kind: 'table' as const },
+        ]),
+        pickDatabaseScope: vi.fn(async () => ({
+          kind: 'selected' as const,
+          activeSchemas: ['analytics'],
+          enabledTables: ['analytics.orders'],
+        })),
+      },
+    );
+
+    expect(result.status).toBe('ready');
+    const project = await loadKtxProject({ projectDir: tempDir });
+    expect(project.config.connections['bigquery-warehouse']).toEqual({
+      ...expected,
+      dataset_ids: ['analytics'],
+      enabled_tables: ['analytics.orders'],
+      context: { queryHistory: { enabled: false } },
+    });
   });
 
   it('prompts for discovered Postgres schemas before the first scan', async () => {
@@ -3366,6 +3413,7 @@ describe('setup databases step', () => {
       textValues: ['/tmp/service-account.json', 'US'],
     });
     vi.mocked(prompts.select).mockImplementation(async ({ message, options }) => {
+      if (message === 'How should ktx sign in to BigQuery?') return 'key';
       if (message.startsWith('Enable query-history ingest')) return 'yes';
       if (message.includes('How much database context should ktx build?')) return 'fast';
       if (message.startsWith('Connection setup failed for analytics')) {
