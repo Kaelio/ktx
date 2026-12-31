@@ -13,6 +13,7 @@ Set `llm.provider.backend` to one of these values:
 - `anthropic`: Use the Anthropic API through `ANTHROPIC_API_KEY` or the
   configured `api_key` reference.
 - `vertex`: Use Vertex AI Anthropic models through Google Cloud credentials.
+- `bedrock`: Use Amazon Bedrock Anthropic models through AWS credentials.
 - `gateway`: Use AI Gateway-compatible Anthropic model ids.
 - `claude-code`: Use your local Claude Code session through the Claude Agent
   SDK. **ktx** strips provider-routing environment variables from child processes.
@@ -48,6 +49,31 @@ You can later assign another enabled model to an individual role in
 `ktx.yaml`. For structured extraction with Opus 5.5, your Google Cloud
 organization policy must allow the `structured_outputs` feature.
 [Google Cloud's structured output setup](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/structured-outputs#control-access)
+
+## Amazon Bedrock
+
+Choose **Amazon Bedrock** in `ktx setup` and enter the AWS region to call.
+**ktx** saves the region in `ktx.yaml` and never saves credentials. It uses a
+Bedrock API key from `AWS_BEARER_TOKEN_BEDROCK` if that is set. Otherwise it
+uses the AWS default credential chain: environment variables, the profile in
+`AWS_PROFILE`, IAM Identity Center, or the role of the machine or container. The
+identity needs `bedrock:InvokeModel` and
+`bedrock:InvokeModelWithResponseStream`.
+
+On a new project, the Bedrock preset uses the global inference profiles of
+Sonnet 5.6, Haiku 5.5, and Opus 5.5. They work in every commercial AWS region,
+and AWS can process a request in any of them. To keep requests in one geography,
+pass a regional inference profile such as `eu.anthropic.claude-sonnet-5-5`:
+
+```bash
+ktx setup --no-input --llm-backend bedrock \
+  --bedrock-region eu-central-1 \
+  --bedrock-model eu.anthropic.claude-sonnet-5-5
+```
+
+This uses one model for all roles. You can assign other models to individual
+roles in `ktx.yaml`. If your account can't use a model yet, setup shows the
+error returned by AWS.
 
 ## Claude Code
 

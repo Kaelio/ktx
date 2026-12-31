@@ -1,6 +1,8 @@
+import { createAmazonBedrockAnthropic } from '@ai-sdk/amazon-bedrock/anthropic';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { devToolsMiddleware } from '@ai-sdk/devtools';
 import { createVertexAnthropic } from '@ai-sdk/google-vertex/anthropic';
+import { fromNodeProviderChain } from '@aws-sdk/credential-providers';
 import { createGateway, generateText, wrapLanguageModel, type LanguageModel } from 'ai';
 import { createKtxToolCallRepairHandler } from './repair.js';
 import type {
@@ -15,11 +17,13 @@ import type {
 type AnthropicFactory = typeof createAnthropic;
 type AnthropicModelFactory = (modelId: string) => LanguageModel;
 type VertexAnthropicFactory = (options?: Parameters<typeof createVertexAnthropic>[0]) => AnthropicModelFactory;
+type BedrockAnthropicFactory = (options?: Parameters<typeof createAmazonBedrockAnthropic>[0]) => AnthropicModelFactory;
 type GatewayFactory = (options?: Parameters<typeof createGateway>[0]) => AnthropicModelFactory;
 
 export interface KtxLlmProviderFactoryDeps {
   createAnthropic?: (options?: Parameters<AnthropicFactory>[0]) => AnthropicModelFactory;
   createVertexAnthropic?: VertexAnthropicFactory;
+  createBedrockAnthropic?: BedrockAnthropicFactory;
   createGateway?: GatewayFactory;
   generateText?: typeof generateText;
   devtoolsEnabled?: boolean;
@@ -67,7 +71,7 @@ function providerIdFromLanguageModel(model: Exclude<LanguageModel, string>): str
 
 export function isAnthropicProtocolModel(model: LanguageModel | string): boolean {
   const modelId = modelIdFromLanguageModel(model);
-  return modelId.startsWith('claude-') || modelId.startsWith('anthropic/') || modelId.includes('/claude-');
+  return /(?:^|[./])claude-/.test(modelId);
 }
 
 class DefaultKtxLlmProvider implements KtxLlmProvider {
@@ -170,6 +174,19 @@ class DefaultKtxLlmProvider implements KtxLlmProvider {
         location: config.vertex.location,
       });
       return (modelId) => vertex(modelId);
+    }
+
+    if (config.backend === 'bedrock') {
+      if (!config.bedrock?.region) {
+        throw new Error('bedrock.region is required when ktx LLM backend is bedrock');
+      }
+      const { region } = config.bedrock;
+      const bedrock = (deps.createBedrockAnthropic ?? createAmazonBedrockAnthropic)({
+        region,
+        // The AI SDK alone reads only environment variables, not profiles, SSO or roles.
+        credentialProvider: fromNodeProviderChain({ clientConfig: { region } }),
+      });
+      return (modelId) => bedrock(modelId);
     }
 
     if (config.backend === 'gateway') {

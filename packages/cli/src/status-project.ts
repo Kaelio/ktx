@@ -262,6 +262,21 @@ async function buildLlmStatus(
     }
     return { backend, model, status: 'warn', detail: 'vertex project not configured', fix: 'Rerun `ktx setup`' };
   }
+  if (backend === 'bedrock') {
+    const ref = config.provider.bedrock?.region;
+    const region = resolveRef(ref, env).resolved;
+    if (region.length > 0) {
+      return { backend, model, status: 'ok', detail: `region=${region}` };
+    }
+    const hint = envHint(ref);
+    return {
+      backend,
+      model,
+      status: 'warn',
+      detail: hint ? `region missing (env: ${hint})` : 'region not set',
+      fix: hint ? `Set ${hint}` : 'Rerun `ktx setup`',
+    };
+  }
   if (backend === 'gateway') {
     const ref = config.provider.gateway?.api_key;
     const resolved = resolveRef(ref, env);

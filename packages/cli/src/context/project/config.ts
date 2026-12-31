@@ -3,7 +3,7 @@ import YAML from 'yaml';
 import * as z from 'zod';
 import { connectionConfigSchema } from './driver-schemas.js';
 
-const KTX_LLM_BACKENDS = ['none', 'anthropic', 'vertex', 'gateway', 'claude-code', 'codex'] as const;
+const KTX_LLM_BACKENDS = ['none', 'anthropic', 'vertex', 'bedrock', 'gateway', 'claude-code', 'codex'] as const;
 const KTX_EMBEDDING_BACKENDS = ['none', 'openai', 'sentence-transformers'] as const;
 const KTX_PROMPT_CACHE_TTLS = ['5m', '1h'] as const;
 const KTX_ENRICHMENT_MODES = ['none', 'deterministic', 'llm'] as const;
@@ -25,6 +25,12 @@ const vertexProviderSchema = z
   })
   .describe('Google Vertex AI provider configuration.');
 
+const bedrockProviderSchema = z
+  .strictObject({
+    region: z.string().min(1).describe('AWS region for Amazon Bedrock model calls, such as us-east-1 or us-west-2. Required whenever the bedrock provider block is present.'),
+  })
+  .describe('Amazon Bedrock provider configuration.');
+
 const sentenceTransformersSchema = z
   .strictObject({
     base_url: z.string().default('').describe('Base URL of the sentence-transformers HTTP server. Leave empty (or omit) when the `ktx` CLI is expected to start and manage a local daemon for this project; programmatic consumers must populate it explicitly.'),
@@ -38,9 +44,10 @@ const llmProviderSchema = z
       .enum(KTX_LLM_BACKENDS)
       .default('none')
       .describe(
-        'LLM provider backend. "none" disables LLM features; "anthropic" / "vertex" / "gateway" require the matching nested credentials block; "claude-code" uses the local Claude Code session; "codex" uses the local Codex session.',
+        'LLM provider backend. "none" disables LLM features; "anthropic" / "vertex" / "bedrock" / "gateway" require the matching nested credentials block; "claude-code" uses the local Claude Code session; "codex" uses the local Codex session.',
       ),
     vertex: vertexProviderSchema.optional().describe('Vertex AI credentials, used when backend is "vertex".'),
+    bedrock: bedrockProviderSchema.optional().describe('Amazon Bedrock configuration, used when backend is "bedrock".'),
     anthropic: apiCredentialsSchema.optional().describe('Anthropic API credentials, used when backend is "anthropic".'),
     gateway: apiCredentialsSchema.optional().describe('AI Gateway credentials, used when backend is "gateway".'),
   })
