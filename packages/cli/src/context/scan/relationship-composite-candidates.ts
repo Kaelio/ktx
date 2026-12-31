@@ -1,6 +1,6 @@
 import type { KtxSqlDialect } from '../connections/dialects.js';
-import { incompatibleBigQueryKeyTypes } from '../connections/bigquery-types.js';
 import type { KtxEnrichedColumn, KtxEnrichedSchema, KtxEnrichedTable, KtxRelationshipType } from './enrichment-types.js';
+import { typesCompatible } from './relationship-candidates.js';
 import type { KtxRelationshipDetectionBudget } from './relationship-detection-budget.js';
 import {
   columnProfile,
@@ -9,7 +9,6 @@ import {
   type KtxRelationshipProfileArtifact,
   type KtxRelationshipReadOnlyExecutor,
 } from './relationship-profiling.js';
-import { ktxBaseType } from './type-normalization.js';
 import type { KtxProgressPort, KtxQueryResult, KtxScanContext, KtxTableRef } from './types.js';
 
 type KtxCompositeRelationshipStatus = 'accepted' | 'review' | 'rejected';
@@ -225,14 +224,6 @@ function buildCompositeCoverageSql(input: {
   ].join(' ');
 }
 
-function compatibleKeyColumns(dialect: KtxSqlDialect, source: KtxEnrichedColumn, target: KtxEnrichedColumn): boolean {
-  return (
-    source.dimensionType === target.dimensionType &&
-    (target.dimensionType !== 'time' || ktxBaseType(source.normalizedType) === ktxBaseType(target.normalizedType)) &&
-    !incompatibleBigQueryKeyTypes(dialect.type, source.nativeType, target.nativeType)
-  );
-}
-
 interface SharedColumns {
   sourceTable: KtxEnrichedTable;
   columns: KtxEnrichedColumn[];
@@ -252,7 +243,7 @@ function columnsSharedWithOtherTables(input: {
       const sourceColumns = columnsByName(sourceTable);
       const columns = candidates.filter((target) => {
         const source = sourceColumns.get(target.name);
-        return source !== undefined && compatibleKeyColumns(input.dialect, source, target);
+        return source !== undefined && typesCompatible(source, target, input.dialect.type);
       });
       return { sourceTable, columns };
     })
