@@ -228,6 +228,36 @@ describe('composite relationship discovery detector', () => {
     },
   );
 
+  it('accepts a composite key whose component is boolean in one table and a number in the other on MySQL', async () => {
+    const fixtureRoot = new URL('../../fixtures/relationship-benchmarks', import.meta.url);
+    const fixture = await loadKtxRelationshipBenchmarkFixture(join(fixtureRoot.pathname, 'composite_keys_no_declared_constraints'));
+    const snapshot = maskKtxRelationshipBenchmarkSnapshot(fixture.snapshot, 'declared_pks_and_declared_fks_removed');
+    const schema = snapshotToKtxEnrichedSchema(snapshot, new Map());
+    const executor = new TestSqliteExecutor(fixture.dataPath!);
+    const dialect = getSqlDialectForDriver('mysql');
+    const ctx = { runId: 'mixed-bool-number-key' };
+    try {
+      const profiles = await profileKtxRelationshipSchema({
+        connectionId: snapshot.connectionId, driver: snapshot.driver, dialect: getSqlDialectForDriver(snapshot.driver), schema, executor, ctx,
+      });
+      for (const table of schema.tables) {
+        // TINYINT(1) scans as boolean (#551) while the parent key stays INT/number;
+        // MySQL still compares them, so the join must not be dropped on the type mismatch.
+        const key = table.columns.find((item) => item.name === 'order_id')!;
+        const native = table.ref.name === 'order_lines' ? 'TINYINT(1)' : 'INT';
+        key.nativeType = native;
+        key.normalizedType = dialect.mapDataType(native);
+        key.dimensionType = dialect.mapToDimensionType(native);
+      }
+      const result = await discoverKtxCompositeRelationships({
+        connectionId: snapshot.connectionId, dialect, schema, profiles, executor, ctx,
+      });
+      expect(result.relationships).toHaveLength(1);
+    } finally {
+      executor.close();
+    }
+  });
+
   it('infers composite primary keys and validates composite foreign keys from row evidence', async () => {
     const fixtureRoot = new URL('../../fixtures/relationship-benchmarks', import.meta.url);
     const fixture = await loadKtxRelationshipBenchmarkFixture(

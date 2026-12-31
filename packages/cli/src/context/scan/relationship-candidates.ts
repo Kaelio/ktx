@@ -141,7 +141,7 @@ function columnSuffixMatchesTarget(input: { fromColumn: KtxEnrichedColumn; toCol
   return source !== target && target.length > 0 && source.endsWith(`_${target}`);
 }
 
-function typesCompatible(left: KtxEnrichedColumn, right: KtxEnrichedColumn, driver?: KtxConnectionDriver): boolean {
+export function typesCompatible(left: KtxEnrichedColumn, right: KtxEnrichedColumn, driver?: KtxConnectionDriver): boolean {
   if (incompatibleBigQueryKeyTypes(driver, left.nativeType, right.nativeType)) {
     return false;
   }
