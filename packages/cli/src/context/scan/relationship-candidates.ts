@@ -91,11 +91,8 @@ interface KtxRelationshipTargetKeyEvidence {
   reasons: string[];
 }
 
-// Any width, signed or not: databases compare integer types with each other.
-// Any two numeric base types (integer, decimal, or floating-point) join-compare
-// across engines, so they count as one family; a real boolean (bool/boolean)
-// stays out, which keeps Postgres bool incompatible with int while MySQL
-// TINYINT(1) (base type tinyint) is compatible.
+// Databases compare any two number types with each other, whatever their width or scale.
+// Booleans stay out: Postgres won't compare bool to int, and MySQL's BOOLEAN has base type tinyint.
 const NUMBER_TYPE =
   /^(?:u?(?:tiny|small|medium|big|huge)?int(?:eger)?\d*(?: unsigned)?|number|numeric|bignumeric|decimal|dec|fixed|money|smallmoney|float\d*|double(?: precision)?|real)$/;
 const STRING_TYPES = new Set([
