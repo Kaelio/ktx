@@ -52,7 +52,7 @@ async function collectLkmlFiles(stagedDir: string): Promise<string[]> {
       continue;
     }
     const abs = join(entry.parentPath, entry.name);
-    paths.push(relative(stagedDir, abs));
+    paths.push(relative(stagedDir, abs).replace(/\\/g, '/'));
   }
   paths.sort();
   return paths;

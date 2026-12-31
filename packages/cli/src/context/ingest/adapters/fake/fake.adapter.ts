@@ -21,7 +21,7 @@ export class FakeSourceAdapter implements SourceAdapter {
       const entries = await readdir(join(stagedDir, subDir), { withFileTypes: true, recursive: true });
       const rawFiles = entries
         .filter((e) => e.isFile())
-        .map((e) => relative(stagedDir, join(e.parentPath, e.name)))
+        .map((e) => relative(stagedDir, join(e.parentPath, e.name)).replace(/\\/g, '/'))
         .sort();
       if (rawFiles.length === 0) {
         continue;
