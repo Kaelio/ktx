@@ -9,6 +9,7 @@ import { notFound, redirect } from "next/navigation";
 import defaultMdxComponents from "fumadocs-ui/mdx";
 import { CodeBlock } from "@/components/code-block";
 import { DocsPageActions } from "@/components/docs-page-actions";
+import { DocsPageFeedback } from "@/components/docs-page-feedback";
 import { readDocsPageMarkdown } from "@/lib/docs-markdown";
 
 const docsIndexPath = "/docs/getting-started/introduction";
@@ -54,6 +55,11 @@ export default async function Page(props: {
       <DocsBody className="min-w-0 max-w-full wrap-anywhere">
         <MDX components={{ ...defaultMdxComponents, pre: CodeBlock }} />
       </DocsBody>
+      <DocsPageFeedback
+        title={page.data.title}
+        path={page.path}
+        url={page.url}
+      />
     </DocsPage>
   );
 }

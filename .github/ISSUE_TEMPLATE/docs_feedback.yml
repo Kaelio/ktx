@@ -1,0 +1,19 @@
+name: Docs feedback
+description: Report a mistake, a gap, or something confusing in the docs
+title: "[docs] "
+labels: ["documentation"]
+body:
+  - type: input
+    id: page
+    attributes:
+      label: Which page?
+      placeholder: https://docs.kaelio.com/ktx/docs/getting-started/quickstart
+    validations:
+      required: true
+  - type: textarea
+    id: feedback
+    attributes:
+      label: What should change?
+      description: What is wrong, missing, or unclear?
+    validations:
+      required: true
