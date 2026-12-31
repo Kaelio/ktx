@@ -79,6 +79,11 @@ ktx sl query [options]
 `--query-file` is set. `--query-file` must point to a JSON semantic query
 object.
 
+`--execute` runs the compiled SQL through the managed Python runtime, which
+first checks that the SQL is read-only (the same guard `ktx sql` applies). If
+the runtime is not installed, pass `--yes` to install it, or run
+`ktx admin runtime install --feature core --yes` beforehand.
+
 ## Examples
 
 ```bash

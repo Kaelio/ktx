@@ -1,4 +1,6 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
@@ -874,6 +876,102 @@ joins: []
       },
     });
     expect(stderr.write).not.toHaveBeenCalled();
+  });
+
+  it('runs the compiled SQL through the default read-only guard when none is injected', async () => {
+    const projectDir = join(tempDir, 'project');
+    const project = await initKtxProject({ projectDir });
+    project.config.connections.warehouse = { driver: 'postgres', url: 'postgres://example/db' };
+    await project.fileStore.writeFile(
+      'semantic-layer/warehouse/orders.yaml',
+      `name: orders
+table: public.orders
+grain: [id]
+columns:
+  - name: id
+    type: number
+measures:
+  - name: order_count
+    expr: count(*)
+joins: []
+`,
+      'ktx',
+      'ktx@example.com',
+      'Add orders source',
+    );
+
+    const compiledSql = 'select count(*) as order_count from public.orders';
+    const validateRequests: Array<{ dialect: string; sql: string }> = [];
+    const daemon = createServer((request, response) => {
+      let body = '';
+      request.on('data', (chunk) => (body += chunk));
+      request.on('end', () => {
+        response.setHeader('connection', 'close');
+        if (request.url === '/sql/validate-read-only') {
+          validateRequests.push(JSON.parse(body));
+          response.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        response.statusCode = 404;
+        response.end(JSON.stringify({ detail: 'not found' }));
+      });
+    });
+    await new Promise<void>((resolve) => daemon.listen(0, '127.0.0.1', resolve));
+    const { port } = daemon.address() as AddressInfo;
+    vi.stubEnv('KTX_SQL_ANALYSIS_URL', `http://127.0.0.1:${port}`);
+
+    const stdout = { write: vi.fn() };
+    const stderr = { write: vi.fn() };
+    const loadProject = vi.fn(async () => project);
+    const queryExecutor = {
+      execute: vi.fn(async () => ({
+        headers: ['orders.order_count'],
+        rows: [[4]],
+        totalRows: 1,
+        command: 'SELECT',
+        rowCount: 1,
+      })),
+    };
+    const createSemanticLayerCompute = vi.fn(() => ({
+      query: vi.fn(async () => ({
+        sql: compiledSql,
+        dialect: 'postgres',
+        columns: [{ name: 'orders.order_count' }],
+        plan: {},
+      })),
+      validateSources: vi.fn(),
+      generateSources: vi.fn(),
+    }));
+
+    try {
+      await expect(
+        runKtxSl(
+          {
+            command: 'query',
+            projectDir,
+            connectionId: 'warehouse',
+            query: { measures: ['orders.order_count'], dimensions: [] },
+            format: 'json',
+            execute: true,
+            maxRows: 20,
+            cliVersion: '0.2.0',
+            runtimeInstallPolicy: 'auto',
+          },
+          { stdout, stderr },
+          {
+            loadProject,
+            createSemanticLayerCompute,
+            createQueryExecutor: () => queryExecutor,
+          },
+        ),
+      ).resolves.toBe(0);
+    } finally {
+      daemon.closeAllConnections();
+      await new Promise<void>((resolve) => daemon.close(() => resolve()));
+    }
+
+    expect(validateRequests).toEqual([{ dialect: 'postgres', sql: compiledSql }]);
+    expect(queryExecutor.execute).toHaveBeenCalledTimes(1);
   });
 
   it('executes sl query against a local SQLite connection through the default executor', async () => {

@@ -149,10 +149,9 @@ export async function compileLocalSlQuery(
     throw new Error('Local semantic-layer execution requires a query executor.');
   }
 
-  // Compiled SQL embeds caller filter and dimension text, so it is not trusted
-  // ktx-internal SQL: run the same read-only guard raw SQL gets before any
-  // execution, so a lock (FOR UPDATE / TABLOCKX) smuggled through a filter
-  // cannot run under any query_policy.
+  // Compiled SQL embeds caller filter/dimension text, so it is untrusted:
+  // run the same read-only guard raw SQL gets, so a lock (FOR UPDATE /
+  // TABLOCKX) smuggled through a filter cannot run under any query_policy.
   if (!options.sqlAnalysis) {
     throw new Error('Local semantic-layer execution requires a SQL-analysis port.');
   }
