@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFile, writeFile } from "node:fs/promises";
+import { access, readFile, writeFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import { dirname, join } from "node:path";
@@ -222,6 +222,34 @@ test("/ktx/api/search returns docs search results", async () => {
     ),
     "search should return at least one docs result",
   );
+});
+
+test("docs pages link to their source and a prefilled docs issue", async () => {
+  const issueForm = await readFile(
+    new URL("../../.github/ISSUE_TEMPLATE/docs_feedback.yml", import.meta.url),
+    "utf8",
+  );
+
+  for (const slug of ["getting-started/introduction", "cli-reference/ktx"]) {
+    const url = `${docsBasePath}/docs/${slug}`;
+    const html = await (await fetch(`${docsSiteUrl}${url}`)).text();
+
+    const editPath = html.match(
+      /href="https:\/\/github\.com\/Kaelio\/ktx\/edit\/main\/([^"]+)"/,
+    )?.[1];
+    assert.ok(editPath, `${slug} should link to its source`);
+    await access(new URL(`../../${editPath}`, import.meta.url));
+
+    const issueHref = html
+      .match(/href="(https:\/\/github\.com\/Kaelio\/ktx\/issues\/new[^"]+)"/)?.[1]
+      ?.replaceAll("&amp;", "&");
+    assert.ok(issueHref, `${slug} should link to a new issue`);
+    const params = new URL(issueHref).searchParams;
+    assert.equal(params.get("template"), "docs_feedback.yml");
+    assert.match(params.get("title") ?? "", /^\[docs\] ./);
+    assert.equal(params.get("page"), `https://docs.kaelio.com${url}`);
+    assert.match(issueForm, /id: page\n/);
+  }
 });
 
 test("ktx.sh canonicalizes to a single /ktx basePath on the docs host", async () => {
