@@ -1,6 +1,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { parse as parseYaml } from 'yaml';
+import { dbtTableName } from '../../dbt-shared/refs.js';
 
 interface ParsedMetricFlowSemanticModel {
   /** Path relative to stagedDir, e.g. "models/orders.yml". */
@@ -68,19 +69,6 @@ function asStringArray(value: unknown): string[] {
     return [value];
   }
   return [];
-}
-
-/** Extract `ref('x')` / `source('s','t')` / literal from a MetricFlow `model:` field. */
-function extractModelRef(modelStr: string): string {
-  const refMatch = modelStr.match(/ref\s*\(\s*['"]([^'"]+)['"]\s*\)/);
-  if (refMatch) {
-    return refMatch[1];
-  }
-  const sourceMatch = modelStr.match(/source\s*\(\s*['"][^'"]+['"]\s*,\s*['"]([^'"]+)['"]\s*\)/);
-  if (sourceMatch) {
-    return sourceMatch[1];
-  }
-  return modelStr;
 }
 
 interface RawSemanticModel {
@@ -167,7 +155,7 @@ function parseSemanticModel(sm: RawSemanticModel, path: string): ParsedMetricFlo
   )
     .map((d) => d.name)
     .sort();
-  const modelRef = typeof sm.model === 'string' ? extractModelRef(sm.model) : '';
+  const modelRef = typeof sm.model === 'string' ? (dbtTableName(sm.model) ?? sm.model) : '';
   const extendsFrom = asStringArray(sm.extends);
   const defaultTimeDimension =
     typeof sm.defaults?.agg_time_dimension === 'string' ? sm.defaults.agg_time_dimension : null;
