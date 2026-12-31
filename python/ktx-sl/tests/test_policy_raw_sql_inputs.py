@@ -529,6 +529,52 @@ def test_allows_filter_on_disambiguated_measure_name() -> None:
     assert result.sql.strip()
 
 
+def _measure_named_like_column_engine() -> SemanticEngine:
+    # `cost` is a measure but not a declared column; a table may still have an
+    # undeclared physical `cost` column.
+    orders = SourceDefinition(
+        name="orders",
+        table="public.orders",
+        grain=["id"],
+        columns=[
+            {"name": "id", "type": "number"},
+            {"name": "amount", "type": "number"},
+        ],
+        measures=[
+            {"name": "revenue", "expr": "sum(amount)"},
+            {"name": "cost", "expr": "sum(amount)"},
+        ],
+    )
+    return SemanticEngine.from_sources({"orders": orders})
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        {"dimensions": ["cost"]},  # a measure name as a dimension reads the column
+        {"dimensions": ["cost + 0"]},
+        {"filters": ["COST = 777"]},  # wrong case is not turned into the total
+    ],
+)
+def test_rejects_measure_name_that_reads_a_raw_column(query: dict) -> None:
+    query |= {"measures": ["orders.revenue"], "predefined_measures_only": True}
+    with pytest.raises(ValueError, match="qualified"):
+        _measure_named_like_column_engine().query(query)
+
+
+def test_allows_bare_measure_in_filter_by_exact_name() -> None:
+    # The exact measure spelling in a filter is turned into its aggregate (a
+    # HAVING on sum(amount)), so it is allowed.
+    result = _measure_named_like_column_engine().query(
+        {
+            "measures": ["orders.cost"],
+            "filters": ["cost > 100"],
+            "predefined_measures_only": True,
+        }
+    )
+    assert result.sql.strip()
+
+
 def test_rejects_order_by_direction_injection() -> None:
     # direction is interpolated into ORDER BY; only asc/desc are allowed.
     with pytest.raises(ValueError, match="direction"):

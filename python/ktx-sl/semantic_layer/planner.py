@@ -651,15 +651,16 @@ class QueryPlanner:
         # A measure may be named bare in a filter (it resolves to its aggregate,
         # not a raw column): allow both source-declared names and the resolved
         # names a same-named measure from two sources is disambiguated to
-        # (orders_revenue), which filter resolution recognises.
+        # (orders_revenue), which filter resolution recognises. Matched by exact
+        # spelling, since that is what filter resolution turns into the total.
         measure_names = {
-            measure.name.lower()
+            measure.name
             for source in self.sources.values()
             for measure in source.measures
         }
         for measure in measures:
-            measure_names.add(measure.name.lower())
-            measure_names.add(measure.original_name.lower())
+            measure_names.add(measure.name)
+            measure_names.add(measure.original_name)
         for f in filters:
             if f and f.strip():
                 self._reject_raw_sql_input(
@@ -780,11 +781,14 @@ class QueryPlanner:
                             f"{prefix}'{source}.{name}' is not a declared, visible "
                             f"column or measure.{hint}"
                         )
-                # A bare column binds to whichever table the database resolves it
-                # against, which can be an undeclared physical column on another
-                # source, so a column must be qualified; only a measure (which
-                # resolves to its aggregate, not a raw column) may be named bare.
-                elif name.lower() not in measure_names:
+                # A bare name binds to whatever column the database resolves it
+                # against, which can be an undeclared physical column — even one
+                # that shares a measure's name — so a column must be qualified.
+                # Only a filter may name a measure bare, and only by the exact
+                # spelling that filter resolution turns into the aggregate (any
+                # other casing stays a raw column read); a dimension is always a
+                # column read, never a measure, so a bare dimension is refused.
+                elif kind != "filter" or name not in measure_names:
                     raise ValueError(
                         f"{prefix}column '{name}' must be written as a qualified "
                         f"'source.column' here.{hint}"
