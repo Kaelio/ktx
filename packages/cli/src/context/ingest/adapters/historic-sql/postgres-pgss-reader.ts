@@ -19,18 +19,35 @@ interface QueryResultLike {
   error?: string;
 }
 
-const STATS_INFO_SQL = 'SELECT stats_reset, dealloc FROM pg_stat_statements_info';
 const VERSION_SQL = `
 SELECT current_setting('server_version_num')::int AS server_version_num,
        version()                                  AS server_version
 `.trim();
-const EXTENSION_PROBE_SQL = 'SELECT 1 FROM pg_stat_statements LIMIT 1';
+const EXTENSION_SCHEMA_SQL = `
+SELECT n.nspname AS schema
+FROM pg_extension e
+JOIN pg_namespace n ON n.oid = e.extnamespace
+WHERE e.extname = 'pg_stat_statements'
+`.trim();
 const GRANTS_PROBE_SQL = "SELECT pg_has_role(current_user, 'pg_read_all_stats', 'USAGE') AS has_role";
 const TRACKING_PROBE_SQL = "SELECT current_setting('pg_stat_statements.track') AS track";
 const MAX_SETTING_PROBE_SQL = "SELECT current_setting('pg_stat_statements.max') AS max";
 const RECOMMENDED_PGSS_MAX = 5000;
 
-const AGGREGATE_SQL = `
+function quoteIdent(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+function statsInfoSql(statementsInfoRelation: string): string {
+  return `SELECT stats_reset, dealloc FROM ${statementsInfoRelation}`;
+}
+
+function extensionProbeSql(statementsRelation: string): string {
+  return `SELECT 1 FROM ${statementsRelation} LIMIT 1`;
+}
+
+function aggregateSql(statementsRelation: string): string {
+  return `
 SELECT queryid::text AS template_id,
        query AS canonical_sql,
        SUM(calls)::bigint AS executions,
@@ -42,13 +59,14 @@ SELECT queryid::text AS template_id,
            FILTER (WHERE userid IS NOT NULL),
          '[]'::json
        )::text AS top_users
-FROM pg_stat_statements
-LEFT JOIN pg_roles ON pg_roles.oid = pg_stat_statements.userid
+FROM ${statementsRelation} s
+LEFT JOIN pg_roles ON pg_roles.oid = s.userid
 WHERE toplevel = true
 GROUP BY queryid, query
 HAVING SUM(calls) >= $1
 ORDER BY SUM(total_exec_time) DESC
 `.trim();
+}
 
 const POSTGRES_EXTENSION_REMEDIATION = [
   'Run CREATE EXTENSION pg_stat_statements; against the connection database.',
@@ -199,6 +217,21 @@ function parseTopUsers(raw: unknown): Array<{ user: string | null; executions: n
 }
 
 export class PostgresPgssReader {
+  // The connector pins search_path to the scanned schemas, so pg_stat_statements
+  // (created in its own schema, often public) can fall outside it; resolve and
+  // qualify it from pg_extension instead of relying on the path.
+  private async resolvePgssRelations(
+    pgClient: KtxPostgresQueryClient,
+  ): Promise<{ statements: string; statementsInfo: string }> {
+    const result = await execute(pgClient, EXTENSION_SCHEMA_SQL);
+    const schema = result.rows[0] ? nullableString(value(result.rows[0], indexByHeader(result.headers), 'schema')) : null;
+    if (!schema) {
+      throw extensionMissingError(undefined);
+    }
+    const prefix = quoteIdent(schema);
+    return { statements: `${prefix}.pg_stat_statements`, statementsInfo: `${prefix}.pg_stat_statements_info` };
+  }
+
   async probe(client: unknown): Promise<PostgresPgssProbeResult> {
     const pgClient = queryClient(client);
     const versionResult = await execute(pgClient, VERSION_SQL);
@@ -217,8 +250,9 @@ export class PostgresPgssReader {
       });
     }
 
+    const { statements } = await this.resolvePgssRelations(pgClient);
     try {
-      await execute(pgClient, EXTENSION_PROBE_SQL);
+      await execute(pgClient, extensionProbeSql(statements));
     } catch (error) {
       if (isMissingPgssRelation(error)) {
         throw extensionMissingError(error);
@@ -266,10 +300,11 @@ export class PostgresPgssReader {
     config: HistoricSqlUnifiedPullConfig,
   ): AsyncIterable<AggregatedTemplate> {
     const pgClient = queryClient(client);
-    const statsResult = await execute(pgClient, STATS_INFO_SQL);
+    const { statements, statementsInfo } = await this.resolvePgssRelations(pgClient);
+    const statsResult = await execute(pgClient, statsInfoSql(statementsInfo));
     const { row: statsRow, headers: statsHeaders } = firstRow(statsResult, 'stats-info');
     const firstSeen = nullableIsoTimestamp(value(statsRow, statsHeaders, 'stats_reset')) ?? window.start.toISOString();
-    const result = await execute(pgClient, AGGREGATE_SQL, [config.minExecutions]);
+    const result = await execute(pgClient, aggregateSql(statements), [config.minExecutions]);
     const indexes = indexByHeader(result.headers);
     for (const row of result.rows) {
       yield aggregatedTemplateSchema.parse({
