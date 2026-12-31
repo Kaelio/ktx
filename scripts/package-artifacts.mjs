@@ -832,8 +832,11 @@ try {
   requireOutput('ktx sl query sqlite execute', sqliteSlQuery, /"mode": "executed"/);
   requireOutput('ktx sl query sqlite execute', sqliteSlQuery, /"driver": "sqlite"/);
   requireOutput('ktx sl query sqlite execute', sqliteSlQuery, /"rows": \\[\\s*\\[\\s*3\\s*\\]\\s*\\]/);
-  const queryDaemonStop = await run(...Object.values(pnpmCommand(['exec', 'ktx', 'admin', 'runtime', 'stop'])));
+  const queryDaemonStop = await run(
+    ...Object.values(pnpmCommand(['exec', 'ktx', 'admin', 'runtime', 'stop', '--project-dir', projectDir])),
+  );
   requireSuccess('ktx admin runtime stop after query', queryDaemonStop);
+  requireOutput('ktx admin runtime stop after query', queryDaemonStop, /Stopped ktx daemon/);
   daemonStarted = false;
   process.stdout.write('ktx sl query sqlite execute verified\\n');
 
@@ -877,6 +880,11 @@ try {
 } finally {
   if (daemonStarted) {
     await run(...Object.values(pnpmCommand(['exec', 'ktx', 'admin', 'runtime', 'stop'])));
+    await run(
+      ...Object.values(
+        pnpmCommand(['exec', 'ktx', 'admin', 'runtime', 'stop', '--project-dir', join(root, 'project')]),
+      ),
+    );
     await delay(500);
   }
   if (previousRuntimeRoot === undefined) {
