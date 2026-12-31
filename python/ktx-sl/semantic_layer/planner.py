@@ -110,7 +110,7 @@ class QueryPlanner:
         if query.predefined_measures_only:
             self._reject_composed_measures(raw_measures)
             self._reject_composed_filter_aggregates(query.filters)
-            self._reject_raw_sql_query_inputs(query.filters, dimensions)
+            self._reject_raw_sql_query_inputs(query.filters, dimensions, raw_measures)
 
         raw_measures = self._split_measures_across_sources(raw_measures, dimensions)
 
@@ -609,6 +609,21 @@ class QueryPlanner:
             "dayofyear",
             "last_day",
             "make_date",
+            "ts_or_ds_add",
+            "ts_or_ds_diff",
+            "todate",
+            "toyear",
+            "today",
+            "datetime",
+            "julianday",
+            "current_datetime",
+            "monthname",
+            "find_in_set",
+            "array_size",
+            "array_length",
+            "string_to_array",
+            "md5",
+            "age",
         }
     )
 
@@ -622,7 +637,10 @@ class QueryPlanner:
     )
 
     def _reject_raw_sql_query_inputs(
-        self, filters: list[str], dimensions: list[QueryDimension]
+        self,
+        filters: list[str],
+        dimensions: list[QueryDimension],
+        measures: list[ResolvedMeasure],
     ) -> None:
         # Caller-supplied filters and dimensions are interpolated into the
         # generated SQL, so under semantic-layer-only each must be one plain
@@ -630,15 +648,33 @@ class QueryPlanner:
         # no extra clause or statement, no subquery or table, no engine-specific
         # function, no comment. Declared measure/segment expressions are not
         # caller input and are unaffected.
+        # A measure may be named bare in a filter (it resolves to its aggregate,
+        # not a raw column): allow both source-declared names and the resolved
+        # names a same-named measure from two sources is disambiguated to
+        # (orders_revenue), which filter resolution recognises.
+        measure_names = {
+            measure.name.lower()
+            for source in self.sources.values()
+            for measure in source.measures
+        }
+        for measure in measures:
+            measure_names.add(measure.name.lower())
+            measure_names.add(measure.original_name.lower())
         for f in filters:
             if f and f.strip():
-                self._reject_raw_sql_input(f, kind="filter")
+                self._reject_raw_sql_input(
+                    f, kind="filter", measure_names=measure_names
+                )
         for dimension in dimensions:
             field = dimension.field
             if field and field.strip():
-                self._reject_raw_sql_input(field, kind="dimension")
+                self._reject_raw_sql_input(
+                    field, kind="dimension", measure_names=measure_names
+                )
 
-    def _reject_raw_sql_input(self, expr: str, *, kind: str) -> None:
+    def _reject_raw_sql_input(
+        self, expr: str, *, kind: str, measure_names: set[str]
+    ) -> None:
         prefix = self._POLICY_PREFIX
         hint = self._POLICY_HINT
         # Scanned on the raw text, not the parsed tree: sqlglot silently drops a
@@ -680,14 +716,13 @@ class QueryPlanner:
                     f"{prefix}a dimension must be a single expression: '{expr}'.{hint}"
                 )
             node = projections[0]
-        self._reject_unsafe_sql_nodes(node, expr, kind)
+        self._reject_unsafe_sql_nodes(node, expr, kind, measure_names)
 
     def _reject_unsafe_sql_nodes(
-        self, node: exp.Expression, expr: str, kind: str
+        self, node: exp.Expression, expr: str, kind: str, measure_names: set[str]
     ) -> None:
         prefix = self._POLICY_PREFIX
         hint = self._POLICY_HINT
-        valid_bare = self._declared_bare_names()
         for sub in node.walk():
             if isinstance(sub, (exp.Select, exp.Subquery, exp.Table)):
                 raise ValueError(
@@ -745,28 +780,15 @@ class QueryPlanner:
                             f"{prefix}'{source}.{name}' is not a declared, visible "
                             f"column or measure.{hint}"
                         )
-                elif name not in valid_bare:
+                # A bare column binds to whichever table the database resolves it
+                # against, which can be an undeclared physical column on another
+                # source, so a column must be qualified; only a measure (which
+                # resolves to its aggregate, not a raw column) may be named bare.
+                elif name.lower() not in measure_names:
                     raise ValueError(
-                        f"{prefix}'{name}' is not a declared, visible column or "
-                        f"measure.{hint}"
+                        f"{prefix}column '{name}' must be written as a qualified "
+                        f"'source.column' here.{hint}"
                     )
-
-    def _declared_bare_names(self) -> set[str]:
-        """Unqualified names a caller filter or dimension may use under the
-        policy: every visible column and every measure, across all sources,
-        minus any name hidden in some source (a bare reference cannot be pinned
-        to a source, so a hidden column must be reached by qualified name or not
-        at all)."""
-        valid: set[str] = set()
-        hidden: set[str] = set()
-        for source in self.sources.values():
-            for col in source.columns:
-                if col.visibility == ColumnVisibility.HIDDEN:
-                    hidden.add(col.name)
-                else:
-                    valid.add(col.name)
-            valid.update(measure.name for measure in source.measures)
-        return valid - hidden
 
     def _is_declared_visible(self, resolved_source: str, name: str) -> bool:
         source = self.sources.get(resolved_source)
@@ -1961,14 +1983,17 @@ class QueryPlanner:
 
     def _validate_visibility(self, query: SemanticQuery) -> None:
         """Reject queries that reference hidden columns."""
-        # Build a set of hidden columns: {source_name: {col_name, ...}}
+        # Hidden columns, casefolded: a database folds an unquoted identifier's
+        # case, so SECRET reaches the hidden `secret`, and the check must too.
         hidden: dict[str, set[str]] = {}
         hidden_names: set[str] = set()
         for source in self.sources.values():
             for col in source.columns:
                 if col.visibility == ColumnVisibility.HIDDEN:
-                    hidden.setdefault(source.name, set()).add(col.name)
-                    hidden_names.add(col.name)
+                    hidden.setdefault(source.name.casefold(), set()).add(
+                        col.name.casefold()
+                    )
+                    hidden_names.add(col.name.casefold())
 
         if not hidden:
             return
@@ -1993,8 +2018,8 @@ class QueryPlanner:
             parsed = self.parser.parse(expr)
             for col_ref in parsed.column_refs:
                 source_name, col_name = col_ref.split(".", 1)
-                resolved = self.graph.alias_map.get(source_name, source_name)
-                if resolved in hidden and col_name in hidden[resolved]:
+                resolved = self.graph.alias_map.get(source_name, source_name).casefold()
+                if col_name.casefold() in hidden.get(resolved, set()):
                     raise ValueError(
                         f"Column '{source_name}.{col_name}' is hidden and cannot be queried"
                     )
@@ -2008,9 +2033,19 @@ class QueryPlanner:
             for col in node.find_all(exp.Column):
                 if col.table:
                     continue
-                bare = _strip_quotes(col.name)
-                if bare in hidden_names:
-                    raise ValueError(f"Column '{bare}' is hidden and cannot be queried")
+                if _strip_quotes(col.name).casefold() in hidden_names:
+                    raise ValueError(
+                        f"Column '{col.name}' is hidden and cannot be queried"
+                    )
+            # `(orders).secret` carries the column as a Dot's right-hand
+            # identifier, not an exp.Column, so check it too.
+            for dot in node.find_all(exp.Dot):
+                field = dot.expression
+                if isinstance(field, exp.Identifier):
+                    if _strip_quotes(field.name).casefold() in hidden_names:
+                        raise ValueError(
+                            f"Column '{field.name}' is hidden and cannot be queried"
+                        )
 
     def _build_columns(
         self,

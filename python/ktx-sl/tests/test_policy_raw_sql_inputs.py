@@ -56,7 +56,7 @@ def test_rejects_subquery_in_filter() -> None:
         _engine().query(
             {
                 "measures": ["orders.revenue"],
-                "filters": ["id IN (SELECT secret FROM secrets)"],
+                "filters": ["orders.id IN (SELECT secret FROM secrets)"],
                 "predefined_measures_only": True,
             }
         )
@@ -64,13 +64,13 @@ def test_rejects_subquery_in_filter() -> None:
 
 
 def test_rejects_bare_table_reference_in_filter() -> None:
-    # `id IN staff_notes` parses as a bare column `staff_notes`, not a table, so
-    # the positive allowlist (not a table denylist) is what catches it.
-    with pytest.raises(ValueError, match="not a declared, visible"):
+    # `orders.id IN staff_notes` parses `staff_notes` as a bare column, not a
+    # table; a bare column must be qualified, so it is refused.
+    with pytest.raises(ValueError, match="qualified"):
         _engine().query(
             {
                 "measures": ["orders.revenue"],
-                "filters": ["id IN staff_notes"],
+                "filters": ["orders.id IN staff_notes"],
                 "predefined_measures_only": True,
             }
         )
@@ -246,7 +246,7 @@ def test_rejects_qualified_hidden_column() -> None:
     "query",
     [
         {"measures": ["orders.revenue"], "filters": ["orders.status = 'active'"]},
-        {"measures": ["orders.revenue"], "filters": ["status = 'active'"]},
+        {"measures": ["orders.revenue"], "filters": ["revenue > 100"]},  # bare measure
         {"measures": ["orders.revenue"], "filters": ["orders.revenue > 100"]},
         {"measures": ["orders.revenue"], "dimensions": ["orders.status"]},
         {
@@ -397,6 +397,9 @@ def _two_source_engine() -> SemanticEngine:
         columns=[
             {"name": "id", "type": "number"},
             {"name": "note", "type": "string"},
+            # declared visible on customers only; orders may still have a
+            # physical email column the model does not declare.
+            {"name": "email", "type": "string"},
         ],
         measures=[],
     )
@@ -423,6 +426,103 @@ def test_allows_qualified_visible_shared_name() -> None:
             "measures": ["orders.revenue"],
             "dimensions": ["customers.note"],
             "filters": ["customers.note = 'x'"],
+            "predefined_measures_only": True,
+        }
+    )
+    assert result.sql.strip()
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        {"filters": ["status = 'active'"]},  # bare column in a filter
+        {"filters": ["lower(status) = 'a'"]},  # bare column inside a function
+        {"dimensions": ["lower(status)"]},  # bare column inside a dimension function
+    ],
+)
+def test_rejects_bare_column_requires_qualification(query: dict) -> None:
+    # A bare column binds to whatever table the database picks, which can be an
+    # undeclared physical column on another source, so under the policy a column
+    # must be written source.column (a plain-identifier dimension is qualified
+    # upstream; a measure may still be named bare).
+    query |= {"measures": ["orders.revenue"], "predefined_measures_only": True}
+    with pytest.raises(ValueError, match="qualified"):
+        _engine().query(query)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        {"filters": ["email = 'x@y.com'"]},  # bare, binds to orders' physical email
+        {"dimensions": ["lower(email)"]},
+    ],
+)
+def test_rejects_bare_name_declared_only_on_another_source(query: dict) -> None:
+    # `email` is declared visible on customers, but a bare reference can bind to
+    # an undeclared physical `email` on orders, so it must be qualified.
+    query |= {"measures": ["orders.revenue"], "predefined_measures_only": True}
+    with pytest.raises(ValueError, match="qualified"):
+        _two_source_engine().query(query)
+
+
+@pytest.mark.parametrize(
+    "filter_sql",
+    [
+        "INTERNAL_NOTE = 'x'",  # case-folded match of the hidden `internal_note`
+        "(orders).internal_note = 'x'",  # qualifier via a parenthesized table
+        "(orders).INTERNAL_NOTE = 'x'",  # both forms at once
+    ],
+)
+def test_rejects_hidden_column_without_policy(filter_sql: str) -> None:
+    # Hidden columns are refused independently of the policy; a database folds an
+    # unquoted identifier's case, and `(t).col` carries the column as a Dot's
+    # right-hand identifier, so both are caught.
+    with pytest.raises(ValueError, match="hidden"):
+        _engine().query(
+            {
+                "measures": ["orders.revenue"],
+                "filters": [filter_sql],
+            }
+        )
+
+
+def test_allows_filter_on_disambiguated_measure_name() -> None:
+    # Selecting a same-named measure from two sources disambiguates the output
+    # names (orders_revenue / refunds_revenue); a HAVING filter on the resolved
+    # name must still be allowed under the policy.
+    orders = SourceDefinition(
+        name="orders",
+        table="public.orders",
+        grain=["id"],
+        columns=[
+            {"name": "id", "type": "number"},
+            {"name": "amount", "type": "number"},
+        ],
+        measures=[{"name": "revenue", "expr": "sum(amount)"}],
+        joins=[
+            {
+                "to": "refunds",
+                "on": "id = refunds.order_id",
+                "relationship": "one_to_many",
+            }
+        ],
+    )
+    refunds = SourceDefinition(
+        name="refunds",
+        table="public.refunds",
+        grain=["id"],
+        columns=[
+            {"name": "id", "type": "number"},
+            {"name": "order_id", "type": "number"},
+            {"name": "amount", "type": "number"},
+        ],
+        measures=[{"name": "revenue", "expr": "sum(amount)"}],
+    )
+    engine = SemanticEngine.from_sources({"orders": orders, "refunds": refunds})
+    result = engine.query(
+        {
+            "measures": ["orders.revenue", "refunds.revenue"],
+            "filters": ["orders_revenue > 100"],
             "predefined_measures_only": True,
         }
     )
