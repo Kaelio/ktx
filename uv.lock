@@ -680,7 +680,7 @@ wheels = [
 
 [[package]]
 name = "ktx-daemon"
-version = "0.20.1"
+version = "0.20.2"
 source = { editable = "python/ktx-daemon" }
 dependencies = [
     { name = "fastapi" },
@@ -737,7 +737,7 @@ dev = [
 
 [[package]]
 name = "ktx-sl"
-version = "0.20.1"
+version = "0.20.2"
 source = { editable = "python/ktx-sl" }
 dependencies = [
     { name = "pydantic" },
