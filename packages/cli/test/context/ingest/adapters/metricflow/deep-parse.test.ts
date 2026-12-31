@@ -1254,6 +1254,72 @@ metrics:
     });
   });
 
+  describe('parseFiles — measures that must not be added up over time', () => {
+    const balances = yaml`
+semantic_models:
+  - name: balances
+    model: ref('daily_balances')
+    dimensions:
+      - { name: day, type: time, type_params: { time_granularity: day } }
+    measures:
+      - name: total_balance
+        agg: sum
+        expr: balance
+        non_additive_dimension: { name: day, window_choice: max }
+      - name: deposits
+        agg: sum
+        expr: deposit
+metrics:
+  - name: deposited
+    type: simple
+    type_params: { measure: deposits }
+`;
+
+    it('does not import one as a plain total', () => {
+      const result = parseOne(balances);
+
+      expect(result.semanticModels[0].measures.map((measure) => measure.name)).toEqual(['deposits']);
+      expect(result.warnings).toEqual(["Measure 'total_balance': non_additive_dimension is not yet supported, skipped"]);
+    });
+
+    it('skips every metric built on one, in any order, and keeps the others', () => {
+      const result = parseOne(
+        balances +
+          yaml`
+  - name: deposit_share
+    type: ratio
+    type_params: { numerator: deposited, denominator: balance }
+  - name: balance
+    type: simple
+    type_params: { measure: total_balance }
+  - name: large_balance
+    type: simple
+    type_params: { measure: { name: total_balance } }
+    filter: "{{ Dimension('account__tier') }} = 'gold'"
+  - name: balance_in_thousands
+    type: derived
+    type_params: { expr: total_balance / 1000.0, metrics: [total_balance] }
+  - name: deposits_in_thousands
+    type: derived
+    type_params: { expr: deposited / 1000.0, metrics: [deposited] }
+`,
+      );
+
+      expect(result.semanticModels[0].measures.map((measure) => measure.name)).toEqual([
+        'deposits',
+        'deposits_in_thousands',
+      ]);
+      expect(result.crossModelMetrics).toEqual([]);
+      expect(result.warnings).toEqual([
+        "Measure 'total_balance': non_additive_dimension is not yet supported, skipped",
+        "Metric 'balance': it uses 'total_balance', which is not supported, skipped",
+        "Metric 'large_balance': it uses 'total_balance', which is not supported, skipped",
+        "Metric 'balance_in_thousands': it uses 'total_balance', which is not supported, skipped",
+        "Metric 'deposit_share': it uses 'balance', which is not supported, skipped",
+      ]);
+    });
+  });
+
   describe('parseFiles — names in filters', () => {
     function parseFilter(filter: string) {
       const { semanticModels } = parseOne(yaml`
