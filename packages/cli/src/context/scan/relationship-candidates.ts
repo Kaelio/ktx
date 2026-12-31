@@ -92,17 +92,34 @@ interface KtxRelationshipTargetKeyEvidence {
 }
 
 // Any width, signed or not: databases compare integer types with each other.
-const INTEGER_TYPE = /^(?:u?(?:tiny|small|medium|big|huge)?int(?:eger)?\d*(?: unsigned)?|number)$/;
+// Any two numeric base types (integer, decimal, or floating-point) join-compare
+// across engines, so they count as one family; a real boolean (bool/boolean)
+// stays out, which keeps Postgres bool incompatible with int while MySQL
+// TINYINT(1) (base type tinyint) is compatible.
+const NUMBER_TYPE =
+  /^(?:u?(?:tiny|small|medium|big|huge)?int(?:eger)?\d*(?: unsigned)?|number|numeric|bignumeric|decimal|dec|fixed|money|smallmoney|float\d*|double(?: precision)?|real)$/;
 const STRING_TYPES = new Set([
   'text',
+  'tinytext',
+  'mediumtext',
+  'longtext',
+  'ntext',
   'varchar',
+  'varchar2',
   'nvarchar',
+  'nvarchar2',
   'character varying',
   'char',
   'nchar',
   'character',
+  'bpchar',
   'string',
   'fixedstring',
+  'citext',
+  'enum',
+  'set',
+  'clob',
+  'nclob',
 ]);
 const UUID_TYPES = new Set(['uuid', 'uniqueidentifier']);
 const SELF_REFERENCE_NAMES = new Set(['parent_id', 'manager_id', 'reported_to_id', 'supervisor_id', 'reports_to_id']);
@@ -150,7 +167,7 @@ export function typesCompatible(left: KtxEnrichedColumn, right: KtxEnrichedColum
   if (leftType === rightType) {
     return true;
   }
-  if (INTEGER_TYPE.test(leftType) && INTEGER_TYPE.test(rightType)) {
+  if (NUMBER_TYPE.test(leftType) && NUMBER_TYPE.test(rightType)) {
     return true;
   }
   if (STRING_TYPES.has(leftType) && STRING_TYPES.has(rightType)) {

@@ -199,6 +199,13 @@ describe('composite relationship discovery detector', () => {
     ['bigquery', 'BYTES(16)', 'STRING', 'string', 0],
     ['clickhouse', 'Date', 'Nullable(Date)', 'time', 1],
     ['clickhouse', 'Date', 'Nullable(DateTime)', 'time', 0],
+    // A decimal key in one table and an integer in the other still join (one number family).
+    ['postgres', 'numeric', 'integer', 'number', 1],
+    ['mysql', 'decimal', 'int', 'number', 1],
+    ['bigquery', 'NUMERIC', 'INT64', 'number', 1],
+    // Text synonyms stay one family too.
+    ['postgres', 'citext', 'text', 'string', 1],
+    ['mysql', "enum('a','b')", 'varchar', 'string', 1],
   ] as const)(
     'compares a %s composite %s key with a %s child component',
     async (driver, lineType, otherType, dimensionType, expectedRelationships) => {
@@ -253,6 +260,35 @@ describe('composite relationship discovery detector', () => {
         connectionId: snapshot.connectionId, dialect, schema, profiles, executor, ctx,
       });
       expect(result.relationships).toHaveLength(1);
+    } finally {
+      executor.close();
+    }
+  });
+
+  it('does not join a Postgres boolean key to an integer key', async () => {
+    const fixtureRoot = new URL('../../fixtures/relationship-benchmarks', import.meta.url);
+    const fixture = await loadKtxRelationshipBenchmarkFixture(join(fixtureRoot.pathname, 'composite_keys_no_declared_constraints'));
+    const snapshot = maskKtxRelationshipBenchmarkSnapshot(fixture.snapshot, 'declared_pks_and_declared_fks_removed');
+    const schema = snapshotToKtxEnrichedSchema(snapshot, new Map());
+    const executor = new TestSqliteExecutor(fixture.dataPath!);
+    const dialect = getSqlDialectForDriver('postgres');
+    const ctx = { runId: 'bool-vs-int-key' };
+    try {
+      const profiles = await profileKtxRelationshipSchema({
+        connectionId: snapshot.connectionId, driver: snapshot.driver, dialect: getSqlDialectForDriver(snapshot.driver), schema, executor, ctx,
+      });
+      for (const table of schema.tables) {
+        // Postgres boolean is a real type, not an integer, so the DB will not compare it to int.
+        const key = table.columns.find((item) => item.name === 'order_id')!;
+        const native = table.ref.name === 'order_lines' ? 'boolean' : 'integer';
+        key.nativeType = native;
+        key.normalizedType = dialect.mapDataType(native);
+        key.dimensionType = dialect.mapToDimensionType(native);
+      }
+      const result = await discoverKtxCompositeRelationships({
+        connectionId: snapshot.connectionId, dialect, schema, profiles, executor, ctx,
+      });
+      expect(result.relationships).toHaveLength(0);
     } finally {
       executor.close();
     }
