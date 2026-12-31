@@ -27,7 +27,7 @@ export async function stageRawFilesStage1(params: StageRawFilesParams): Promise<
       continue;
     }
     const absSrc = join(entry.parentPath, entry.name);
-    const rel = relative(params.stagedDir, absSrc);
+    const rel = relative(params.stagedDir, absSrc).replace(/\\/g, '/');
     const body = await readFile(absSrc);
     const hash = createHash('sha256').update(body).digest('hex');
     currentHashes.set(rel, hash);

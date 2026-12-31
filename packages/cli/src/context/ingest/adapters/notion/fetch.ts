@@ -1,5 +1,5 @@
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, posix } from 'node:path';
 import { normalizeNotionBlocksToMarkdown, normalizeNotionPageMetadata } from './normalize.js';
 import { isNotionObjectNotFound, type NotionApi, type NotionDatabaseContainer } from './notion-client.js';
 import {
@@ -377,7 +377,7 @@ async function collectUnloadedPaths(params: FetchNotionSnapshotParams, state: Cr
     // Paths added here are visited by the same loop.
     for (const path of paths) {
       for (const childPageId of await readPreviousChildPageIds(params.previousSnapshotsDir, path)) {
-        const childPath = join('pages', childPageId);
+        const childPath = posix.join('pages', childPageId);
         if (!state.materializedPageTargets.has(childPath)) {
           paths.add(childPath);
         }
@@ -400,7 +400,7 @@ async function materializePage(params: {
   page?: Record<string, unknown> | null;
   skipDataSourceRows?: boolean;
 }): Promise<void> {
-  const dir = params.rowPath ?? join('pages', params.pageId);
+  const dir = params.rowPath ?? posix.join('pages', params.pageId);
   if (params.state.materializedPageTargets.has(dir)) {
     return;
   }
@@ -474,8 +474,8 @@ async function materializeDataSource(params: {
   rowStartCursor?: string | null;
 }): Promise<void> {
   const baseDir = params.databaseId
-    ? join('databases', params.databaseId, 'data-sources', params.dataSourceId)
-    : join('data-sources', params.dataSourceId);
+    ? posix.join('databases', params.databaseId, 'data-sources', params.dataSourceId)
+    : posix.join('data-sources', params.dataSourceId);
   await writeJson(join(params.stagedRoot, baseDir, 'metadata.json'), {
     objectType: 'data_source',
     id: params.dataSourceId,
@@ -509,7 +509,7 @@ async function materializeDataSource(params: {
         config: params.config,
         databaseId: params.databaseId ?? null,
         dataSourceId: params.dataSourceId,
-        rowPath: join(baseDir, 'rows', row.id),
+        rowPath: posix.join(baseDir, 'rows', row.id),
         page: row,
       });
       if (!hasPageBudget(params.state, params.config) && nextCursor) {
