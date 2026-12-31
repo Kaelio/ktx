@@ -25,6 +25,8 @@ import {
   createManagedPythonSemanticLayerComputePort,
   type KtxManagedPythonInstallPolicy,
 } from './managed-python-command.js';
+import { resolveSqlAnalysisPort } from './managed-python-http.js';
+import type { SqlAnalysisPort } from './context/sql-analysis/ports.js';
 import { profileMark } from './startup-profile.js';
 import { emitTelemetryEvent, reportException } from './telemetry/index.js';
 import { collectTelemetryRedactionSecrets } from './telemetry/redaction-secrets.js';
@@ -82,6 +84,7 @@ interface KtxSlDeps {
     projectDir?: string;
   }) => Promise<KtxSemanticLayerComputePort>;
   createQueryExecutor?: (project: KtxLocalProject) => KtxSqlQueryExecutorPort;
+  createSqlAnalysis?: () => SqlAnalysisPort;
 }
 
 function resolutionToEmbeddingPort(resolution: EmbeddingProviderResolution): KtxEmbeddingPort | null {
@@ -322,6 +325,16 @@ export async function runKtxSl(args: KtxSlArgs, io: KtxSlIo = process, deps: Ktx
             projectDir: args.projectDir,
           });
       const queryExecutor = args.execute ? (deps.createQueryExecutor ?? createKtxCliIngestQueryExecutor)(project) : undefined;
+      const sqlAnalysis = args.execute
+        ? (deps.createSqlAnalysis ??
+            (() =>
+              resolveSqlAnalysisPort({
+                cliVersion: args.cliVersion,
+                projectDir: args.projectDir,
+                installPolicy: args.runtimeInstallPolicy,
+                io,
+              })))()
+        : undefined;
       const result = await compileLocalSlQuery(project, {
         connectionId: args.connectionId,
         query,
@@ -329,6 +342,7 @@ export async function runKtxSl(args: KtxSlArgs, io: KtxSlIo = process, deps: Ktx
         execute: args.execute,
         maxRows: args.maxRows,
         queryExecutor,
+        sqlAnalysis,
       });
       await emitTelemetryEvent({
         name: 'sl_query_completed',

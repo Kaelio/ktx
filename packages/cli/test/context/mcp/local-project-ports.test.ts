@@ -1198,9 +1198,15 @@ describe('createLocalProjectMcpContextPorts', () => {
         rowCount: 1,
       })),
     };
+    const sqlAnalysis = {
+      analyzeForFingerprint: vi.fn(),
+      analyzeBatch: vi.fn(),
+      validateReadOnly: vi.fn(async () => ({ ok: true, error: null })),
+    };
     const ports = createLocalProjectMcpContextPorts(project, {
       semanticLayerCompute: compute,
       queryExecutor,
+      sqlAnalysis,
       embeddingService: null,
     });
 
@@ -1211,6 +1217,10 @@ describe('createLocalProjectMcpContextPorts', () => {
 
     expect(result?.rows).toEqual([[3]]);
     expect(result?.totalRows).toBe(1);
+    expect(sqlAnalysis.validateReadOnly).toHaveBeenCalledWith(
+      'select count(*) as order_count from public.orders',
+      'postgres',
+    );
     expect(queryExecutor.execute).toHaveBeenCalledWith(
       expect.objectContaining({
         connectionId: 'warehouse',
@@ -1291,7 +1301,17 @@ describe('createLocalProjectMcpContextPorts', () => {
         throw new Error("Unknown column '검사 유형' in 'SELECT'");
       }),
     };
-    const ports = createLocalProjectMcpContextPorts(project, { semanticLayerCompute, queryExecutor, embeddingService: null });
+    const sqlAnalysis = {
+      analyzeForFingerprint: vi.fn(),
+      analyzeBatch: vi.fn(),
+      validateReadOnly: vi.fn(async () => ({ ok: true, error: null })),
+    };
+    const ports = createLocalProjectMcpContextPorts(project, {
+      semanticLayerCompute,
+      queryExecutor,
+      sqlAnalysis,
+      embeddingService: null,
+    });
 
     const rejection = ports.semanticLayer?.query({
       connectionId: 'warehouse',

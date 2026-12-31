@@ -208,6 +208,7 @@ export function createLocalProjectMcpContextPorts(
             execute: Boolean(options.queryExecutor),
             maxRows: input.query.limit,
             queryExecutor: options.queryExecutor,
+            sqlAnalysis: options.sqlAnalysis,
             onProgress: executionOptions?.onProgress,
           });
         } catch (error) {
