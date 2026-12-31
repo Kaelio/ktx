@@ -826,11 +826,15 @@ try {
       ]),
     ),
   );
-  requireSuccess('ktx sl query sqlite execute', sqliteSlQuery);
+  daemonStarted = true;
+  requireSuccessWithStderr('ktx sl query sqlite execute', sqliteSlQuery, /Started ktx daemon: http/);
   requireOutput('ktx sl query sqlite execute', sqliteSlQuery, /"dialect": "sqlite"/);
   requireOutput('ktx sl query sqlite execute', sqliteSlQuery, /"mode": "executed"/);
   requireOutput('ktx sl query sqlite execute', sqliteSlQuery, /"driver": "sqlite"/);
   requireOutput('ktx sl query sqlite execute', sqliteSlQuery, /"rows": \\[\\s*\\[\\s*3\\s*\\]\\s*\\]/);
+  const queryDaemonStop = await run(...Object.values(pnpmCommand(['exec', 'ktx', 'admin', 'runtime', 'stop'])));
+  requireSuccess('ktx admin runtime stop after query', queryDaemonStop);
+  daemonStarted = false;
   process.stdout.write('ktx sl query sqlite execute verified\\n');
 
   const runtimeDoctor = await run(...Object.values(pnpmCommand(['exec', 'ktx', 'admin', 'runtime', 'status'])));
