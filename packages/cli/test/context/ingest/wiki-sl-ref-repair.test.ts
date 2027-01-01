@@ -99,4 +99,57 @@ describe('repairWikiSlRefs', () => {
       'Repair semantic-layer refs: accounts-at-risk',
     );
   });
+
+  it('keeps refs that name their connection and removes those whose target is not on it', async () => {
+    const validRefs = [
+      'warehouse/orders',
+      'warehouse/orders.revenue',
+      'warehouse/orders.paid',
+      'warehouse/orders.status',
+      'crm/accounts.v2',
+      'orders.status',
+      'accounts.v2.account_count',
+    ];
+    const staleRefs = [
+      'crm/orders',
+      'crm/orders.revenue',
+      'billing/orders',
+      'warehouse/refunds',
+      'warehouse/orders.margin',
+      'warehouse/',
+      '/orders',
+    ];
+    const page = {
+      pageKey: 'revenue',
+      frontmatter: { summary: 'Revenue', usage_mode: 'auto', sl_refs: [...validRefs, ...staleRefs] },
+      content: 'Revenue excludes refunds.',
+    };
+    const writePage = vi.fn();
+    const sourcesByConnection: Record<string, unknown[]> = {
+      crm: [{ name: 'accounts.v2', measures: [{ name: 'account_count', expr: 'count(*)' }] }],
+      warehouse: [
+        {
+          name: 'orders',
+          columns: [{ name: 'status', type: 'string' }],
+          measures: [{ name: 'revenue', expr: 'sum(amount)' }],
+          segments: [{ name: 'paid', expr: "status = 'paid'" }],
+        },
+      ],
+    };
+
+    const result = await repairWikiSlRefs({
+      wikiService: { readPage: vi.fn(async () => page), writePage } as never,
+      semanticLayerService: {
+        loadAllSources: vi.fn(async (connectionId: string) => ({
+          sources: sourcesByConnection[connectionId],
+          loadErrors: [],
+        })),
+      } as never,
+      configService: { listFiles: vi.fn(async () => ({ files: ['global/revenue.md'] })) } as never,
+      connectionIds: ['crm', 'warehouse'],
+    });
+
+    expect(result.repairs).toEqual([{ pageKey: 'revenue', scope: 'GLOBAL', scopeId: null, removedRefs: staleRefs }]);
+    expect(writePage.mock.calls[0]?.[3]).toEqual({ ...page.frontmatter, sl_refs: validRefs });
+  });
 });

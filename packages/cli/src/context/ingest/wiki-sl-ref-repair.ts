@@ -1,9 +1,9 @@
 import type { KtxFileStorePort } from '../../context/core/file-store.js';
 import type { SemanticLayerService } from '../../context/sl/semantic-layer.service.js';
-import type { SemanticLayerSource } from '../../context/sl/types.js';
 import { isFlatWikiKey } from '../wiki/keys.js';
 import type { KnowledgeWikiService } from '../../context/wiki/knowledge-wiki.service.js';
 import type { WikiFrontmatter } from '../../context/wiki/types.js';
+import { loadConnectionSlRefs } from './wiki-sl-refs.js';
 
 const SYSTEM_AUTHOR = 'System User';
 const SYSTEM_EMAIL = 'system@example.com';
@@ -42,14 +42,6 @@ function parseKnowledgeFilePath(path: string): WikiPath | null {
   return null;
 }
 
-function entityRefsForSource(source: SemanticLayerSource): string[] {
-  return [
-    source.name,
-    ...(source.measures ?? []).map((measure) => `${source.name}.${measure.name}`),
-    ...(source.segments ?? []).map((segment) => `${source.name}.${segment.name}`),
-  ];
-}
-
 async function loadVisibleSlRefs(
   semanticLayerService: SemanticLayerService,
   connectionIds: string[],
@@ -58,11 +50,8 @@ async function loadVisibleSlRefs(
   const warnings: string[] = [];
   for (const connectionId of connectionIds) {
     try {
-      const { sources } = await semanticLayerService.loadAllSources(connectionId);
-      for (const source of sources) {
-        for (const ref of entityRefsForSource(source)) {
-          refs.add(ref);
-        }
+      for (const ref of await loadConnectionSlRefs(semanticLayerService, connectionId)) {
+        refs.add(ref);
       }
     } catch (error) {
       warnings.push(
