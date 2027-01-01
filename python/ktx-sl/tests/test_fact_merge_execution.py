@@ -76,7 +76,7 @@ def run():
 
 @pytest.mark.parametrize(
     ("include_empty", "one_sided"),
-    [(True, {("Orders only", 5, None)}), (False, set())],
+    [(True, {("Orders only", 5, None), ("Credits only", None, None)}), (False, set())],
 )
 def test_null_dimension_group_is_merged(run, include_empty, one_sided):
     rows = run(
@@ -123,3 +123,39 @@ def test_measure_filter_applies_to_merged_null_group(run):
         filters=["sum(refunds.amount) > 20"],
     )
     assert rows == {(None, 157, 23)}
+
+
+def test_include_empty_keeps_dimension_group_without_any_fact():
+    customers = {
+        "name": "customers",
+        "table": "customers",
+        "grain": ["id"],
+        "columns": [
+            {"name": "id", "type": "number"},
+            {"name": "segment", "type": "string"},
+        ],
+    }
+    engine = make_engine(
+        {"customers": customers, **{name: _source(name) for name in FACTS[:2]}},
+        dialect="sqlite",
+    )
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE customers (id, segment)")
+    db.executemany("INSERT INTO customers VALUES (?, ?)", [(1, "Retail"), (2, "Empty")])
+    for name in FACTS[:2]:
+        db.execute(f"CREATE TABLE {name} (id, customer_id, amount)")
+    db.execute("INSERT INTO orders VALUES (1, 1, 100)")
+    db.execute("INSERT INTO refunds VALUES (1, 1, 20)")
+
+    query = {
+        "measures": ["sum(orders.amount)", "sum(refunds.amount)"],
+        "dimensions": ["customers.segment"],
+    }
+    rows = set(db.execute(engine.query(query).sql).fetchall())
+    assert rows == {("Retail", 100, 20), ("Empty", None, None)}
+
+    rows = set(
+        db.execute(engine.query({**query, "include_empty": False}).sql).fetchall()
+    )
+    assert rows == {("Retail", 100, 20)}
+    db.close()

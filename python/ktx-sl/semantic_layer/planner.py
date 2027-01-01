@@ -176,6 +176,20 @@ class QueryPlanner:
                     for j in group.joins
                 }.values()
             )
+            if (
+                query.include_empty
+                and dimensions
+                and anchor_source not in {g.source_name for g in measure_groups}
+            ):
+                # A dimension group may have rows in no fact table at all.
+                needed = set().union(*map(self.parser.extract_source_refs, shared))
+                empty_groups = MeasureGroup(
+                    source_name=anchor_source,
+                    measures=[],
+                    joins=self._needed_joins(
+                        self._reroot(joins, anchor_source), needed
+                    ),
+                )
         elif groups := self._by_source(grouped):
             root, own = next(iter(groups.items()))
             joins = self._join_tree(source_refs, root)

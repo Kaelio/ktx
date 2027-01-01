@@ -169,7 +169,7 @@ def test_ratio_of_a_group_without_rows_does_not_divide_by_zero():
         "filters": ["sum(orders.amount) / count(orders.id) > 1"],
     }
     sql = make_engine(SOURCES).query(query).sql
-    assert "NULLIF(COALESCE(merged_facts.ktx_filter, 0), 0)" in sql
+    assert "NULLIF(COALESCE(merged_facts_1.ktx_filter, 0), 0)" in sql
 
 
 @pytest.mark.parametrize(
