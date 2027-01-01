@@ -1,6 +1,7 @@
 import { parse as parseYaml } from 'yaml';
 import { noopLogger, type KtxLogger } from '../../../../context/core/config.js';
 import { dbtTableName } from '../../dbt-shared/refs.js';
+import { readMetricflowDefinitions } from './latest-spec.js';
 
 interface DimensionDefinition {
   name: string;
@@ -250,9 +251,9 @@ class MetricflowDeepParser {
     metrics: MetricFlowMetric[];
     relationshipModels: MetricFlowSemanticModel[];
   } {
-    let yaml: MetricFlowYaml;
+    let yaml: unknown;
     try {
-      yaml = parseYaml(yamlContent) as MetricFlowYaml;
+      yaml = parseYaml(yamlContent);
     } catch (error) {
       const msg = `Failed to parse YAML${filePath ? ` at ${filePath}` : ''}: ${error}`;
       this.logger.warn(msg);
@@ -260,14 +261,10 @@ class MetricflowDeepParser {
       return { semanticModels: [], metrics: [], relationshipModels: [] };
     }
 
-    if (!yaml || typeof yaml !== 'object') {
-      return { semanticModels: [], metrics: [], relationshipModels: [] };
-    }
+    const definitions = readMetricflowDefinitions(yaml) as unknown as Required<MetricFlowYaml>;
+    const semanticModels = definitions.semantic_models.map((sm) => this.parseSemanticModel(sm, warnings));
 
-    const semanticModels = (yaml.semantic_models ?? []).map((sm) => this.parseSemanticModel(sm, warnings));
-    const metrics = yaml.metrics ?? [];
-
-    return { semanticModels, metrics, relationshipModels: yaml.semantic_models ?? [] };
+    return { semanticModels, metrics: definitions.metrics, relationshipModels: definitions.semantic_models };
   }
 
   private parseSemanticModel(sm: MetricFlowSemanticModel, warnings: string[]): ParsedSemanticModel {
