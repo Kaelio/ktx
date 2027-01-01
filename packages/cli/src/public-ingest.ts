@@ -977,6 +977,13 @@ async function runIngestTargetSteps(
     };
   }
 
+  const notices: string[] = [];
+  const onNotice = (message: string): void => {
+    notices.push(message);
+  };
+  const withNotices = (result: KtxPublicIngestTargetResult): KtxPublicIngestTargetResult =>
+    notices.length > 0 ? { ...result, notices } : result;
+
   if (target.operation === 'database-ingest') {
     const { runKtxScan } = await import('./scan.js');
     const scanArgs: KtxScanArgs = {
@@ -997,16 +1004,13 @@ async function runIngestTargetSteps(
         : null
       : createCapturedPublicIngestIo();
     const scanIo = capturedScanIo ?? io;
-    const notices: string[] = [];
     const scanDeps: KtxScanDeps = {
-      onNotice: (message) => notices.push(message),
+      onNotice,
       ...(deps.scanProgress ? { progress: deps.scanProgress } : {}),
       ...(deps.runtimeIo ? { runtimeIo: deps.runtimeIo } : {}),
     };
     deps.onPhaseStart?.('database-schema');
     const scanExitCode = await runScan(scanArgs, scanIo, scanDeps);
-    const withNotices = (result: KtxPublicIngestTargetResult): KtxPublicIngestTargetResult =>
-      notices.length > 0 ? { ...result, notices } : result;
     if (scanExitCode !== 0) {
       deps.onPhaseEnd?.('database-schema', 'failed');
       if (target.queryHistory?.enabled === true) {
@@ -1051,14 +1055,12 @@ async function runIngestTargetSteps(
         deps.ingestProgress && !isCapturedPublicIngestIo(io) ? null : createCapturedPublicIngestIo();
       const ingestIo = capturedIngestIo ?? io;
       const ingestDeps = {
+        onNotice,
         ...(deps.ingestProgress ? { progress: deps.ingestProgress } : {}),
         ...(deps.runtimeIo ? { runtimeIo: deps.runtimeIo } : {}),
       };
       deps.onPhaseStart?.('query-history');
-      const qhExitCode =
-        Object.keys(ingestDeps).length > 0
-          ? await runIngest(ingestArgs, ingestIo, ingestDeps)
-          : await runIngest(ingestArgs, ingestIo);
+      const qhExitCode = await runIngest(ingestArgs, ingestIo, ingestDeps);
       if (qhExitCode !== 0) {
         const detail = queryHistoryFailureDetail({
           target,
@@ -1095,21 +1097,21 @@ async function runIngestTargetSteps(
     : createCapturedPublicIngestIo();
   const ingestIo = capturedIngestIo ?? io;
   const ingestDeps = {
+    onNotice,
     ...(deps.ingestProgress ? { progress: deps.ingestProgress } : {}),
     ...(deps.runtimeIo ? { runtimeIo: deps.runtimeIo } : {}),
   };
   deps.onPhaseStart?.('source-ingest');
-  const exitCode =
-    Object.keys(ingestDeps).length > 0
-      ? await runIngest(ingestArgs, ingestIo, ingestDeps)
-      : await runIngest(ingestArgs, ingestIo);
+  const exitCode = await runIngest(ingestArgs, ingestIo, ingestDeps);
   deps.onPhaseEnd?.('source-ingest', exitCode === 0 ? 'done' : 'failed');
-  return markTargetResult(
-    target,
-    args,
-    exitCode === 0 ? 'done' : 'failed',
-    'source-ingest',
-    capturedIngestIo ? capturedFailureMessage(capturedIngestIo.capturedOutput()) : undefined,
+  return withNotices(
+    markTargetResult(
+      target,
+      args,
+      exitCode === 0 ? 'done' : 'failed',
+      'source-ingest',
+      capturedIngestIo ? capturedFailureMessage(capturedIngestIo.capturedOutput()) : undefined,
+    ),
   );
 }
 

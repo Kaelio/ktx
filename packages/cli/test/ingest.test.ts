@@ -1269,6 +1269,39 @@ describe('runKtxIngest', () => {
     expect(io.stdout()).toContain('Status: partial\n');
   });
 
+  it('gives a notice for each invalid source whose file it kept', async () => {
+    const projectDir = join(tempDir, 'project');
+    await writeWarehouseConfig(projectDir);
+    const report = localFakeBundleReport('local-job-kept', {
+      body: {
+        finalGateKeptSources: [
+          {
+            connectionId: 'warehouse',
+            sourceName: 'customers',
+            reason: 'customers: embedded sql dry-run failed.\n  Error: timeout',
+          },
+        ],
+      },
+    });
+    const runLocal = vi.fn(async (_input: RunLocalIngestOptions) => ({ result: {} as never, report }));
+    const onNotice = vi.fn();
+
+    await expect(
+      runKtxIngest(
+        { command: 'run', projectDir, connectionId: 'warehouse', adapter: 'fake', outputMode: 'plain' },
+        makeIo().io,
+        { runLocalIngest: runLocal, onNotice },
+      ),
+    ).resolves.toBe(0);
+
+    expect(onNotice.mock.calls).toEqual([
+      [
+        'Source warehouse/customers is invalid. Its file was kept because this ingest did not change it. ' +
+          'customers: embedded sql dry-run failed. Error: timeout',
+      ],
+    ]);
+  });
+
   it('prints trace path and error status for stored failed ingest reports', async () => {
     const projectDir = join(tempDir, 'project');
     await writeWarehouseConfig(projectDir);
