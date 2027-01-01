@@ -2167,6 +2167,10 @@ def test_mysql_granularity_keeps_the_hour(make_engine_factory, granularity, expe
     [
         ("bigquery", "DATE_TRUNC(events.ts, WEEK(MONDAY))"),
         ("tsql", "DATETRUNC(ISO_WEEK, events.ts)"),
+        (
+            "snowflake",
+            "DATEADD(DAY, 1 - DAYOFWEEKISO(events.ts), DATE_TRUNC('DAY', events.ts))",
+        ),
     ],
 )
 def test_week_starts_on_monday(make_engine_factory, dialect, expected):

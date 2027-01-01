@@ -1033,6 +1033,11 @@ class SqlGenerator:
         if g == "week" and self.dialect == "tsql":
             # SQL Server's WEEK starts on the day set by DATEFIRST, Sunday by default.
             return f"DATETRUNC(ISO_WEEK, {field})"
+        if g == "week" and self.dialect == "snowflake":
+            # Snowflake's WEEK starts on the day set by WEEK_START, if there is one.
+            return (
+                f"DATEADD('day', 1 - DAYOFWEEKISO({field}), DATE_TRUNC('day', {field}))"
+            )
         return f"DATE_TRUNC('{g}', {field})"
 
     def _unsupported_grain(self, granularity: str) -> ValueError:
