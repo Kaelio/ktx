@@ -435,8 +435,10 @@ def parse_predicate(expr: str, dialect: str) -> exp.Expression:
 
 
 def _is_aggregate_call(node: exp.Expression) -> bool:
-    if isinstance(node, (exp.WithinGroup, exp.Filter)):
+    if isinstance(node, exp.Filter):
         return _is_aggregate_call(node.this)
+    if isinstance(node, exp.WithinGroup):
+        return True
     return isinstance(node, exp.AggFunc) or (
         isinstance(node, exp.Anonymous) and node.name.lower() in _CUSTOM_AGG_NAMES
     )
@@ -470,6 +472,7 @@ def value_without_rows(tree: exp.Expression) -> exp.Expression:
 _PASSES_NULL_ON = (
     exp.Abs,
     exp.Add,
+    exp.Bracket,
     exp.Cast,
     exp.Ceil,
     exp.Div,

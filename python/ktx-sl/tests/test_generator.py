@@ -1944,6 +1944,107 @@ class TestMedianPercentile:
         assert_valid_sql(result.sql)
 
 
+ORDERS_WITH_MEDIANS = {
+    "name": "orders",
+    "table": "orders",
+    "grain": ["id"],
+    "columns": [
+        {"name": "id", "type": "number"},
+        {"name": "customer_id", "type": "number"},
+        {"name": "amount", "type": "number"},
+        {"name": "status", "type": "string"},
+    ],
+    "joins": [
+        {
+            "to": "customers",
+            "on": "customer_id = customers.id",
+            "relationship": "many_to_one",
+        }
+    ],
+    "measures": [
+        {"name": "median", "expr": "median(amount)"},
+        {"name": "p95", "expr": "percentile(amount, 0.95)"},
+        {"name": "paid", "expr": "median(amount)", "filter": "status = 'paid'"},
+        {"name": "paid_p95", "expr": "p95 * 2", "filter": "status = 'paid'"},
+    ],
+}
+CUSTOMERS_WITH_MEDIANS = {
+    "name": "customers",
+    "table": "customers",
+    "grain": ["id"],
+    "columns": [
+        {"name": "id", "type": "number"},
+        {"name": "region", "type": "string"},
+        {"name": "age", "type": "number"},
+    ],
+    "measures": [{"name": "median_age", "expr": "median(age)"}],
+}
+
+
+class TestPercentilesByDialect:
+    """These databases can't group by PERCENTILE_CONT WITHIN GROUP."""
+
+    FUNCTIONS = {
+        "bigquery": "APPROX_QUANTILES({value}, 1000)[OFFSET({permille})]",
+        "tsql": "APPROX_PERCENTILE_CONT({p}) WITHIN GROUP (ORDER BY {value})",
+        "sqlite": "PERCENTILE_CONT({value}, {p})",
+        "athena": "APPROX_PERCENTILE({value}, {p})",
+    }
+
+    @pytest.fixture
+    def compile_sql(self, make_engine_factory):
+        sources = {"orders": ORDERS_WITH_MEDIANS, "customers": CUSTOMERS_WITH_MEDIANS}
+
+        def _compile(dialect, **query):
+            engine = make_engine_factory(sources, dialect=dialect)
+            return " ".join(engine.query(query).sql.split())
+
+        return _compile
+
+    @pytest.mark.parametrize("dialect", FUNCTIONS)
+    @pytest.mark.parametrize(
+        "measure,value,p,permille",
+        [
+            ("median", "orders.amount", "0.5", 500),
+            ("p95", "orders.amount", "0.95", 950),
+            ("paid", "CASE WHEN {paid} THEN orders.amount END", "0.5", 500),
+            ("paid_p95", "CASE WHEN {paid} THEN orders.amount END", "0.95", 950),
+        ],
+    )
+    def test_uses_the_function_of_the_database(
+        self, compile_sql, dialect, measure, value, p, permille
+    ):
+        sql = compile_sql(
+            dialect, measures=[f"orders.{measure}"], dimensions=["orders.status"]
+        )
+        value = value.format(paid="orders.status = 'paid'")
+        function = self.FUNCTIONS[dialect].format(value=value, p=p, permille=permille)
+        assert function in sql
+
+    @pytest.mark.parametrize("dialect", FUNCTIONS)
+    def test_group_without_rows_has_no_median(self, compile_sql, dialect):
+        sql = compile_sql(
+            dialect,
+            measures=["orders.median", "customers.median_age"],
+            dimensions=["customers.region"],
+        )
+        assert "NULL AS median_age" in sql
+        assert "NULL[" not in sql
+
+    @pytest.mark.parametrize("p", ["0.9995", "1.5", "-0.5", "9 / 10"])
+    def test_bigquery_rejects_a_percentile_it_would_round(self, compile_sql, p):
+        with pytest.raises(ValueError, match="at most 3 decimal places"):
+            compile_sql("bigquery", measures=[f"percentile(orders.amount, {p})"])
+
+    @pytest.mark.parametrize(
+        "measure",
+        ["orders.median", "orders.p95", "orders.paid", "median(orders.amount)"],
+    )
+    def test_mysql_has_no_percentiles(self, compile_sql, measure):
+        with pytest.raises(ValueError, match="not supported on mysql"):
+            compile_sql("mysql", measures=[measure])
+
+
 class TestSqlSourceWithClause:
     """T-SQL can't read a WITH clause inside a CTE, so its CTEs move to the top."""
 

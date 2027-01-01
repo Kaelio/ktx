@@ -65,6 +65,12 @@ timestamp to that grain. The `week` grain starts on Monday on every database,
 so weekly totals line up across warehouses. On BigQuery, the `week_sunday`
 grain gives weeks that start on Sunday instead.
 
+`median(x)` and `percentile(x, p)` measures are approximate on Athena,
+BigQuery, ClickHouse, and SQL Server, and exact on the other databases. On
+BigQuery, the result is always one of the values, so the median of 1, 2, 4, and
+10 is 2 or 4, not 3, and `p` can have at most 3 decimal places. MySQL has no
+percentile function, so **ktx** rejects these measures there.
+
 A typical agent call looks like this:
 
 ```json

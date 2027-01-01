@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter
+from decimal import Decimal, InvalidOperation
 
 import sqlglot
 from sqlglot import exp
@@ -46,6 +47,9 @@ logger = logging.getLogger(__name__)
 
 # T-SQL only reads a WITH clause at the start of a statement.
 _NO_NESTED_WITH = ("fabric", "tsql")
+
+# BigQuery's median and percentiles are picked from this many equal steps.
+_BIGQUERY_QUANTILES = 1000
 
 
 def _unquoted(ref: str) -> str:
@@ -794,7 +798,7 @@ class SqlGenerator:
 
             def _inject_filter(node):
                 """Walk the AST and inject CASE WHEN filter into each aggregate's argument."""
-                if isinstance(node, exp.AggFunc):
+                if self._is_aggregate(node):
                     if isinstance(node, exp.Count) and (
                         node.this is None or isinstance(node.this, exp.Star)
                     ):
@@ -816,7 +820,14 @@ class SqlGenerator:
         return f"CASE WHEN {filter_sql} THEN {expr} END"
 
     @staticmethod
-    def _aggregated_values(agg: exp.AggFunc) -> list[exp.Expression]:
+    def _is_aggregate(node: exp.Expression) -> bool:
+        # sqlglot doesn't know every aggregate, such as T-SQL's APPROX_PERCENTILE_CONT.
+        return isinstance(node, exp.AggFunc) or (
+            isinstance(node, exp.Anonymous) and isinstance(node.parent, exp.WithinGroup)
+        )
+
+    @staticmethod
+    def _aggregated_values(agg: exp.Func) -> list[exp.Expression]:
         """The expressions to make NULL so that `agg` skips a row.
 
         `PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x)` reads `x`, not its argument.
@@ -825,7 +836,9 @@ class SqlGenerator:
         order_keys: list[exp.Expression] = []
         if isinstance(agg.parent, exp.WithinGroup):
             order_keys = [key.this for key in agg.parent.expression.expressions]
-            if isinstance(agg, (exp.PercentileCont, exp.PercentileDisc, exp.Mode)):
+            if isinstance(
+                agg, (exp.PercentileCont, exp.PercentileDisc, exp.Mode, exp.Anonymous)
+            ):
                 return order_keys
 
         value = agg.this
@@ -848,30 +861,21 @@ class SqlGenerator:
             read=self.dialect,
         )
 
-        has_custom = False
-        has_custom = has_custom or any(True for _ in tree.find_all(exp.Median))
-        for node in tree.find_all(exp.Anonymous):
-            if node.name.lower() in ("percentile", "count_distinct"):
-                has_custom = True
-                break
-        if not has_custom:
-            return expr
+        def _percentile_args(node):
+            """The value and fraction of median(), percentile() or PERCENTILE_CONT(x, p)."""
+            if isinstance(node, exp.Median):
+                return node.this, exp.Literal.number("0.5")
+            if isinstance(node, exp.Anonymous) and node.name.lower() == "percentile":
+                return node.expressions if len(node.expressions) == 2 else None
+            # sqlglot writes MEDIAN(x) like this for Athena and MySQL, which don't have it.
+            if isinstance(node, exp.PercentileCont) and node.expression:
+                is_window = isinstance(node.parent, exp.Window)
+                return None if is_window else (node.this, node.expression)
+            return None
 
         def _replace(node):
-            if isinstance(node, exp.Median):
-                col_sql = node.this.sql(dialect=self.dialect)
-                return sqlglot.parse_one(
-                    f"SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY {col_sql})",
-                    read=self.dialect,
-                ).expressions[0]
-            if isinstance(node, exp.Anonymous) and node.name.lower() == "percentile":
-                if len(node.expressions) >= 2:
-                    col_sql = node.expressions[0].sql(dialect=self.dialect)
-                    p_sql = node.expressions[1].sql(dialect=self.dialect)
-                    return sqlglot.parse_one(
-                        f"SELECT PERCENTILE_CONT({p_sql}) WITHIN GROUP (ORDER BY {col_sql})",
-                        read=self.dialect,
-                    ).expressions[0]
+            if args := _percentile_args(node):
+                return self._percentile(*args)
             if (
                 isinstance(node, exp.Anonymous)
                 and node.name.lower() == "count_distinct"
@@ -884,7 +888,48 @@ class SqlGenerator:
             return node
 
         transformed = tree.transform(_replace)
+        if transformed == tree:
+            return expr
         return transformed.expressions[0].sql(dialect=self.dialect)
+
+    def _percentile(
+        self, value: exp.Expression, fraction: exp.Expression
+    ) -> exp.Expression:
+        """The aggregate behind `median(value)` or `percentile(value, fraction)`."""
+        if self.dialect == "mysql":
+            raise ValueError("median() and percentile() are not supported on mysql")
+        value_sql = value.sql(dialect=self.dialect)
+        fraction_sql = fraction.sql(dialect=self.dialect)
+        if self.dialect == "bigquery":
+            # PERCENTILE_CONT only exists as a window function here.
+            step = self._bigquery_quantile(fraction_sql)
+            sql = (
+                f"APPROX_QUANTILES({value_sql}, {_BIGQUERY_QUANTILES})[OFFSET({step})]"
+            )
+        elif self.dialect == "sqlite":
+            sql = f"PERCENTILE_CONT({value_sql}, {fraction_sql})"
+        else:
+            # T-SQL's PERCENTILE_CONT is a window function too.
+            approx = "APPROX_" if self.dialect in ("fabric", "tsql") else ""
+            sql = (
+                f"{approx}PERCENTILE_CONT({fraction_sql}) "
+                f"WITHIN GROUP (ORDER BY {value_sql})"
+            )
+        return sqlglot.parse_one(f"SELECT {sql}", read=self.dialect).expressions[0]
+
+    @staticmethod
+    def _bigquery_quantile(fraction_sql: str) -> int:
+        """The step at `fraction_sql`, such as 950 for 0.95."""
+        try:
+            step = Decimal(fraction_sql) * _BIGQUERY_QUANTILES
+        except InvalidOperation:
+            step = None
+        if step is None or step % 1 or not 0 <= step <= _BIGQUERY_QUANTILES:
+            raise ValueError(
+                f"percentile() on bigquery takes a number from 0 to 1 with at most "
+                f"3 decimal places, such as 0.995, not {fraction_sql}"
+            )
+        return int(step)
 
     def _extract_outer_aggregate(self, expr: str) -> tuple[str | None, str | None]:
         """Use AST to extract the outer aggregate function name and inner expression."""
