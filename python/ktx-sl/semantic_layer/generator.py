@@ -1021,6 +1021,8 @@ class SqlGenerator:
         if self.dialect == "sqlite":
             return self._sqlite_time_trunc(g, field)
         if self.dialect == "bigquery":
+            # A bare WEEK starts on Sunday here, and on Monday in the other dialects.
+            g = "week_monday" if g == "week" else g
             return f"DATE_TRUNC({field}, {self._bigquery_date_part(g)})"
         if self.dialect == "mysql":
             return self._mysql_time_trunc(g, field)
@@ -1028,6 +1030,9 @@ class SqlGenerator:
             # Only BigQuery has WEEK(<weekday>); DATE_TRUNC('week_monday', ...)
             # is rejected by Postgres, DuckDB and the rest.
             raise self._unsupported_grain(g)
+        if g == "week" and self.dialect == "tsql":
+            # SQL Server's WEEK starts on the day set by DATEFIRST, Sunday by default.
+            return f"DATETRUNC(ISO_WEEK, {field})"
         return f"DATE_TRUNC('{g}', {field})"
 
     def _unsupported_grain(self, granularity: str) -> ValueError:
