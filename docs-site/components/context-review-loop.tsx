@@ -153,7 +153,7 @@ const diffNode: DiffNode = {
         lines: [
           { kind: "hunk", text: "@@ Net revenue @@" },
           { kind: "add", text: "Excludes refunds and test accounts." },
-          { kind: "add", text: "sl_refs: [warehouse.orders]" },
+          { kind: "add", text: "sl_refs: [warehouse/orders]" },
         ],
       },
     ],
