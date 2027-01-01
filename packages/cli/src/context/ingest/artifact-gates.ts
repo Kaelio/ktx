@@ -4,6 +4,7 @@ import type { KnowledgeWikiService } from '../../context/wiki/knowledge-wiki.ser
 import { findMissingWikiRefs } from '../wiki/wiki-ref-validation.js';
 import type { WuValidationResult } from './stages/validate-wu-sources.js';
 import { findInvalidWikiBodyRefIssues, type WikiBodyRefIssue } from './wiki-body-refs.js';
+import { loadConnectionSlRefs } from './wiki-sl-refs.js';
 
 export interface FinalArtifactGateInput {
   connectionIds: string[];
@@ -57,20 +58,13 @@ function parseSlRef(ref: string): { connectionId: string | null; sourceName: str
   return { connectionId, sourceName, entityName };
 }
 
-function slEntityNames(source: Awaited<ReturnType<SemanticLayerService['loadAllSources']>>['sources'][number]): Set<string> {
-  return new Set([
-    ...(source.measures ?? []).map((measure) => measure.name),
-    ...(source.columns ?? []).map((column) => column.name),
-    ...(source.segments ?? []).map((segment) => segment.name),
-  ]);
-}
-
 async function validateWikiSlRefs(input: FinalArtifactGateInput): Promise<FinalArtifactGateFinding[]> {
   const findings: FinalArtifactGateFinding[] = [];
-  const sourcesByConnection = new Map<string, Awaited<ReturnType<SemanticLayerService['loadAllSources']>>['sources']>();
+  const validRefs = new Set<string>();
   for (const connectionId of input.connectionIds) {
-    const { sources } = await input.semanticLayerService.loadAllSources(connectionId);
-    sourcesByConnection.set(connectionId, sources);
+    for (const ref of await loadConnectionSlRefs(input.semanticLayerService, connectionId)) {
+      validRefs.add(ref);
+    }
   }
 
   for (const pageKey of input.changedWikiPageKeys) {
@@ -79,33 +73,19 @@ async function validateWikiSlRefs(input: FinalArtifactGateInput): Promise<FinalA
       continue;
     }
     for (const ref of page.frontmatter.sl_refs ?? []) {
-      const parsed = parseSlRef(ref);
-      const candidateConnections = parsed.connectionId ? [parsed.connectionId] : input.connectionIds;
-      const matches = candidateConnections.flatMap((connectionId) =>
-        (sourcesByConnection.get(connectionId) ?? []).filter((candidate) => candidate.name === parsed.sourceName),
-      );
-      if (matches.length === 0) {
-        findings.push({
-          kind: 'missing_wiki_sl_ref',
-          pageKey,
-          ref,
-          sourceName: parsed.sourceName,
-          entityName: parsed.entityName,
-          message: `${pageKey}: unknown sl_refs entry ${ref}`,
-        });
+      if (validRefs.has(ref)) {
         continue;
       }
-      const { entityName } = parsed;
-      if (entityName && !matches.some((source) => slEntityNames(source).has(entityName))) {
-        findings.push({
-          kind: 'missing_wiki_sl_ref',
-          pageKey,
-          ref,
-          sourceName: parsed.sourceName,
-          entityName: parsed.entityName,
-          message: `${pageKey}: unknown sl_refs entity ${ref}`,
-        });
-      }
+      const { connectionId, sourceName, entityName } = parseSlRef(ref);
+      const sourceExists = validRefs.has(connectionId ? `${connectionId}/${sourceName}` : sourceName);
+      findings.push({
+        kind: 'missing_wiki_sl_ref',
+        pageKey,
+        ref,
+        sourceName,
+        entityName,
+        message: `${pageKey}: unknown sl_refs ${sourceExists ? 'entity' : 'entry'} ${ref}`,
+      });
     }
   }
   return findings;

@@ -565,7 +565,10 @@ describe('canonical local ingest', () => {
       return { slRefs: YAML.parse(frontmatter).sl_refs, content: content.trim() };
     };
 
-    const customersPage = { slRefs: ['customers', 'customers.row_count'], content: 'Trial accounts do not count.' };
+    const customersPage = {
+      slRefs: ['customers', 'customers.row_count', 'crm/customers', 'crm/customers.row_count', 'crm/customers.id'],
+      content: 'Trial accounts do not count.',
+    };
     await ingest('crm', 'customers', customersPage.slRefs, customersPage.content);
     await expect(readPage('customers')).resolves.toEqual(customersPage);
 
