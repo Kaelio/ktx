@@ -95,6 +95,7 @@ export interface MetricFlowMeasure {
   label?: string;
   create_metric?: boolean;
   non_additive_dimension?: Record<string, unknown>;
+  agg_time_dimension?: string;
   agg_params?: {
     percentile?: number;
     use_discrete_percentile?: boolean;
@@ -185,6 +186,31 @@ const AGG_MAP: Record<string, Exclude<SimpleMeasureAggregation, { percentile: nu
   median: 'median',
 };
 
+const TIME_GRAINS = new Set([
+  'nanosecond',
+  'microsecond',
+  'millisecond',
+  'second',
+  'minute',
+  'hour',
+  'day',
+  'week',
+  'month',
+  'quarter',
+  'year',
+]);
+
+/** `{{ Dimension('order__status') }}`, with its arguments and any `.grain('month')` after it. */
+const FILTER_TEMPLATE = /\{\{\s*(Dimension|TimeDimension|Entity|Metric)\s*\(([^)]*)\)\s*([^}]*?)\s*\}\}/g;
+
+/** What the names in a filter refer to. */
+interface FilterScope {
+  /** The model of the measures that the filter applies to, if there is only one. */
+  model?: ParsedSemanticModel;
+  /** The dimension of `model` that `metric_time` stands for. */
+  timeDimension?: string;
+}
+
 export function parseMetricflowFiles(
   files: Array<{ content: string; path: string }>,
   options: MetricflowParseOptions = {},
@@ -225,10 +251,11 @@ class MetricflowDeepParser {
         .map((measure) => measure.name)
         .filter((name) => !measureToModel.has(name)),
     );
-    const metrics = this.dropUnsupportedMetrics(allMetrics, skippedMeasures, warnings);
+    const scopes = this.buildFilterScopes(allMetrics, allRelationshipModels, allSemanticModels);
+    const metrics = this.dropUnsupportedMetrics(allMetrics, skippedMeasures, scopes, warnings);
 
     // Absorb simple metrics as labels on existing measures, identify cross-model derived metrics
-    const crossModelMetrics = this.resolveMetrics(metrics, measureToModel, allSemanticModels);
+    const crossModelMetrics = this.resolveMetrics(metrics, measureToModel, allSemanticModels, scopes);
     const relationships = this.deduplicateRelationships(this.extractRelationships(allRelationshipModels));
 
     this.logger.log(
@@ -414,6 +441,50 @@ class MetricflowDeepParser {
     return index;
   }
 
+  /** The filter scope of every metric, and of every measure without a metric of the same name. */
+  private buildFilterScopes(
+    metrics: MetricFlowMetric[],
+    definitions: MetricFlowSemanticModel[],
+    models: ParsedSemanticModel[],
+  ): Map<string, FilterScope> {
+    const measureScopes = new Map<string, FilterScope>();
+    definitions.forEach((definition, i) => {
+      for (const measure of definition.measures ?? []) {
+        measureScopes.set(measure.name, {
+          model: models[i],
+          timeDimension: measure.agg_time_dimension ?? definition.defaults?.agg_time_dimension,
+        });
+      }
+    });
+
+    const scopes = new Map<string, FilterScope>();
+    const metricsByName = new Map(metrics.map((metric) => [metric.name, metric]));
+    const findScope = (name: string): FilterScope => {
+      const metric = metricsByName.get(name);
+      if (!metric) {
+        return measureScopes.get(name) ?? {};
+      }
+      const known = scopes.get(name);
+      if (known) {
+        return known;
+      }
+      scopes.set(name, {}); // For metrics that use each other.
+      const measureName = this.extractMeasureName(metric.type_params.measure);
+      const inputs = measureName
+        ? [measureScopes.get(measureName) ?? {}]
+        : this.getReferencedMetrics(metric).map((ref) => findScope(ref.name));
+      const model = inputs.every((input) => input.model === inputs[0].model) ? inputs[0]?.model : undefined;
+      const sameTime = inputs.every((input) => input.timeDimension === inputs[0].timeDimension);
+      const scope = { model, timeDimension: model && sameTime ? inputs[0].timeDimension : undefined };
+      scopes.set(name, scope);
+      return scope;
+    };
+    for (const metric of metrics) {
+      findScope(metric.name);
+    }
+    return new Map([...measureScopes, ...scopes]);
+  }
+
   /**
    * Extract measure name from type_params.measure which can be a string or { name: string }.
    */
@@ -447,14 +518,14 @@ class MetricflowDeepParser {
     return [];
   }
 
-  /** Combine filters of a measure in `model` into one SQL predicate that requires all of them. */
+  /** Combine filters into one SQL predicate that requires all of them. */
   private translateFilters(
-    model: ParsedSemanticModel | undefined,
+    scope: FilterScope | undefined,
     ...filters: Array<MetricFlowFilter | undefined>
   ): string | undefined {
     const clauses = filters
       .flatMap((filter) => this.normalizeFilter(filter))
-      .map((clause) => this.translateJinjaFilter(clause, model));
+      .map((clause) => this.translateJinjaFilter(clause, scope));
     if (clauses.length < 2) {
       return clauses[0];
     }
@@ -462,9 +533,9 @@ class MetricflowDeepParser {
   }
 
   /** The filter of a simple or cumulative metric: its own and the one on its measure input. */
-  private translateMeasureMetricFilter(metric: MetricFlowMetric, model?: ParsedSemanticModel): string | undefined {
+  private translateMeasureMetricFilter(metric: MetricFlowMetric, scope?: FilterScope): string | undefined {
     const measure = metric.type_params.measure;
-    return this.translateFilters(model, typeof measure === 'object' ? measure.filter : undefined, metric.filter);
+    return this.translateFilters(scope, typeof measure === 'object' ? measure.filter : undefined, metric.filter);
   }
 
   /**
@@ -497,6 +568,7 @@ class MetricflowDeepParser {
   private dropUnsupportedMetrics(
     metrics: MetricFlowMetric[],
     skippedMeasures: Set<string>,
+    scopes: Map<string, FilterScope>,
     warnings: string[],
   ): MetricFlowMetric[] {
     const reasons = new Map<string, string>();
@@ -512,11 +584,19 @@ class MetricflowDeepParser {
       )?.name;
     };
     for (const metric of metrics) {
-      const shifted = this.getReferencedMetrics(metric).find((ref) => ref.offset_window || ref.offset_to_grain);
+      const inputs = this.getReferencedMetrics(metric);
+      const shifted = inputs.find((ref) => ref.offset_window || ref.offset_to_grain);
+      const untranslated =
+        this.findUntranslatedTemplate(this.translateMeasureMetricFilter(metric, scopes.get(metric.name))) ??
+        inputs
+          .map((ref) => this.findUntranslatedTemplate(this.translateFilters(scopes.get(ref.name), ref.filter)))
+          .find(Boolean);
       if (metric.type === 'conversion' || metric.type === 'cumulative') {
         reasons.set(metric.name, `${metric.type} metrics are not yet supported`);
       } else if (shifted) {
         reasons.set(metric.name, `the time offset of '${shifted.name}' is not yet supported`);
+      } else if (untranslated) {
+        reasons.set(metric.name, `\`${untranslated}\` in its filter is not supported`);
       }
     }
 
@@ -552,8 +632,9 @@ class MetricflowDeepParser {
     ref: MetricFlowMetricInput & { role: string },
     measureName: string,
     model: ParsedSemanticModel,
+    scopes: Map<string, FilterScope>,
   ): string {
-    const filter = this.translateFilters(model, ref.filter);
+    const filter = this.translateFilters(scopes.get(ref.name), ref.filter);
     if (!filter) {
       return measureName;
     }
@@ -611,6 +692,7 @@ class MetricflowDeepParser {
     metrics: MetricFlowMetric[],
     measureToModel: Map<string, string>,
     models: ParsedSemanticModel[],
+    scopes: Map<string, FilterScope>,
   ): ParsedCrossModelMetric[] {
     const crossModelMetrics: ParsedCrossModelMetric[] = [];
     const renamedMeasures = this.renameShadowedMeasures(metrics, measureToModel, models);
@@ -667,7 +749,7 @@ class MetricflowDeepParser {
           continue;
         }
 
-        const filter = this.translateMeasureMetricFilter(metric, model);
+        const filter = this.translateMeasureMetricFilter(metric, scopes.get(metric.name));
 
         if (filter && baseMeasure.type === 'simple') {
           // Filtered metric: create a NEW measure (copy of base with metric's identity + filter)
@@ -712,7 +794,7 @@ class MetricflowDeepParser {
           }
 
           const dependsOn = referencedMetrics.map((ref) =>
-            this.resolveInputMeasure(metric, ref, metricToMeasureName.get(ref.name) ?? ref.name, model),
+            this.resolveInputMeasure(metric, ref, metricToMeasureName.get(ref.name) ?? ref.name, model, scopes),
           );
 
           let expr: string;
@@ -726,7 +808,7 @@ class MetricflowDeepParser {
             const measureNames = new Map(referencedMetrics.map((ref, i) => [ref.alias ?? ref.name, dependsOn[i]]));
             expr = (metric.type_params.expr ?? '').replace(/\w+/g, (word) => measureNames.get(word) ?? word);
           }
-          const filter = this.translateFilters(model, metric.filter);
+          const filter = this.translateFilters(scopes.get(metric.name), metric.filter);
 
           const derivedMeasure: MeasureDefinition = {
             type: 'derived' as const,
@@ -767,33 +849,66 @@ class MetricflowDeepParser {
 
   /**
    * Translate MetricFlow Jinja filter syntax to raw SQL.
-   * {{ Dimension('entity__dimension') }} → the dimension's column or expression in `model`
+   * {{ Dimension('entity__dimension') }} → the dimension's column or expression in the scope's model.
+   * A template without a translation stays as it is, see `findUntranslatedTemplate`.
    */
-  translateJinjaFilter(filter: string, model?: ParsedSemanticModel): string {
+  translateJinjaFilter(filter: string, scope?: FilterScope): string {
     return filter
-      .replace(/\{\{\s*Dimension\s*\(\s*'([^']+)'\s*\)\s*\}\}/g, (_match, ref: string) =>
-        this.resolveFilterReference(ref, model),
-      )
-      .replace(
-        /\{\{\s*TimeDimension\s*\(\s*'([^']+)'\s*(?:,\s*'([^']*)'\s*)?\)\s*\}\}/g,
-        (_match, ref: string, grain: string | undefined) => {
-          const column = this.resolveFilterReference(ref, model);
-          return grain ? `DATE_TRUNC('${grain}', ${column})` : column;
-        },
-      )
-      .replace(/\{\{\s*Entity\s*\(\s*'([^']+)'\s*\)\s*\}\}/g, (_match, ref: string) =>
-        this.resolveFilterReference(ref, model),
-      )
-      .replace(/\{\{\s*Metric\s*\(\s*'([^']+)'\s*(?:,\s*[^)]+)?\)\s*\}\}/g, (_match, metricName: string) => metricName)
+      .replace(FILTER_TEMPLATE, (template, kind: string, args: string, modifier: string) => {
+        const name = /^\s*(?:\w+\s*=\s*)?(['"])(.+?)\1/.exec(args);
+        if (!name) {
+          return template;
+        }
+        if (kind === 'Metric') {
+          return modifier ? template : name[2];
+        }
+        return this.translateReference(name[2], kind, args.slice(name[0].length), modifier, scope) ?? template;
+      })
       .trim();
   }
 
+  /** The first template in a translated filter that has no translation. */
+  private findUntranslatedTemplate(filter: string | undefined): string | undefined {
+    return /\{\{.*?\}\}|\{%.*?%\}/s.exec(filter ?? '')?.[0];
+  }
+
+  /** The SQL for a `Dimension`, `TimeDimension` or `Entity`, or undefined if ktx has none. */
+  private translateReference(
+    ref: string,
+    kind: string,
+    options: string,
+    modifier: string,
+    scope: FilterScope | undefined,
+  ): string | undefined {
+    let path = ref.split('__');
+    // `order__ordered_at__month` is the same as `order__ordered_at` with the grain `month`.
+    const hasSuffix = (path.length > 2 || path[0] === 'metric_time') && TIME_GRAINS.has(path[path.length - 1]);
+    const suffix = hasSuffix ? path.pop() : undefined;
+    const grain =
+      /^\.\s*grain\s*\(\s*['"](\w+)['"]\s*\)$/.exec(modifier)?.[1] ??
+      (kind === 'TimeDimension'
+        ? /^\s*,\s*(?:time_granularity_name\s*=\s*)?['"](\w+)['"]/.exec(options)?.[1]
+        : undefined) ??
+      suffix;
+    if ((modifier && !grain) || /date_part_name/.test(options) || (grain && !TIME_GRAINS.has(grain.toLowerCase()))) {
+      return undefined;
+    }
+    if (path[path.length - 1] === 'metric_time') {
+      if (!scope?.model || !scope.timeDimension) {
+        return undefined;
+      }
+      path = [scope.timeDimension];
+    }
+    // An entity path leads to another model.
+    const column = this.resolveFilterReference(path, scope?.model, /\[\s*['"]/.test(options));
+    return grain ? `DATE_TRUNC('${grain.toLowerCase()}', ${column})` : column;
+  }
+
   /** The SQL for a dimension or entity such as `order__size`. One of another model keeps its bare name. */
-  private resolveFilterReference(ref: string, model: ParsedSemanticModel | undefined): string {
-    const path = ref.split('__');
+  private resolveFilterReference(path: string[], model: ParsedSemanticModel | undefined, otherModel: boolean): string {
     const name = path[path.length - 1];
     const throughForeignEntity = model?.entities.some((e) => e.type === 'foreign' && e.name === path[0]);
-    if (!model || path.length > 2 || (path.length === 2 && throughForeignEntity)) {
+    if (!model || otherModel || path.length > 2 || (path.length === 2 && throughForeignEntity)) {
       return name;
     }
     const expr =

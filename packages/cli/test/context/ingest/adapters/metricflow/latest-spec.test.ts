@@ -192,6 +192,26 @@ describe("dbt's latest semantic layer spec", () => {
     expect(latest.metrics.find((metric) => metric.name === 'paid_share')?.dependsOn).toEqual(['paid_revenue', 'revenue']);
   });
 
+  it('reads metric_time in a filter as the time dimension of the metric', () => {
+    const result = parse(`
+models:
+  - name: orders
+    semantic_model: true
+    agg_time_dimension: ordered_at
+    columns:
+      - { name: ordered_at, granularity: day, dimension: { type: time } }
+      - { name: shipped_on, granularity: day, dimension: { type: time, name: shipped_at } }
+    metrics:
+      - { name: shipped, type: simple, agg: sum, expr: amount, agg_time_dimension: shipped_at, filter: "{{ Dimension('metric_time') }} > '2026-01-01'" }
+      - { name: ordered, type: simple, agg: sum, expr: amount, filter: "{{ Dimension('metric_time') }} > '2026-01-01'" }
+`);
+
+    expect(result.semanticModels[0].measures).toMatchObject([
+      { name: 'shipped', filter: "shipped_on > '2026-01-01'" },
+      { name: 'ordered', filter: "ordered_at > '2026-01-01'" },
+    ]);
+  });
+
   it('skips a metric that must not be added up over time, and metrics that use it', () => {
     const result = parse(`
 models:

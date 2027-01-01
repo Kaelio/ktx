@@ -36,6 +36,7 @@ interface LatestMetric {
   percentile?: number;
   percentile_type?: string;
   non_additive_dimension?: Record<string, unknown>;
+  agg_time_dimension?: string;
   input_metrics?: Array<string | MetricFlowMetricInput>;
   numerator?: string | MetricFlowMetricInput;
   denominator?: string | MetricFlowMetricInput;
@@ -150,6 +151,7 @@ function toLegacyMeasure(metric: LatestMetric & { agg: string }): MetricFlowMeas
     agg: metric.agg,
     expr: metric.expr,
     non_additive_dimension: metric.non_additive_dimension,
+    agg_time_dimension: metric.agg_time_dimension,
     agg_params: {
       percentile: metric.percentile,
       use_discrete_percentile: metric.percentile_type?.toLowerCase() === 'discrete',
