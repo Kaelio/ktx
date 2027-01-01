@@ -92,6 +92,7 @@ export interface KtxIngestDeps {
     | 'pullConfigOptions'
   >;
   progress?: (update: KtxIngestProgressUpdate) => void;
+  onNotice?: (message: string) => void;
   runtimeIo?: KtxIngestIo;
 }
 
@@ -224,6 +225,15 @@ function writeReportStatus(report: IngestReportSnapshot, io: KtxIngestIo): void 
   }
   io.stdout.write(`Saved memory: ${counts.wikiCount} wiki, ${counts.slCount} SL\n`);
   io.stdout.write(`Provenance rows: ${report.body.provenanceRows.length}\n`);
+}
+
+function noticeKeptSources(report: IngestReportSnapshot, onNotice: KtxIngestDeps['onNotice']): void {
+  for (const { connectionId, sourceName, reason } of report.body.finalGateKeptSources ?? []) {
+    onNotice?.(
+      `Source ${connectionId}/${sourceName} is invalid. Its file was kept because this ingest did not change it. ` +
+        reason.replace(/\s+/g, ' ').trim(),
+    );
+  }
 }
 
 function writeMetabaseFanoutStatus(result: LocalMetabaseFanoutResult, io: KtxIngestIo): void {
@@ -797,6 +807,9 @@ export async function runKtxIngest(
             ...(abortSignal ? { abortSignal } : {}),
           });
           plainProgress?.flush();
+          for (const child of result.children) {
+            noticeKeptSources(child.report, deps.onNotice);
+          }
           if (args.outputMode === 'json') {
             io.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
           } else {
@@ -874,6 +887,7 @@ export async function runKtxIngest(
           ...(memoryFlow ? { memoryFlow } : {}),
           ...(abortSignal ? { abortSignal } : {}),
         });
+        noticeKeptSources(result.report, deps.onNotice);
         if (shouldUseLiveViz && memoryFlow) {
           latestMemoryFlowSnapshot = finalRunMemoryFlowInput(memoryFlow.snapshot(), result.report);
           liveTui?.close();

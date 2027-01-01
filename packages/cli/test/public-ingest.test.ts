@@ -1508,6 +1508,36 @@ describe('runKtxPublicIngest', () => {
     );
   });
 
+  it.each(['warehouse', 'docs'])('passes on the notices of an ingest of %s', async (connectionId) => {
+    const project = deepReadyProject({
+      warehouse: { driver: 'postgres', context: { queryHistory: { enabled: true } } },
+      docs: { driver: 'notion' },
+    });
+    const deps = {
+      loadProject: vi.fn(async () => project),
+      runScan: vi.fn(async () => 0),
+      runIngest: vi.fn(async (_args: unknown, _io: unknown, ingestDeps?: { onNotice?: (message: string) => void }) => {
+        ingestDeps?.onNotice?.('Source warehouse/customers is invalid.');
+        return 0;
+      }),
+    };
+    const args = {
+      command: 'run' as const,
+      projectDir: '/tmp/project',
+      targetConnectionId: connectionId,
+      all: false,
+      inputMode: 'disabled' as const,
+    };
+    const plain = makeIo();
+    const json = makeIo();
+
+    await expect(runKtxPublicIngest({ ...args, json: false }, plain.io, deps)).resolves.toBe(0);
+    await expect(runKtxPublicIngest({ ...args, json: true }, json.io, deps)).resolves.toBe(0);
+
+    expect(plain.stdout()).toContain('Notices:\n  Source warehouse/customers is invalid.\n');
+    expect(JSON.parse(json.stdout()).results[0].notices).toEqual(['Source warehouse/customers is invalid.']);
+  });
+
   it('reports the query-history failure without leaking earlier scan report output', async () => {
     const io = makeIo();
     const project = deepReadyProject({

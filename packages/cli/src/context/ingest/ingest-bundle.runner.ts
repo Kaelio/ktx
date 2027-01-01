@@ -9,7 +9,13 @@ import type { KtxRuntimeToolSet } from '../../context/llm/runtime-port.js';
 import type { KtxModelRole } from '../../llm/types.js';
 import type { CaptureSession, MemoryAction } from '../../context/memory/types.js';
 import type { SemanticLayerService } from '../../context/sl/semantic-layer.service.js';
-import { isSlYamlPath, slSourceFilePath, slSourceNameForFile, sourceNameFromPath } from '../../context/sl/source-files.js';
+import {
+  isSlYamlPath,
+  resolveSlSourceFile,
+  slSourceFilePath,
+  slSourceNameForFile,
+  sourceNameFromPath,
+} from '../../context/sl/source-files.js';
 import type { SemanticLayerSource } from '../../context/sl/types.js';
 import type { SlValidationDeps } from '../../context/sl/tools/sl-warehouse-validation.js';
 import { createTouchedSlSources, type TouchedSlSource } from '../../context/tools/touched-sl-sources.js';
@@ -2859,8 +2865,12 @@ export class IngestBundleRunner {
       emitStageProgress('final_gates', 89, 'Running final artifact gates');
       let finalGatePrunedReferences: FinalGatePrunedReference[] = [];
       let finalGateDroppedSources: FinalGateDroppedSource[] = [];
-      const runFinalArtifactGates = async (touchedSources = finalTouchedSlSources) =>
-        validateFinalIngestArtifacts({
+      const finalGateKeptSources = new Map<string, FinalGateDroppedSource>();
+      const ingestChangedPaths = new Set(
+        (await sessionWorktree.git.diffNameStatus(baseSha, 'HEAD')).map((entry) => entry.path),
+      );
+      const runFinalArtifactGates = async (touchedSources = finalTouchedSlSources) => {
+        const gate = await validateFinalIngestArtifacts({
           connectionIds: wikiRefConnectionIds,
           changedWikiPageKeys: finalChangedWikiPageKeys,
           touchedSlSources: touchedSources,
@@ -2886,6 +2896,21 @@ export class IngestBundleRunner {
               tableRef,
             ),
         });
+        // The prune deletes the sources it finds here, so an invalid one this ingest did not change stays out.
+        const findings: typeof gate.findings = [];
+        for (const finding of gate.findings) {
+          if (finding.kind === 'invalid_source') {
+            const file = await resolveSlSourceFile(sessionWorktree.config, finding.connectionId, finding.sourceName);
+            if (file && !ingestChangedPaths.has(file.path)) {
+              const { connectionId, sourceName, errors } = finding;
+              finalGateKeptSources.set(file.path, { connectionId, sourceName, reason: errors.join('; ') });
+              continue;
+            }
+          }
+          findings.push(finding);
+        }
+        return { ok: findings.length === 0, findings };
+      };
 
       const firstGate = await traceTimed(
         runTrace,
@@ -3184,6 +3209,7 @@ export class IngestBundleRunner {
         finalization: finalizationOutcome,
         finalGatePrunedReferences,
         finalGateDroppedSources,
+        finalGateKeptSources: [...finalGateKeptSources.values()],
         wikiSlRefRepairs: wikiSlRefRepairResult.repairs,
         wikiSlRefRepairWarnings: wikiSlRefRepairResult.warnings,
         ...(reportMemoryFlow ? { memoryFlow: reportMemoryFlow } : {}),

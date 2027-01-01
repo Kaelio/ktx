@@ -115,6 +115,8 @@ export interface IngestReportBody {
   finalization?: IngestReportFinalizationOutcome;
   finalGatePrunedReferences?: FinalGatePrunedReference[];
   finalGateDroppedSources?: FinalGateDroppedSource[];
+  /** Invalid sources whose files stay because this ingest did not change them. */
+  finalGateKeptSources?: FinalGateDroppedSource[];
   wikiSlRefRepairs?: WikiSlRefRepair[];
   wikiSlRefRepairWarnings?: string[];
   memoryFlow?: MemoryFlowReplayInput;
