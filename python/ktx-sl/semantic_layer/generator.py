@@ -52,6 +52,16 @@ _NO_NESTED_WITH = ("fabric", "tsql")
 _BIGQUERY_QUANTILES = 1000
 
 
+_NULL_IF_ANY_SIDE_IS = (
+    *(exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod, exp.DPipe),
+    *(exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE),
+)
+_NULL_IF_INPUT_IS = (
+    *(exp.Paren, exp.Neg, exp.Not, exp.Cast, exp.TryCast, exp.Dot),
+    *(exp.Abs, exp.Round, exp.Lower, exp.Upper, exp.Trim),
+)
+
+
 def _unquoted(ref: str) -> str:
     """A reference in the form used to compare ORDER BY fields."""
     return re.sub(r'["`\[\]]', "", ref).lower()
@@ -76,6 +86,24 @@ def _table_ref(src: SourceDefinition, dialect: str) -> str | None:
         path = ".".join(quote_name(p, dialect) if p else p for p in path.split("."))
         return f"{path}{name}"
     return table
+
+
+def _is_null_without_values(node: exp.Expression) -> bool:
+    """Whether an expression is surely NULL where all of its columns are."""
+    if isinstance(node, exp.Column):
+        return True
+    if isinstance(node, exp.Case):
+        conditions = [node.this] if node.this else [i.this for i in node.args["ifs"]]
+        return not node.args.get("default") and all(
+            map(_is_null_without_values, conditions)
+        )
+    if isinstance(node, (exp.And, exp.Or)):
+        return all(map(_is_null_without_values, (node.left, node.right)))
+    if isinstance(node, _NULL_IF_ANY_SIDE_IS):
+        return any(map(_is_null_without_values, (node.left, node.right)))
+    if isinstance(node, _NULL_IF_INPUT_IS):
+        return _is_null_without_values(node.this)
+    return False
 
 
 class SqlGenerator:
@@ -136,6 +164,7 @@ class SqlGenerator:
         self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]
     ) -> str:
         parts: list[str] = []
+        joins, sources = self._build_joins(plan.joins, sources)
 
         # SELECT — use DISTINCT when nothing is aggregated (dimension-only query)
         aggregated = plan.measures + plan.filter_measures
@@ -153,8 +182,7 @@ class SqlGenerator:
             parts.append(f"FROM {from_ref}")
 
         # JOINs
-        for join in plan.joins:
-            parts.append(self._build_join(join, sources))
+        parts.extend(joins)
 
         # WHERE
         if plan.where_filters:
@@ -362,6 +390,13 @@ class SqlGenerator:
     ) -> str:
         """Build a pre-aggregation CTE for one measure group."""
         parts: list[str] = []
+        joins, sources = self._build_joins(self._group_joins(group, plan), sources)
+        reachable = {dk["alias"] for dk in dim_keys}
+        dim_keys = [
+            dk
+            for dk in self._build_dim_key_exprs(plan, sources)
+            if dk["alias"] in reachable
+        ]
 
         # SELECT: dimension keys + aggregated measures
         select_cols: list[str] = []
@@ -378,9 +413,7 @@ class SqlGenerator:
         from_ref = self._source_ref(group.source_name, sources)
         parts.append(f"  FROM {from_ref}")
 
-        joins = self._group_joins(group, plan)
-        for join in joins:
-            parts.append("  " + self._build_join(join, sources))
+        parts.extend(f"  {join}" for join in joins)
 
         if plan.where_filters:
             where_clauses = [
@@ -973,14 +1006,87 @@ class SqlGenerator:
         transformed = tree.transform(_replace)
         return transformed.expressions[0].sql(dialect=self.dialect)
 
-    def _build_join(
-        self,
-        join: ResolvedJoin,
-        sources: dict[str, SourceDefinition],
-    ) -> str:
-        join_ref = self._source_ref(join.to_source, sources)
-        on = self._expand_computed_columns(join.on, sources)
-        return f"LEFT JOIN {join_ref} ON {on}"
+    def _build_joins(
+        self, joins: list[ResolvedJoin], sources: dict[str, SourceDefinition]
+    ) -> tuple[list[str], dict[str, SourceDefinition]]:
+        """Build the LEFT JOINs, and the sources to read columns from after them."""
+        clauses = []
+        for join in joins:
+            join_ref = self._source_ref(join.to_source, sources)
+            on = self._expand_computed_columns(join.on, sources)
+            clauses.append(f"LEFT JOIN {join_ref} ON {on}")
+            sources = {
+                **sources,
+                join.to_source: self._empty_without_match(join, sources),
+            }
+        return clauses, sources
+
+    def _empty_without_match(
+        self, join: ResolvedJoin, sources: dict[str, SourceDefinition]
+    ) -> SourceDefinition:
+        """The joined source, with its computed columns NULL where no row matched.
+
+        Otherwise `case when plan = 'pro' then 'paid' else 'free' end` would count
+        an order without a customer as an order of a free customer.
+        """
+        name = join.to_source
+        src = sources.get(name) or sources[self._alias_map[name]]
+        computed = {c.name for c in src.columns if c.expr is not None}
+        computed -= self._quoted_columns(src).keys()
+        if not computed:
+            return src
+
+        # A column that the join compares with `=` isn't NULL in a matched row. Without
+        # one, a row is there if any column of its grain is.
+        on = parse_predicate(join.on, self.dialect).unnest()
+        conditions = on.flatten() if isinstance(on, exp.And) else [on]
+        keys = [
+            side.name
+            for condition in conditions
+            if isinstance(condition, exp.EQ)
+            for side in (condition.left, condition.right)
+            if isinstance(side, exp.Column)
+            and side.table == name
+            and side.name not in computed
+        ][:1] or [g for g in src.grain if g not in computed]
+        if not keys:
+            return src
+
+        source = source_identifier(src.name, self.dialect)
+        matched = exp.or_(
+            *(
+                exp.column(exp.to_identifier(k), table=source.copy())
+                .is_(exp.null())
+                .not_()
+                for k in keys
+            )
+        )
+        columns = [
+            col.model_copy(update={"expr": self._only_if(matched, col.expr)})
+            if col.expr is not None
+            else col
+            for col in src.columns
+        ]
+        return src.model_copy(update={"columns": columns})
+
+    def _only_if(self, condition: exp.Expression, expr: str) -> str:
+        """`expr` where the condition holds, unless it's NULL elsewhere anyway."""
+        try:
+            tree = sqlglot.parse_one(
+                f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
+                read=self.dialect,
+            ).expressions[0]
+        except sqlglot.errors.SqlglotError:
+            logger.debug("Failed to parse computed column: %s", expr)
+            return expr
+        # SQL Server has no boolean values that a CASE could return.
+        is_condition = self.dialect == "tsql" and isinstance(
+            tree.unnest(), (exp.Predicate, exp.Connector, exp.Not)
+        )
+        if is_condition or _is_null_without_values(tree):
+            return expr
+        case = exp.Case(ifs=[exp.If(this=condition.copy(), true=tree)])
+        return case.sql(self.dialect)
 
     def _build_group_by_exprs(
         self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]
@@ -1262,10 +1368,9 @@ class SqlGenerator:
         self, sources: dict[str, SourceDefinition]
     ) -> dict[str, str]:
         """Get or build the computed column map: {"source.col": "(qualified_expr)"}."""
-        cache_key = id(sources)
-        if getattr(self, "_computed_cache_key", None) != cache_key:
+        if getattr(self, "_computed_col_sources", None) is not sources:
             self._computed_col_map = self._build_computed_col_map(sources)
-            self._computed_cache_key = cache_key
+            self._computed_col_sources = sources
         return self._computed_col_map
 
     def _build_computed_col_map(
