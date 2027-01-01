@@ -1381,6 +1381,7 @@ metrics:
 semantic_models:
   - name: orders
     model: ref('orders')
+    defaults: { agg_time_dimension: ordered_at }
     entities:
       - { name: order, type: primary, expr: id }
       - { name: customer, type: foreign, expr: customer_id }
@@ -1394,7 +1395,7 @@ metrics:
   - name: some_revenue
     type: simple
     type_params: { measure: order_total }
-    filter: "${filter}"
+    filter: ${JSON.stringify(filter)}
 `);
       return semanticModels[0].measures.find((m) => m.name === 'some_revenue')?.filter;
     }
@@ -1405,8 +1406,82 @@ metrics:
       ["{{ Dimension('order__size') }} = 'small'", "(case when amount >= 10 then '$&' else 'small' end) = 'small'"],
       ["{{ Entity('customer') }} = 7", 'customer_id = 7'],
       ["{{ Dimension('customer__size') }} = 'small'", "size = 'small'"],
+      ["{{ Dimension('order__size', entity_path=['customer']) }} = 'small'", "size = 'small'"],
+      [`{{ Dimension("order__channel") }} = 'paid'`, "channel = 'paid'"],
+      [`{{Entity("customer")}} = 7`, 'customer_id = 7'],
+      [`{{ TimeDimension("order__ordered_at", "DAY") }} > '2026-12-01'`, "DATE_TRUNC('day', created_at) > '2026-12-01'"],
+      [
+        "{{ TimeDimension('order__ordered_at', time_granularity_name='month') }} > '2026-12-01'",
+        "DATE_TRUNC('month', created_at) > '2026-12-01'",
+      ],
+      ["{{ TimeDimension('order__ordered_at__month') }} > '2026-12-01'", "DATE_TRUNC('month', created_at) > '2026-12-01'"],
+      ["{{ Dimension('order__ordered_at').grain('month') }} > '2026-12-01'", "DATE_TRUNC('month', created_at) > '2026-12-01'"],
+      ["{{ TimeDimension('metric_time', 'month') }} > '2026-12-01'", "DATE_TRUNC('month', created_at) > '2026-12-01'"],
+      ["{{ Dimension('metric_time').grain('month') }} > '2026-12-01'", "DATE_TRUNC('month', created_at) > '2026-12-01'"],
+      ["{{ TimeDimension('metric_time') }} > '2026-12-01'", "created_at > '2026-12-01'"],
     ])('translates %s', (filter, expected) => {
       expect(parseFilter(filter)).toBe(expected);
+    });
+
+    const TWO_TIMES = `
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    defaults: { agg_time_dimension: ordered_at }
+    dimensions:
+      - { name: ordered_at, type: time }
+      - { name: shipped_at, type: time, expr: shipped_on }
+    measures:
+      - { name: ordered, agg: sum, expr: amount }
+      - { name: shipped, agg: sum, expr: amount, agg_time_dimension: shipped_at }
+metrics:
+  - { name: ordered, type: simple, type_params: { measure: ordered } }
+  - { name: shipped, type: simple, type_params: { measure: shipped } }
+`;
+    const THIS_YEAR = `"{{ TimeDimension('metric_time') }} >= '2026-01-01'"`;
+
+    it('reads metric_time as the time dimension of the measure', () => {
+      const result = parseOne(`${TWO_TIMES}
+  - { name: shipped_this_year, type: simple, type_params: { measure: shipped }, filter: ${THIS_YEAR} }
+  - { name: double_shipped, type: derived, filter: ${THIS_YEAR}, type_params: { expr: shipped * 2, metrics: [shipped] } }
+  - name: share_this_year
+    type: ratio
+    type_params: { numerator: { name: ordered, filter: ${THIS_YEAR} }, denominator: ordered }
+`);
+
+      const filters = new Map(result.semanticModels[0].measures.map((measure) => [measure.name, measure.filter]));
+      expect(filters.get('shipped_this_year')).toBe("shipped_on >= '2026-01-01'");
+      expect(filters.get('double_shipped')).toBe("shipped_on >= '2026-01-01'");
+      expect(filters.get('share_this_year__numerator')).toBe("ordered_at >= '2026-01-01'");
+      expect(result.warnings).toEqual([]);
+    });
+
+    it('skips a metric whose inputs have different time dimensions for metric_time', () => {
+      const result = parseOne(`${TWO_TIMES}
+  - { name: shipped_share, type: ratio, filter: ${THIS_YEAR}, type_params: { numerator: shipped, denominator: ordered } }
+`);
+
+      expect(result.semanticModels[0].measures.map((measure) => measure.name)).toEqual(['ordered', 'shipped']);
+      expect(result.warnings).toEqual([
+        "Metric 'shipped_share': `{{ TimeDimension('metric_time') }}` in its filter is not supported, skipped",
+      ]);
+    });
+
+    it.each([
+      "{{ Dimension('ordered_at').date_part('month') }}",
+      "{{ TimeDimension('ordered_at', 'fiscal_year') }}",
+      "{{ var('first_day') }}",
+    ])('skips a metric with %s in its filter, and the metrics that use it', (template) => {
+      const result = parseOne(`${TWO_TIMES}
+  - { name: some, type: simple, type_params: { measure: ordered }, filter: ${JSON.stringify(`${template} = 1`)} }
+  - { name: some_x2, type: derived, type_params: { expr: some * 2, metrics: [some] } }
+`);
+
+      expect(result.semanticModels[0].measures.map((measure) => measure.name)).toEqual(['ordered', 'shipped']);
+      expect(result.warnings).toEqual([
+        `Metric 'some': \`${template}\` in its filter is not supported, skipped`,
+        "Metric 'some_x2': it uses 'some', which is not supported, skipped",
+      ]);
     });
   });
 
