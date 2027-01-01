@@ -508,23 +508,16 @@ class SqlGenerator:
                         # (cross-fact if the inlined dep already spans facts)
                         dep_facts.add("__derived__")
                 use_coalesce = len(dep_facts) > 1
-                # Detect which deps are used as divisors
-                divisor_deps = self._find_divisor_deps(m.expr, m.depends_on)
                 replacements = {}
                 for dep_name in m.depends_on:
                     if dep_name in measure_source_map:
                         ref = f"{result_alias}.{self._quote(dep_name)}"
                         if use_coalesce and dep_name not in unknown_without_rows:
                             ref = f"COALESCE({ref}, 0)"
-                        if dep_name in divisor_deps:
-                            ref = f"NULLIF({ref}, 0)"
                         replacements[dep_name] = ref
                     elif dep_name in derived_inline_map:
                         # Derived dependency — inline its already-resolved expression
-                        ref = derived_inline_map[dep_name]
-                        if dep_name in divisor_deps:
-                            ref = f"NULLIF({ref}, 0)"
-                        replacements[dep_name] = ref
+                        replacements[dep_name] = derived_inline_map[dep_name]
                 expr = self._substitute_measure_refs(m.expr, replacements)
                 derived_inline_map[m.name] = expr
                 cols.append(f"{expr} AS {self._quote(m.name)}")
@@ -556,20 +549,6 @@ class SqlGenerator:
             or call.name.lower().startswith(("sum", "count", "uniq"))
             for call in outermost_aggregates(tree)
         )
-
-    def _find_divisor_deps(self, expr: str, depends_on: list[str]) -> set[str]:
-        """Find which dependency names appear as divisors in the expression."""
-        divisors: set[str] = set()
-        try:
-            tree = sqlglot.parse_one(f"SELECT {expr}", read=self.dialect)
-            for div_node in tree.find_all(exp.Div):
-                rhs = div_node.right
-                if isinstance(rhs, exp.Column) and not rhs.table:
-                    if rhs.name in depends_on:
-                        divisors.add(rhs.name)
-        except Exception:
-            logger.debug("Failed to parse expression for divisor detection: %s", expr)
-        return divisors
 
     # ── Shared helpers ─────────────────────────────────────────────────
 
@@ -745,38 +724,18 @@ class SqlGenerator:
         }
         if used:
             expr = self._substitute_measure_refs(expr, used)
-            if m.filter:
-                expr = self._guard_count_divisors(expr)
-        elif "/" in expr:
+        elif "/" in expr or "%" in expr:
             tree = sqlglot.parse_one(
                 f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
                 read=self.dialect,
             )
-            expr = self._keep_fractions(tree).expressions[0].sql(dialect=self.dialect)
+            expr = self._adapt_divisions(tree).expressions[0].sql(dialect=self.dialect)
 
         if m.filter:
             condition = self._qualify_expr(m.filter, sources)
             return self._apply_measure_filter(expr, condition)
 
         return expr
-
-    def _guard_count_divisors(self, expr: str) -> str:
-        """Divide by NULL instead of 0 where a group without rows has a count of 0."""
-        tree = sqlglot.parse_one(
-            f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
-            read=self.dialect,
-        )
-
-        def _guard(node: exp.Expression) -> exp.Expression:
-            if isinstance(node, exp.Div):
-                divisor = node.expression
-                if divisor.find(exp.Count) and not isinstance(divisor, exp.Nullif):
-                    zero = exp.Literal.number(0)
-                    node.set("expression", exp.Nullif(this=divisor, expression=zero))
-            return node
-
-        guarded = tree.transform(_guard)
-        return expr if guarded == tree else guarded.expressions[0].sql(self.dialect)
 
     def _apply_measure_filter(self, expr: str, filter_sql: str) -> str:
         """Apply a measure-level filter by injecting CASE WHEN into each aggregate."""
@@ -953,22 +912,36 @@ class SqlGenerator:
                 return func_name, inner
         return None, None
 
-    def _keep_fractions(self, node: exp.Expression) -> exp.Expression:
-        """Divide totals without losing digits, as `/` does between integers.
+    def _adapt_divisions(self, node: exp.Expression) -> exp.Expression:
+        """Divide totals without losing digits, and by NULL instead of by zero.
 
-        ClickHouse gives a decimal quotient the scale of the decimal, and MySQL
-        rounds one between integers to four digits.
+        Most databases fail the whole query if one group divides by zero, and DuckDB
+        and ClickHouse return infinity, which passes a filter such as `rate > 1`.
+
+        `/` between integers drops the fraction on some databases. ClickHouse gives a
+        decimal quotient the scale of the decimal, and MySQL rounds one between
+        integers to four digits.
 
         A division inside an aggregate, such as `sum(cents / 100)`, stays as written.
         """
         typed_division = Dialect.get_or_raise(self.dialect).TYPED_DIVISION
-        if typed_division or self.dialect in ("clickhouse", "mysql"):
-            for div in list(node.find_all(exp.Div)):
-                if not div.find_ancestor(exp.AggFunc):
-                    # `1e0` rather than `1.0`: Athena rounds a decimal quotient to
-                    # the scale of its operands.
-                    one = exp.Literal.number("1e0")
-                    div.set("this", exp.Mul(this=div.this, expression=one))
+        keeps_fractions = not typed_division and self.dialect not in (
+            "clickhouse",
+            "mysql",
+        )
+        for div in list(node.find_all(exp.Div, exp.Mod)):
+            if div.find_ancestor(exp.AggFunc):
+                continue
+            if isinstance(div, exp.Div) and not keeps_fractions:
+                # `1e0` rather than `1.0`: Athena rounds a decimal quotient to
+                # the scale of its operands.
+                one = exp.Literal.number("1e0")
+                div.set("this", exp.Mul(this=div.this, expression=one))
+            divisor = div.expression.unnest()
+            is_constant = not divisor.find(exp.Column, exp.AggFunc, exp.Anonymous)
+            if not is_constant and not isinstance(divisor, exp.Nullif):
+                zero = exp.Literal.number(0)
+                div.set("expression", exp.Nullif(this=divisor, expression=zero))
         return node
 
     def _parse_operand(self, expr: str) -> exp.Expression:
@@ -986,7 +959,7 @@ class SqlGenerator:
             f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
             read=self.dialect,
         )
-        self._keep_fractions(tree)
+        self._adapt_divisions(tree)
 
         def _replace(node):
             if (
@@ -1263,18 +1236,7 @@ class SqlGenerator:
                 )
 
         condition = self._replace_measures(filter_expr, plan, values)
-        if fills_gaps:
-            self._guard_filled_divisors(condition)
         return condition.sql(dialect=self.dialect)
-
-    @staticmethod
-    def _guard_filled_divisors(condition: exp.Expression) -> None:
-        """Divide by NULL where a total is 0, as it is for a fact without the group."""
-        for node in list(condition.find_all(exp.Div, exp.Mod)):
-            divisor = node.expression
-            if divisor.find(exp.Column) and not isinstance(divisor, exp.Nullif):
-                zero = exp.Literal.number(0)
-                node.set("expression", exp.Nullif(this=divisor, expression=zero))
 
     def _sources_every_group_joins(self, plan: ResolvedPlan) -> list[str]:
         """Sources whose columns can split the measures of every group."""
@@ -1505,7 +1467,7 @@ class SqlGenerator:
                 value = None
             return value.copy() if value else node
 
-        condition = self._keep_fractions(parse_predicate(filter_expr, self.dialect))
+        condition = self._adapt_divisions(parse_predicate(filter_expr, self.dialect))
         return condition.transform(_replace)
 
     def _transpile(self, outer_sql: str) -> str:
