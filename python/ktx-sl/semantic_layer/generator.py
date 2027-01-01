@@ -906,6 +906,8 @@ class SqlGenerator:
             sql = (
                 f"APPROX_QUANTILES({value_sql}, {_BIGQUERY_QUANTILES})[OFFSET({step})]"
             )
+        elif self.dialect == "clickhouse":
+            sql = f"quantile({fraction_sql})({value_sql})"
         elif self.dialect == "sqlite":
             sql = f"PERCENTILE_CONT({value_sql}, {fraction_sql})"
         else:

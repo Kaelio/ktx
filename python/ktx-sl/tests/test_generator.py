@@ -1989,6 +1989,7 @@ class TestPercentilesByDialect:
         "tsql": "APPROX_PERCENTILE_CONT({p}) WITHIN GROUP (ORDER BY {value})",
         "sqlite": "PERCENTILE_CONT({value}, {p})",
         "athena": "APPROX_PERCENTILE({value}, {p})",
+        "clickhouse": "quantile({p})({value})",
     }
 
     @pytest.fixture
