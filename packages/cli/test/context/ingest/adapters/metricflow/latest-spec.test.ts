@@ -246,12 +246,34 @@ models:
     expect(result.semanticModels[0].measures).toMatchObject([{ aggregation, percentile: 0.95 }]);
   });
 
+  it('leaves out disabled metrics', async () => {
+    const content = `
+models:
+  - name: orders
+    semantic_model: true
+    metrics:
+      - { name: revenue, type: simple, agg: sum, expr: amount, config: { enabled: false } }
+      - { name: order_count, type: simple, agg: count, expr: 1, config: { enabled: true } }
+metrics:
+  - { name: orders_x2, type: derived, expr: order_count * 2, input_metrics: [order_count], config: { enabled: false } }
+`;
+    await stage(content);
+
+    const result = parse(content);
+    expect(result.semanticModels[0].measures.map((measure) => measure.name)).toEqual(['order_count']);
+    expect(result.crossModelMetrics).toEqual([]);
+    expect(result.warnings).toEqual([]);
+    const project = await parseMetricFlowStagedDir(stagedDir);
+    expect(project.semanticModels[0].measureNames).toEqual(['order_count']);
+    expect(project.metrics.map((metric) => metric.name)).toEqual(['order_count']);
+  });
+
   it.each(['semantic_model: true', 'semantic_model: { name: orders }'])('detects a model with %s', async (setting) => {
     await stage(`models:\n  - name: fct_orders\n    ${setting}\n`);
     expect(await detectMetricFlowStagedDir(stagedDir)).toBe(true);
   });
 
-  it.each(['semantic_model: false', 'semantic_model: { enabled: false }', 'description: Orders'])(
+  it.each(['semantic_model: false', 'semantic_model: { enabled: false }', 'semantic_model:', 'description: Orders'])(
     'ignores a model with %s',
     async (setting) => {
       const content = `models:\n  - name: fct_orders\n    ${setting}\n`;

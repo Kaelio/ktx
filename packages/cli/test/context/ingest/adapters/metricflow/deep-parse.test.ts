@@ -1375,6 +1375,48 @@ metrics:
     });
   });
 
+  describe('parseFiles — disabled definitions', () => {
+    it('leaves out a disabled metric and keeps its measure', () => {
+      const result = parseOne(`
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    measures:
+      - { name: revenue, agg: sum, expr: amount }
+metrics:
+  - name: big_revenue
+    type: simple
+    type_params: { measure: revenue }
+    filter: amount > 100
+    config: { enabled: false }
+  - { name: revenue_x2, type: derived, type_params: { expr: revenue * 2, metrics: [revenue] }, config: { enabled: false } }
+  - { name: revenue, label: Sales, type: simple, type_params: { measure: revenue }, config: { enabled: true } }
+`);
+
+      expect(result.semanticModels[0].measures).toMatchObject([{ name: 'revenue', label: 'Sales' }]);
+      expect(result.semanticModels[0].measures).toHaveLength(1);
+      expect(result.crossModelMetrics).toEqual([]);
+      expect(result.warnings).toEqual([]);
+    });
+
+    it('leaves out a disabled semantic model and its relationships', () => {
+      const result = parseOne(`
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    entities: [{ name: customer, type: foreign, expr: customer_id }]
+  - name: customers
+    model: ref('customers')
+    config: { enabled: false }
+    entities: [{ name: customer, type: primary, expr: id }]
+    measures: [{ name: customer_count, agg: count, expr: id }]
+`);
+
+      expect(result.semanticModels.map((model) => model.name)).toEqual(['orders']);
+      expect(result.relationships).toEqual([]);
+    });
+  });
+
   describe('parseFiles — names in filters', () => {
     function parseFilter(filter: string) {
       const { semanticModels } = parseOne(yaml`
