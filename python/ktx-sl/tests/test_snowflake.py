@@ -154,7 +154,7 @@ class TestSnowflakeBasic:
 
 
 class TestSnowflakeTimeGranularity:
-    @pytest.mark.parametrize("granularity", ["day", "week", "month", "quarter", "year"])
+    @pytest.mark.parametrize("granularity", ["day", "month", "quarter", "year"])
     def test_date_trunc_uppercase(self, sf_engine, granularity):
         result = sf_engine.query(
             {
@@ -168,6 +168,18 @@ class TestSnowflakeTimeGranularity:
         assert_valid_snowflake_sql(sql)
         # Snowflake DATE_TRUNC uses uppercase granularity
         assert f"DATE_TRUNC('{granularity.upper()}'" in sql
+
+    def test_week_ignores_week_start(self, sf_engine):
+        result = sf_engine.query(
+            {
+                "measures": ["sum(orders.amount)"],
+                "dimensions": [{"field": "orders.created_at", "granularity": "week"}],
+            }
+        )
+        assert_valid_snowflake_sql(result.sql)
+        # DATE_TRUNC('WEEK', ...) follows the WEEK_START of the account or session
+        assert "DATE_TRUNC('WEEK'" not in result.sql
+        assert "DAYOFWEEKISO(" in result.sql
 
 
 # ── Filters ──────────────────────────────────────────────────────────
