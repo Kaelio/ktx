@@ -47,12 +47,13 @@ interface LatestMetric {
   calculation?: string;
   base_metric?: string | MetricFlowMetricInput;
   conversion_metric?: string | MetricFlowMetricInput;
+  config?: Record<string, unknown>;
 }
 
 interface DbtModel {
   name: string;
   description?: string;
-  semantic_model?: boolean | { name?: string; enabled?: boolean };
+  semantic_model?: boolean | { name?: string; enabled?: boolean } | null;
   agg_time_dimension?: string;
   primary_entity?: string;
   columns?: Column[];
@@ -70,15 +71,16 @@ interface DbtYaml {
  * The semantic models and metrics of a parsed YAML file, in the shape of dbt's legacy spec.
  * In the latest spec (dbt 1.12 and later) a semantic model is part of its dbt model, simple
  * metrics replace measures, and metrics have no `type_params`.
+ * Semantic models and metrics with `config: { enabled: false }` are left out, as in dbt.
  * See https://docs.getdbt.com/docs/build/latest-metrics-spec
  */
 export function readMetricflowDefinitions(yaml: unknown): Required<MetricFlowYaml> {
   const file = (isObject(yaml) ? yaml : {}) as DbtYaml;
   const models = objects(file.models).filter(hasSemanticModel);
   return {
-    semantic_models: [...objects(file.semantic_models), ...models.map(toLegacySemanticModel)],
+    semantic_models: [...enabled(file.semantic_models), ...models.map(toLegacySemanticModel)],
     // Metrics outside a model can use the ones inside it, so they come last.
-    metrics: [...models.flatMap((model) => objects(model.metrics)), ...objects(file.metrics)].map(toLegacyMetric),
+    metrics: [...models.flatMap((model) => enabled(model.metrics)), ...enabled(file.metrics)].map(toLegacyMetric),
   };
 }
 
@@ -90,8 +92,13 @@ function objects<T>(values: T[] | undefined): T[] {
   return Array.isArray(values) ? values.filter(isObject) : [];
 }
 
+function enabled<T extends { config?: Record<string, unknown> }>(values: T[] | undefined): T[] {
+  return objects(values).filter((value) => value.config?.enabled !== false);
+}
+
 function hasSemanticModel({ semantic_model: semanticModel }: DbtModel): boolean {
-  return typeof semanticModel === 'object' ? semanticModel?.enabled !== false : semanticModel === true;
+  // `semantic_model:` with nothing after it is null, which dbt reads as not set.
+  return isObject(semanticModel) ? semanticModel.enabled !== false : semanticModel === true;
 }
 
 /** A simple metric of the latest spec, which is a measure and a metric in the legacy spec. */
@@ -100,7 +107,7 @@ function isAggregation(metric: LatestMetric): metric is LatestMetric & { agg: st
 }
 
 function toLegacySemanticModel(model: DbtModel): MetricFlowSemanticModel {
-  const settings = typeof model.semantic_model === 'object' ? model.semantic_model : undefined;
+  const settings = isObject(model.semantic_model) ? model.semantic_model : undefined;
   const columns = objects(model.columns);
   return {
     name: settings?.name ?? model.name,
@@ -116,7 +123,7 @@ function toLegacySemanticModel(model: DbtModel): MetricFlowSemanticModel {
       ...columns.flatMap((column) => fromColumn(column, column.dimension)),
       ...objects(model.derived_semantics?.dimensions),
     ],
-    measures: objects(model.metrics).filter(isAggregation).map(toLegacyMeasure),
+    measures: enabled(model.metrics).filter(isAggregation).map(toLegacyMeasure),
   };
 }
 

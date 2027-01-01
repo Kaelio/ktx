@@ -139,6 +139,7 @@ export interface MetricFlowMetric {
     };
   };
   filter?: MetricFlowFilter;
+  config?: Record<string, unknown>;
 }
 
 // ============ Parse Result Types ============

@@ -98,7 +98,7 @@ connections:
 
 Ingests MetricFlow semantic models and metric definitions. Useful when your team defines metrics in MetricFlow's YAML format.
 
-**ktx** reads both dbt formats: the legacy one with top-level `semantic_models:`, and the [latest one](https://docs.getdbt.com/docs/build/latest-metrics-spec) with a `semantic_model:` inside each dbt model (dbt 1.12 and later).
+**ktx** reads both dbt formats: the legacy one with top-level `semantic_models:`, and the [latest one](https://docs.getdbt.com/docs/build/latest-metrics-spec) with a `semantic_model:` inside each dbt model (dbt 1.12 and later). Semantic models and metrics with `config: {enabled: false}` in their YAML are left out, as in dbt.
 
 ### What it provides
 
