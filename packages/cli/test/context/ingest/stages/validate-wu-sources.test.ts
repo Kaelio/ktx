@@ -4,11 +4,13 @@ import { formatInvalidWuSources, validateWuTouchedSources } from '../../../../sr
 function makeSemanticLayerService(
   sourcesByConnection: Record<string, Array<{ name: string; joins?: Array<{ to: string }> }>>,
   filesBySource: Record<string, { content: string; path: string } | null> = {},
+  unloadedSources: Array<string | null> = [],
 ) {
   return {
     loadAllSources: vi.fn(async (connectionId: string) => ({
       sources: sourcesByConnection[connectionId] ?? [],
       loadErrors: [],
+      unloadedSources,
     })),
     // A source absent from loadAllSources but with a file on disk failed to
     // compose; one with no file was removed. Default: no file.
@@ -190,6 +192,27 @@ describe('validateWuTouchedSources', () => {
         ],
       },
     ]);
+  });
+
+  it.each([
+    { unloaded: ['customers'], missing: ['regions'] },
+    { unloaded: [null], missing: [] },
+  ])('does not report joins that may point at a source whose file did not load: $unloaded', async ({ unloaded, missing }) => {
+    const validateSingleSource = vi.fn().mockResolvedValue({ errors: [], warnings: [] });
+    const deps = {
+      semanticLayerService: makeSemanticLayerService(
+        { warehouse: [{ name: 'orders', joins: [{ to: 'customers' }, { to: 'regions' }] }] },
+        {},
+        unloaded,
+      ),
+      slValidator: { validateSingleSource },
+    } as any;
+
+    const result = await validateWuTouchedSources(deps, [{ connectionId: 'warehouse', sourceName: 'orders' }]);
+
+    expect(result.invalidSources.flatMap((source) => source.errors)).toEqual(
+      missing.map((name) => `join target "${name}" does not exist`),
+    );
   });
 
   it('ignores pre-existing dangling joins on sources unrelated to this change set', async () => {
