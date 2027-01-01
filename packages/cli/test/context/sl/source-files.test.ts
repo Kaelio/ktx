@@ -91,6 +91,21 @@ describe('slSourceNameForFile', () => {
   it('does not take an unclosed quote for the declared name', () => {
     expect(slSourceNameForFile('semantic-layer/warehouse/orders.yaml', 'name: "ORDERS\ntable: orders\n')).toBe('orders');
   });
+
+  it('does not take a name cut short by an unclosed quote when another quote follows', () => {
+    const content = `name: "ORDERS
+table: public.orders
+measures:
+  - name: "n"
+    expr: count(*)
+`;
+    expect(slSourceNameForFile('semantic-layer/warehouse/orders.yaml', content)).toBe('orders');
+  });
+
+  it('keeps the declared name when a quote further down is not closed', () => {
+    const content = 'name: "ORDERS"\ntable: "public.orders\nmeasures: []\n';
+    expect(slSourceNameForFile('semantic-layer/warehouse/orders.yaml', content)).toBe('ORDERS');
+  });
 });
 
 describe('resolveSlSourceFile', () => {

@@ -132,9 +132,10 @@ export function slDeclaredSourceName(content: string): string | null {
     return null;
   }
   const name = doc.get('name');
-  // An unclosed quote takes in the lines below the name.
-  const range = doc.errors.length > 0 ? (doc.get('name', true) as YAML.Scalar | undefined)?.range : undefined;
-  if (range && content.slice(range[0], range[1]).includes('\n')) {
+  // With an unclosed quote the name is cut short or takes in the lines below it. The parser reports
+  // the missing quote where it ended the name.
+  const range = (doc.get('name', true) as YAML.Scalar | undefined)?.range;
+  if (range && doc.errors.some(({ code, pos }) => code === 'MISSING_CHAR' && pos[0] >= range[0] && pos[0] <= range[1])) {
     return null;
   }
   return typeof name === 'string' && name.length > 0 ? name : null;
