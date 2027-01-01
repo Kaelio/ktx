@@ -189,6 +189,7 @@ describe("dbt's latest semantic layer spec", () => {
 
     expect(latest.semanticModels).toEqual(legacy.semanticModels);
     expect(latest.metrics).toEqual(legacy.metrics);
+    expect(latest.metrics.find((metric) => metric.name === 'paid_share')?.dependsOn).toEqual(['paid_revenue', 'revenue']);
   });
 
   it('skips a metric that must not be added up over time, and metrics that use it', () => {
@@ -210,6 +211,39 @@ models:
       "Measure 'balance': non_additive_dimension is not yet supported, skipped",
       "Metric 'average_balance': it uses 'balance', which is not supported, skipped",
     ]);
+  });
+
+  it('skips a percentile metric without a percentile instead of importing the median', () => {
+    const result = parse(`
+models:
+  - name: orders
+    semantic_model: true
+    metrics:
+      - { name: p95_hours, type: simple, agg: percentile, expr: hours }
+      - { name: p95_days, type: derived, expr: p95_hours / 24, input_metrics: [p95_hours] }
+`);
+
+    expect(result.semanticModels[0].measures).toEqual([]);
+    expect(result.warnings).toEqual([
+      "Measure 'p95_hours': percentile is not set, skipped",
+      "Metric 'p95_days': it uses 'p95_hours', which is not supported, skipped",
+    ]);
+  });
+
+  it.each([
+    ['discrete', 'percentile_disc'],
+    ['Discrete', 'percentile_disc'],
+    ['continuous', 'percentile'],
+  ])('reads percentile_type: %s as %s', (type, aggregation) => {
+    const result = parse(`
+models:
+  - name: orders
+    semantic_model: true
+    metrics:
+      - { name: p95, type: simple, agg: percentile, expr: hours, percentile: 0.95, percentile_type: ${type} }
+`);
+
+    expect(result.semanticModels[0].measures).toMatchObject([{ aggregation, percentile: 0.95 }]);
   });
 
   it.each(['semantic_model: true', 'semantic_model: { name: orders }'])('detects a model with %s', async (setting) => {

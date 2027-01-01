@@ -1,8 +1,69 @@
-type YamlObject = Record<string, unknown>;
+import type {
+  MetricFlowDimension,
+  MetricFlowEntity,
+  MetricFlowFilter,
+  MetricFlowMeasure,
+  MetricFlowMetric,
+  MetricFlowMetricInput,
+  MetricFlowSemanticModel,
+  MetricFlowYaml,
+} from './deep-parse.js';
 
-interface MetricflowDefinitions {
-  semantic_models: YamlObject[];
-  metrics: YamlObject[];
+/** An entity or dimension on a column. The column gives it a name and description if it has none. */
+interface ColumnField<Type extends string> {
+  type: Type;
+  name?: string;
+  description?: string;
+  label?: string;
+}
+
+interface Column {
+  name: string;
+  description?: string;
+  /** The settings, or only the type, such as `entity: primary`. */
+  entity?: MetricFlowEntity['type'] | ColumnField<MetricFlowEntity['type']>;
+  dimension?: MetricFlowDimension['type'] | ColumnField<MetricFlowDimension['type']>;
+}
+
+interface LatestMetric {
+  name: string;
+  label?: string;
+  description?: string;
+  type?: MetricFlowMetric['type'];
+  filter?: MetricFlowFilter;
+  agg?: string;
+  expr?: string;
+  percentile?: number;
+  percentile_type?: string;
+  non_additive_dimension?: Record<string, unknown>;
+  input_metrics?: Array<string | MetricFlowMetricInput>;
+  numerator?: string | MetricFlowMetricInput;
+  denominator?: string | MetricFlowMetricInput;
+  input_metric?: string | MetricFlowMetricInput;
+  window?: string;
+  grain_to_date?: string;
+  period_agg?: string;
+  entity?: string;
+  calculation?: string;
+  base_metric?: string | MetricFlowMetricInput;
+  conversion_metric?: string | MetricFlowMetricInput;
+}
+
+interface DbtModel {
+  name: string;
+  description?: string;
+  semantic_model?: boolean | { name?: string; enabled?: boolean };
+  agg_time_dimension?: string;
+  primary_entity?: string;
+  columns?: Column[];
+  derived_semantics?: { entities?: MetricFlowEntity[]; dimensions?: MetricFlowDimension[] };
+  metrics?: LatestMetric[];
+}
+
+interface DbtYaml {
+  models?: DbtModel[];
+  semantic_models?: MetricFlowSemanticModel[];
+  metrics?: Array<MetricFlowMetric | LatestMetric>;
 }
 
 /**
@@ -11,76 +72,59 @@ interface MetricflowDefinitions {
  * metrics replace measures, and metrics have no `type_params`.
  * See https://docs.getdbt.com/docs/build/latest-metrics-spec
  */
-export function readMetricflowDefinitions(yaml: unknown): MetricflowDefinitions {
-  const file = isObject(yaml) ? yaml : {};
-  const semanticModels = objects(file.semantic_models);
-  const metrics: YamlObject[] = [];
-  for (const model of objects(file.models).filter(hasSemanticModel)) {
-    const modelMetrics = objects(model.metrics);
-    semanticModels.push(toLegacySemanticModel(model, modelMetrics.filter(isAggregation)));
-    // The import skips a measure that can't be added up over time, and every metric that uses it.
-    metrics.push(...modelMetrics.filter((metric) => !metric.non_additive_dimension));
-  }
-  // Metrics outside a model can use the ones inside it, so they come last.
-  metrics.push(...objects(file.metrics));
-  return { semantic_models: semanticModels, metrics: metrics.map(toLegacyMetric) };
+export function readMetricflowDefinitions(yaml: unknown): Required<MetricFlowYaml> {
+  const file = (isObject(yaml) ? yaml : {}) as DbtYaml;
+  const models = objects(file.models).filter(hasSemanticModel);
+  return {
+    semantic_models: [...objects(file.semantic_models), ...models.map(toLegacySemanticModel)],
+    // Metrics outside a model can use the ones inside it, so they come last.
+    metrics: [...models.flatMap((model) => objects(model.metrics)), ...objects(file.metrics)].map(toLegacyMetric),
+  };
 }
 
-function isObject(value: unknown): value is YamlObject {
+function isObject(value: unknown): value is object {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function objects(value: unknown): YamlObject[] {
-  return Array.isArray(value) ? value.filter(isObject) : [];
+function objects<T>(values: T[] | undefined): T[] {
+  return Array.isArray(values) ? values.filter(isObject) : [];
 }
 
-function hasSemanticModel({ semantic_model: semanticModel }: YamlObject): boolean {
-  return semanticModel === true || (isObject(semanticModel) && semanticModel.enabled !== false);
+function hasSemanticModel({ semantic_model: semanticModel }: DbtModel): boolean {
+  return typeof semanticModel === 'object' ? semanticModel?.enabled !== false : semanticModel === true;
 }
 
 /** A simple metric of the latest spec, which is a measure and a metric in the legacy spec. */
-function isAggregation(metric: YamlObject): boolean {
-  return metricType(metric) === 'simple' && metric.agg !== undefined;
+function isAggregation(metric: LatestMetric): metric is LatestMetric & { agg: string } {
+  return (metric.type ?? 'simple') === 'simple' && Boolean(metric.agg);
 }
 
-function metricType(metric: YamlObject): unknown {
-  return metric.type ?? 'simple';
-}
-
-function toLegacySemanticModel(model: YamlObject, aggregations: YamlObject[]): YamlObject {
-  const semanticModel = isObject(model.semantic_model) ? model.semantic_model : {};
-  const derived = isObject(model.derived_semantics) ? model.derived_semantics : {};
+function toLegacySemanticModel(model: DbtModel): MetricFlowSemanticModel {
+  const settings = typeof model.semantic_model === 'object' ? model.semantic_model : undefined;
   const columns = objects(model.columns);
   return {
-    name: semanticModel.name ?? model.name,
+    name: settings?.name ?? model.name,
     description: model.description,
     model: `ref('${model.name}')`,
     defaults: { agg_time_dimension: model.agg_time_dimension },
     primary_entity: model.primary_entity,
-    entities: [...columns.flatMap((column) => fromColumn(column, 'entity')), ...objects(derived.entities)],
-    dimensions: [...columns.flatMap((column) => fromColumn(column, 'dimension')), ...objects(derived.dimensions)],
-    measures: aggregations.map((metric) => ({
-      name: metric.name,
-      label: metric.label,
-      description: metric.description,
-      agg: metric.agg,
-      expr: metric.expr,
-      non_additive_dimension: metric.non_additive_dimension,
-      agg_params: {
-        percentile: metric.percentile,
-        use_discrete_percentile: metric.percentile_type === 'discrete',
-      },
-    })),
+    entities: [
+      ...columns.flatMap((column) => fromColumn(column, column.entity)),
+      ...objects(model.derived_semantics?.entities),
+    ],
+    dimensions: [
+      ...columns.flatMap((column) => fromColumn(column, column.dimension)),
+      ...objects(model.derived_semantics?.dimensions),
+    ],
+    measures: objects(model.metrics).filter(isAggregation).map(toLegacyMeasure),
   };
 }
 
-/** The entity or dimension on a column: its settings, or only its type, such as `entity: primary`. */
-function fromColumn(column: YamlObject, key: 'entity' | 'dimension'): YamlObject[] {
-  const value = column[key];
-  if (!value) {
+function fromColumn<Type extends string>(column: Column, field: Type | ColumnField<Type> | undefined) {
+  if (!field) {
     return [];
   }
-  const settings = isObject(value) ? value : { type: value };
+  const settings: ColumnField<Type> = typeof field === 'object' ? field : { type: field };
   return [
     {
       ...settings,
@@ -91,15 +135,30 @@ function fromColumn(column: YamlObject, key: 'entity' | 'dimension'): YamlObject
   ];
 }
 
-function toLegacyMetric(metric: YamlObject): YamlObject {
-  if (metric.type_params !== undefined) {
+function toLegacyMeasure(metric: LatestMetric & { agg: string }): MetricFlowMeasure {
+  return {
+    name: metric.name,
+    label: metric.label,
+    description: metric.description,
+    agg: metric.agg,
+    expr: metric.expr,
+    non_additive_dimension: metric.non_additive_dimension,
+    agg_params: {
+      percentile: metric.percentile,
+      use_discrete_percentile: metric.percentile_type?.toLowerCase() === 'discrete',
+    },
+  };
+}
+
+function toLegacyMetric(metric: MetricFlowMetric | LatestMetric): MetricFlowMetric {
+  if ('type_params' in metric) {
     return metric;
   }
   return {
     name: metric.name,
     label: metric.label,
     description: metric.description,
-    type: metricType(metric),
+    type: metric.type ?? 'simple',
     filter: metric.filter,
     type_params: {
       measure: isAggregation(metric) ? metric.name : metric.input_metric,

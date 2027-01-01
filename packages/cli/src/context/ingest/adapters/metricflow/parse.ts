@@ -87,7 +87,7 @@ interface RawMetric {
   type?: unknown;
   type_params?: {
     measure?: unknown;
-    metrics?: Array<{ name?: unknown }>;
+    metrics?: unknown[];
     numerator?: unknown;
     denominator?: unknown;
     conversion_type_params?: {
@@ -116,8 +116,9 @@ function extractReferencedMetricNames(m: RawMetric): string[] {
   const tp = m.type_params ?? {};
   const names: string[] = [];
   for (const ref of tp.metrics ?? []) {
-    if (ref && typeof ref.name === 'string') {
-      names.push(ref.name);
+    const name = extractMeasureFromInput(ref);
+    if (name) {
+      names.push(name);
     }
   }
   const num = extractMeasureFromInput(tp.numerator);
@@ -206,7 +207,7 @@ export async function parseMetricFlowStagedDir(stagedDir: string): Promise<Parse
     } catch {
       continue;
     }
-    const definitions = readMetricflowDefinitions(yaml) as RawYaml;
+    const definitions: RawYaml = readMetricflowDefinitions(yaml);
     for (const sm of definitions.semantic_models ?? []) {
       const parsed = parseSemanticModel(sm, path);
       if (parsed) {
