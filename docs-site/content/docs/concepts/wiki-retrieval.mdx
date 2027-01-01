@@ -24,7 +24,7 @@ addressable as `[[key]]` from any other page.
 ---
 summary: Paid order value after refunds
 tags: [finance, orders]
-sl_refs: [warehouse.orders]
+sl_refs: [warehouse/orders]
 refs: [segment-classification]
 usage_mode: auto
 ---
@@ -40,7 +40,7 @@ Use `orders.total_revenue` for recognized order value and
 | `summary` | One-line description shown in search results and the agent's knowledge index |
 | `tags` | Topic labels mixed into the search text and used for filtering |
 | `refs` | Outgoing edges to other wiki pages by key |
-| `sl_refs` | Outgoing edges to semantic-layer sources by `connection.source` name |
+| `sl_refs` | Outgoing edges to semantic-layer sources by `source` or `connection/source` name |
 | `usage_mode` | `always`, `auto`, or `never` - whether the agent must, may, or must not surface this page |
 | `source` | Where the page came from when authored by ingest (e.g. `historic-sql`, `dbt`) |
 | `usage` | Stats attached to historic-SQL pattern pages: executions, distinct users, runtime percentiles, error rate |
@@ -148,7 +148,7 @@ the agent traverses without re-running search.
 
 | Edge | Source | Target |
 |------|--------|--------|
-| `sl_refs: [warehouse.orders]` | Frontmatter | Semantic source by name |
+| `sl_refs: [warehouse/orders]` | Frontmatter | Semantic source by name |
 | `refs: [segment-classification]` | Frontmatter | Another wiki page by key |
 | `[[segment-classification]]` | Inline in body | Another wiki page by key |
 
@@ -183,7 +183,7 @@ page bodies at validation time and treated as declared `refs`.
           {"declares"}
         </p>
         <ul className="mt-1 space-y-1 text-xs text-fd-muted-foreground">
-          <li><span className="font-mono text-fd-foreground">{"sl_refs"}</span>: warehouse.orders</li>
+          <li><span className="font-mono text-fd-foreground">{"sl_refs"}</span>: warehouse/orders</li>
           <li><span className="font-mono text-fd-foreground">{"refs"}</span>: segment-classification</li>
         </ul>
       </div>
@@ -196,13 +196,13 @@ page bodies at validation time and treated as declared `refs`.
           {"declares"}
         </p>
         <ul className="mt-1 space-y-1 text-xs text-fd-muted-foreground">
-          <li><span className="font-mono text-fd-foreground">{"sl_refs"}</span>: warehouse.customers</li>
+          <li><span className="font-mono text-fd-foreground">{"sl_refs"}</span>: warehouse/customers</li>
         </ul>
       </div>
     </div>
 
     <div className="my-4 grid gap-2 text-center text-xs font-medium text-fd-muted-foreground md:grid-cols-[1fr_1fr]">
-      <div>{"revenue → warehouse.orders  ·  sl_refs"}</div>
+      <div>{"revenue → warehouse/orders  ·  sl_refs"}</div>
       <div>{"revenue → segment-classification  ·  refs"}</div>
     </div>
 
@@ -211,14 +211,14 @@ page bodies at validation time and treated as declared `refs`.
         <p className="font-mono text-[11px] font-semibold" style={{ color: "#3b82f6" }}>
           {"semantic-layer/warehouse/orders.yaml"}
         </p>
-        <p className="mt-2 text-sm font-semibold text-fd-foreground">{"warehouse.orders"}</p>
+        <p className="mt-2 text-sm font-semibold text-fd-foreground">{"warehouse/orders"}</p>
         <p className="mt-1 text-xs text-fd-muted-foreground">{"grain: order_id  ·  measure: total_revenue"}</p>
       </div>
       <div className="rounded-md border-2 bg-fd-background p-4" style={{ borderColor: "#3b82f6" }}>
         <p className="font-mono text-[11px] font-semibold" style={{ color: "#3b82f6" }}>
           {"semantic-layer/warehouse/customers.yaml"}
         </p>
-        <p className="mt-2 text-sm font-semibold text-fd-foreground">{"warehouse.customers"}</p>
+        <p className="mt-2 text-sm font-semibold text-fd-foreground">{"warehouse/customers"}</p>
         <p className="mt-1 text-xs text-fd-muted-foreground">{"grain: customer_id  ·  dim: segment"}</p>
       </div>
     </div>
