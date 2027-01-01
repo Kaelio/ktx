@@ -132,6 +132,11 @@ export function slDeclaredSourceName(content: string): string | null {
     return null;
   }
   const name = doc.get('name');
+  // An unclosed quote takes in the lines below the name.
+  const range = doc.errors.length > 0 ? (doc.get('name', true) as YAML.Scalar | undefined)?.range : undefined;
+  if (range && content.slice(range[0], range[1]).includes('\n')) {
+    return null;
+  }
   return typeof name === 'string' && name.length > 0 ? name : null;
 }
 

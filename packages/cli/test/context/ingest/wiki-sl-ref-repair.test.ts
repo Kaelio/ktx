@@ -63,6 +63,7 @@ describe('repairWikiSlRefs', () => {
           },
         ],
         loadErrors: [],
+        unloadedSources: [],
       })),
     };
 
@@ -143,6 +144,7 @@ describe('repairWikiSlRefs', () => {
         loadAllSources: vi.fn(async (connectionId: string) => ({
           sources: sourcesByConnection[connectionId],
           loadErrors: [],
+          unloadedSources: [],
         })),
       } as never,
       configService: { listFiles: vi.fn(async () => ({ files: ['global/revenue.md'] })) } as never,
@@ -151,5 +153,55 @@ describe('repairWikiSlRefs', () => {
 
     expect(result.repairs).toEqual([{ pageKey: 'revenue', scope: 'GLOBAL', scopeId: null, removedRefs: staleRefs }]);
     expect(writePage.mock.calls[0]?.[3]).toEqual({ ...page.frontmatter, sl_refs: validRefs });
+  });
+
+  it.each([
+    {
+      failure: 'one source did not load',
+      loadOrders: async () => ({ sources: [], loadErrors: ['orders.yaml'], unloadedSources: ['orders'] }),
+      staleRefs: ['orders_old', 'refunds', 'warehouse/refunds', 'crm/orders', 'billing/orders'],
+    },
+    {
+      failure: 'the names of the sources that did not load are unknown',
+      loadOrders: async () => ({ sources: [], loadErrors: ['_schema/public.yaml'], unloadedSources: [null] }),
+      staleRefs: ['crm/orders', 'billing/orders'],
+    },
+    {
+      failure: 'the connection could not be read',
+      loadOrders: async () => Promise.reject(new Error('permission denied')),
+      staleRefs: ['crm/orders', 'billing/orders'],
+    },
+  ])('keeps refs that can not be checked because $failure', async ({ loadOrders, staleRefs }) => {
+    const refs = [
+      'orders',
+      'orders.revenue',
+      'warehouse/orders',
+      'warehouse/orders.revenue',
+      'customers',
+      'orders_old',
+      'refunds',
+      'warehouse/refunds',
+      'crm/orders',
+      'billing/orders',
+    ];
+    const page = { pageKey: 'revenue', frontmatter: { summary: 'Revenue', usage_mode: 'auto', sl_refs: refs }, content: '' };
+    const writePage = vi.fn();
+
+    const result = await repairWikiSlRefs({
+      wikiService: { readPage: vi.fn(async () => page), writePage } as never,
+      semanticLayerService: {
+        loadAllSources: vi.fn(async (connectionId: string) =>
+          connectionId === 'warehouse'
+            ? loadOrders()
+            : { sources: [{ name: 'customers' }], loadErrors: [], unloadedSources: [] },
+        ),
+      } as never,
+      configService: { listFiles: vi.fn(async () => ({ files: ['global/revenue.md'] })) } as never,
+      connectionIds: ['crm', 'warehouse'],
+    });
+
+    expect(result.repairs.map((repair) => repair.removedRefs)).toEqual([staleRefs]);
+    expect(writePage.mock.calls[0]?.[3].sl_refs).toEqual(refs.filter((ref) => !staleRefs.includes(ref)));
+    expect(result.warnings[0]).toContain('connection warehouse');
   });
 });

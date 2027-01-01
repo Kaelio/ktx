@@ -74,6 +74,7 @@ async function loadSourcesFromRoot(root: string, connectionId = 'warehouse') {
   return {
     sources: sources.filter((source): source is NonNullable<typeof source> => source !== null),
     loadErrors: [],
+    unloadedSources: [],
   };
 }
 

@@ -35,12 +35,15 @@ const CONNECTION_ID_PATTERN = /^[a-zA-Z0-9_][a-zA-Z0-9_-]*$/;
 export interface LoadAllSourcesResult {
   sources: SemanticLayerSource[];
   loadErrors: string[];
+  /** Sources that are missing or incomplete because a file did not load; null stands for names that can't be known. */
+  unloadedSources: Array<string | null>;
 }
 
 interface ConnectionSourceFiles {
   manifest: Map<string, SemanticLayerSource>;
   files: Array<{ path: string; data: Record<string, unknown> }>;
   loadErrors: string[];
+  unloadedSources: Array<string | null>;
 }
 
 /** @internal */
@@ -288,13 +291,14 @@ export class SemanticLayerService {
   async loadAllSources(connectionId: string): Promise<LoadAllSourcesResult> {
     const loaded = await this.loadConnectionFiles(connectionId);
     const { sources } = await this.resolveConnectionSources(connectionId, loaded);
-    return { sources, loadErrors: loaded.loadErrors };
+    return { sources, loadErrors: loaded.loadErrors, unloadedSources: loaded.unloadedSources };
   }
 
   private async loadConnectionFiles(connectionId: string): Promise<ConnectionSourceFiles> {
     const dir = `${SL_DIR_PREFIX}/${connectionId}`;
     const schemaDir = `${dir}/_schema`;
     const loadErrors: string[] = [];
+    const unloadedSources: Array<string | null> = [];
     const manifest = new Map<string, SemanticLayerSource>();
     const files: ConnectionSourceFiles['files'] = [];
 
@@ -305,8 +309,9 @@ export class SemanticLayerService {
     } catch (e) {
       const message = `Failed to list semantic-layer files under ${dir}: ${e instanceof Error ? e.message : String(e)}`;
       loadErrors.push(message);
+      unloadedSources.push(null);
       this.logger.warn(message);
-      return { manifest, files, loadErrors };
+      return { manifest, files, loadErrors, unloadedSources };
     }
 
     const quoteIdentifier = await this.manifestQuoterFor(connectionId);
@@ -322,13 +327,15 @@ export class SemanticLayerService {
       } catch (e) {
         const message = `Failed to parse manifest shard ${filePath}: ${e instanceof Error ? e.message : String(e)}`;
         loadErrors.push(message);
+        unloadedSources.push(null);
         this.logger.warn(message);
       }
     }
 
     for (const filePath of allFiles.filter((f) => !f.startsWith(`${schemaDir}/`))) {
+      let content = '';
       try {
-        const { content } = await this.configService.readFile(filePath);
+        ({ content } = await this.configService.readFile(filePath));
         const data = YAML.parse(content) as Record<string, unknown>;
         if (data?.name) {
           files.push({ path: filePath, data });
@@ -336,11 +343,12 @@ export class SemanticLayerService {
       } catch (e) {
         const message = `Failed to parse YAML file ${filePath}: ${e instanceof Error ? e.message : String(e)}`;
         loadErrors.push(message);
+        unloadedSources.push(slDeclaredSourceName(content));
         this.logger.warn(message);
       }
     }
 
-    return { manifest, files, loadErrors };
+    return { manifest, files, loadErrors, unloadedSources };
   }
 
   // Disabled joins leave the manifest before overlays compose, so a join an
@@ -404,6 +412,7 @@ export class SemanticLayerService {
           ? formatComposeError(filePath, e)
           : `Failed to load semantic-layer file ${filePath}: ${e instanceof Error ? e.message : String(e)}`;
         loaded.loadErrors.push(message);
+        loaded.unloadedSources.push(data.name as string);
         failedFiles.add(filePath);
         this.logger.warn(message);
       }

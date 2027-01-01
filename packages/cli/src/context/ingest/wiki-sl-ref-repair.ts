@@ -3,7 +3,7 @@ import type { SemanticLayerService } from '../../context/sl/semantic-layer.servi
 import { isFlatWikiKey } from '../wiki/keys.js';
 import type { KnowledgeWikiService } from '../../context/wiki/knowledge-wiki.service.js';
 import type { WikiFrontmatter } from '../../context/wiki/types.js';
-import { loadConnectionSlRefs } from './wiki-sl-refs.js';
+import { type ConnectionSlRefs, isStaleSlRef, loadConnectionSlRefs } from './wiki-sl-refs.js';
 
 const SYSTEM_AUTHOR = 'System User';
 const SYSTEM_EMAIL = 'system@example.com';
@@ -45,21 +45,24 @@ function parseKnowledgeFilePath(path: string): WikiPath | null {
 async function loadVisibleSlRefs(
   semanticLayerService: SemanticLayerService,
   connectionIds: string[],
-): Promise<{ refs: Set<string>; warnings: string[] }> {
-  const refs = new Set<string>();
+): Promise<{ connections: ConnectionSlRefs[]; warnings: string[] }> {
+  const connections: ConnectionSlRefs[] = [];
   const warnings: string[] = [];
   for (const connectionId of connectionIds) {
     try {
-      for (const ref of await loadConnectionSlRefs(semanticLayerService, connectionId)) {
-        refs.add(ref);
+      const connection = await loadConnectionSlRefs(semanticLayerService, connectionId);
+      connections.push(connection);
+      if (connection.unloadedSources.length > 0) {
+        warnings.push(`Kept wiki sl_refs that may name sources of connection ${connectionId} that did not load.`);
       }
     } catch (error) {
+      connections.push({ connectionId, refs: new Set(), unloadedSources: [null] });
       warnings.push(
         `Skipped wiki sl_refs repair for connection ${connectionId}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
   }
-  return { refs, warnings };
+  return { connections, warnings };
 }
 
 function uniqueStringArray(value: string[] | undefined): string[] {
@@ -73,7 +76,7 @@ export async function repairWikiSlRefs(input: {
   connectionIds: string[];
   deferGlobalPageKeys?: string[];
 }): Promise<WikiSlRefRepairResult> {
-  const { refs: validRefs, warnings } = await loadVisibleSlRefs(input.semanticLayerService, input.connectionIds);
+  const { connections, warnings } = await loadVisibleSlRefs(input.semanticLayerService, input.connectionIds);
   const listFiles =
     typeof input.configService.listFiles === 'function'
       ? input.configService.listFiles.bind(input.configService)
@@ -101,8 +104,8 @@ export async function repairWikiSlRefs(input: {
     if (!page || refs.length === 0) {
       continue;
     }
-    const keptRefs = refs.filter((ref) => validRefs.has(ref));
-    const removedRefs = refs.filter((ref) => !validRefs.has(ref));
+    const keptRefs = refs.filter((ref) => !isStaleSlRef(ref, connections));
+    const removedRefs = refs.filter((ref) => isStaleSlRef(ref, connections));
     if (removedRefs.length === 0) {
       continue;
     }

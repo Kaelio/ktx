@@ -87,6 +87,10 @@ describe('slSourceNameForFile', () => {
       'SIGNED_UP',
     );
   });
+
+  it('does not take an unclosed quote for the declared name', () => {
+    expect(slSourceNameForFile('semantic-layer/warehouse/orders.yaml', 'name: "ORDERS\ntable: orders\n')).toBe('orders');
+  });
 });
 
 describe('resolveSlSourceFile', () => {

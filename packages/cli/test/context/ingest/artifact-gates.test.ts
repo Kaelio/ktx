@@ -46,6 +46,7 @@ describe('artifact gates', () => {
           },
         ],
         loadErrors: [],
+        unloadedSources: [],
       }),
     };
 
@@ -113,6 +114,7 @@ describe('artifact gates', () => {
           },
         ],
         loadErrors: [],
+        unloadedSources: [],
       }),
     };
 
@@ -158,6 +160,7 @@ describe('artifact gates', () => {
           },
         ],
         loadErrors: [],
+        unloadedSources: [],
       })),
     };
 
@@ -177,12 +180,44 @@ describe('artifact gates', () => {
     ]);
   });
 
+  it('accepts wiki references to a source that did not load', async () => {
+    const wikiService = wikiServiceWithPages({
+      revenue: {
+        slRefs: ['orders.revenue', 'warehouse/orders', 'refunds'],
+        content: 'See `source:orders`, `orders.revenue` and `source:refunds`.',
+      },
+    });
+    // The overlay of orders did not load, so only its scanned columns are known.
+    const semanticLayerService = {
+      loadAllSources: vi.fn(async () => ({
+        sources: [{ name: 'orders', grain: [], columns: [{ name: 'id', type: 'number' }], joins: [], measures: [] }],
+        loadErrors: ['orders.yaml'],
+        unloadedSources: ['orders'],
+      })),
+    };
+
+    const result = await validateFinalIngestArtifacts({
+      connectionIds: ['warehouse'],
+      changedWikiPageKeys: ['revenue'],
+      touchedSlSources: [],
+      wikiService: wikiService as never,
+      semanticLayerService: semanticLayerService as never,
+      validateTouchedSources: async () => ({ invalidSources: [], validSources: [] }),
+      tableExists: async () => true,
+    });
+
+    expect(result.findings).toEqual([
+      expect.objectContaining({ kind: 'missing_wiki_sl_ref', ref: 'refunds' }),
+      expect.objectContaining({ kind: 'missing_wiki_body_sl_source', rawToken: 'source:refunds' }),
+    ]);
+  });
+
   it('passes touched sources to the shared validation path and surfaces its reasons', async () => {
     // Join-neighbor expansion lives inside validateTouchedSources (the same
     // path work units use); the gate hands over the raw touched set and must
     // carry the per-source reasons into the failure it throws.
     const semanticLayerService = {
-      loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [] }),
+      loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [], unloadedSources: [] }),
     };
     const validateTouchedSources = vi.fn().mockResolvedValue({
       validSources: [],
@@ -229,7 +264,7 @@ describe('artifact gates', () => {
       },
     });
     const semanticLayerService = {
-      loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [] }),
+      loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [], unloadedSources: [] }),
     };
 
     await expect(
@@ -260,7 +295,7 @@ describe('artifact gates', () => {
       },
     });
     const semanticLayerService = {
-      loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [] }),
+      loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [], unloadedSources: [] }),
     };
 
     const result = await validateFinalIngestArtifacts({
