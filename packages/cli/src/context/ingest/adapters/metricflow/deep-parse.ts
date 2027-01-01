@@ -1,6 +1,7 @@
 import { parse as parseYaml } from 'yaml';
 import { noopLogger, type KtxLogger } from '../../../../context/core/config.js';
 import { dbtTableName } from '../../dbt-shared/refs.js';
+import { readMetricflowDefinitions } from './latest-spec.js';
 
 interface DimensionDefinition {
   name: string;
@@ -51,12 +52,12 @@ export interface MetricflowParseOptions {
 
 // ============ MetricFlow YAML Interfaces ============
 
-interface MetricFlowYaml {
+export interface MetricFlowYaml {
   semantic_models?: MetricFlowSemanticModel[];
   metrics?: MetricFlowMetric[];
 }
 
-interface MetricFlowSemanticModel {
+export interface MetricFlowSemanticModel {
   name: string;
   description?: string;
   model: string;
@@ -68,14 +69,14 @@ interface MetricFlowSemanticModel {
   config?: Record<string, unknown>;
 }
 
-interface MetricFlowEntity {
+export interface MetricFlowEntity {
   name: string;
   type: 'primary' | 'foreign' | 'unique' | 'natural';
   expr?: string;
   description?: string;
 }
 
-interface MetricFlowDimension {
+export interface MetricFlowDimension {
   name: string;
   type: 'categorical' | 'time';
   description?: string;
@@ -86,7 +87,7 @@ interface MetricFlowDimension {
   };
 }
 
-interface MetricFlowMeasure {
+export interface MetricFlowMeasure {
   name: string;
   agg: string;
   expr?: string;
@@ -101,9 +102,9 @@ interface MetricFlowMeasure {
   };
 }
 
-type MetricFlowFilter = string | string[] | { where_filters: Array<{ where_sql_template: string }> };
+export type MetricFlowFilter = string | string[] | { where_filters: Array<{ where_sql_template: string }> };
 
-interface MetricFlowMetricInput {
+export interface MetricFlowMetricInput {
   name: string;
   alias?: string;
   offset_window?: string;
@@ -111,7 +112,7 @@ interface MetricFlowMetricInput {
   filter?: MetricFlowFilter;
 }
 
-interface MetricFlowMetric {
+export interface MetricFlowMetric {
   name: string;
   label?: string;
   description?: string;
@@ -130,7 +131,7 @@ interface MetricFlowMetric {
       period_agg?: string;
     };
     conversion_type_params?: {
-      entity: string;
+      entity?: string;
       calculation?: string;
       base_measure?: string | { name: string };
       conversion_measure?: string | { name: string };
@@ -217,13 +218,13 @@ class MetricflowDeepParser {
     // Build measure→model index for cross-model metric resolution
     const measureToModel = this.buildMeasureIndex(allSemanticModels);
 
-    const nonAdditiveMeasures = new Set(
+    const skippedMeasures = new Set(
       allRelationshipModels
         .flatMap((model) => model.measures ?? [])
-        .filter((measure) => measure.non_additive_dimension)
-        .map((measure) => measure.name),
+        .map((measure) => measure.name)
+        .filter((name) => !measureToModel.has(name)),
     );
-    const metrics = this.dropUnsupportedMetrics(allMetrics, nonAdditiveMeasures, warnings);
+    const metrics = this.dropUnsupportedMetrics(allMetrics, skippedMeasures, warnings);
 
     // Absorb simple metrics as labels on existing measures, identify cross-model derived metrics
     const crossModelMetrics = this.resolveMetrics(metrics, measureToModel, allSemanticModels);
@@ -250,9 +251,9 @@ class MetricflowDeepParser {
     metrics: MetricFlowMetric[];
     relationshipModels: MetricFlowSemanticModel[];
   } {
-    let yaml: MetricFlowYaml;
+    let yaml: unknown;
     try {
-      yaml = parseYaml(yamlContent) as MetricFlowYaml;
+      yaml = parseYaml(yamlContent);
     } catch (error) {
       const msg = `Failed to parse YAML${filePath ? ` at ${filePath}` : ''}: ${error}`;
       this.logger.warn(msg);
@@ -260,14 +261,10 @@ class MetricflowDeepParser {
       return { semanticModels: [], metrics: [], relationshipModels: [] };
     }
 
-    if (!yaml || typeof yaml !== 'object') {
-      return { semanticModels: [], metrics: [], relationshipModels: [] };
-    }
+    const definitions = readMetricflowDefinitions(yaml);
+    const semanticModels = definitions.semantic_models.map((sm) => this.parseSemanticModel(sm, warnings));
 
-    const semanticModels = (yaml.semantic_models ?? []).map((sm) => this.parseSemanticModel(sm, warnings));
-    const metrics = yaml.metrics ?? [];
-
-    return { semanticModels, metrics, relationshipModels: yaml.semantic_models ?? [] };
+    return { semanticModels, metrics: definitions.metrics, relationshipModels: definitions.semantic_models };
   }
 
   private parseSemanticModel(sm: MetricFlowSemanticModel, warnings: string[]): ParsedSemanticModel {
@@ -316,7 +313,14 @@ class MetricflowDeepParser {
     }
 
     if (m.agg === 'percentile') {
-      const percentile = m.agg_params?.percentile ?? 0.5;
+      const percentile = m.agg_params?.percentile;
+      // dbt doesn't run such a measure, so don't guess that it is the median.
+      if (percentile === undefined || percentile === null) {
+        const msg = `Measure '${m.name}': percentile is not set, skipped`;
+        this.logger.warn(msg);
+        warnings.push(msg);
+        return null;
+      }
       const discrete = m.agg_params?.use_discrete_percentile === true;
       return {
         type: 'simple' as const,
@@ -491,19 +495,19 @@ class MetricflowDeepParser {
    */
   private dropUnsupportedMetrics(
     metrics: MetricFlowMetric[],
-    nonAdditiveMeasures: Set<string>,
+    skippedMeasures: Set<string>,
     warnings: string[],
   ): MetricFlowMetric[] {
     const reasons = new Map<string, string>();
     const metricNames = new Set(metrics.map((metric) => metric.name));
     const findUnsupportedInput = (metric: MetricFlowMetric): string | undefined => {
       const measureName = this.extractMeasureName(metric.type_params.measure);
-      if (measureName && nonAdditiveMeasures.has(measureName)) {
+      if (measureName && skippedMeasures.has(measureName)) {
         return measureName;
       }
       // With `create_metric: true`, a measure is also a metric that the YAML doesn't list.
       return this.getReferencedMetrics(metric).find(
-        ({ name }) => reasons.has(name) || (nonAdditiveMeasures.has(name) && !metricNames.has(name)),
+        ({ name }) => reasons.has(name) || (skippedMeasures.has(name) && !metricNames.has(name)),
       )?.name;
     };
     for (const metric of metrics) {
@@ -530,6 +534,9 @@ class MetricflowDeepParser {
 
     for (const [name, reason] of reasons) {
       this.logger.debug(`Skipping metric '${name}': ${reason}`);
+      if (skippedMeasures.has(name)) {
+        continue; // The measure already has a warning.
+      }
       warnings.push(`Metric '${name}': ${reason}, skipped`);
     }
     return metrics.filter((metric) => !reasons.has(metric.name));

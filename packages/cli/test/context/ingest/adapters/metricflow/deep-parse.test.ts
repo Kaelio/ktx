@@ -1346,6 +1346,35 @@ metrics:
     });
   });
 
+  describe('parseFiles — measures without a ktx equivalent', () => {
+    it.each([
+      ['agg: percentile', "Measure 'skipped': percentile is not set, skipped"],
+      ['agg: hyperloglog', "Measure 'skipped': unsupported aggregation 'hyperloglog', skipped"],
+    ])('skips one with %s, and the metrics that use it', (agg, warning) => {
+      const result = parseOne(`
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    measures:
+      - { name: skipped, ${agg}, expr: hours }
+      - { name: order_count, agg: count, expr: 1 }
+metrics:
+  - { name: skipped, type: simple, type_params: { measure: skipped } }
+  - { name: hours, type: simple, type_params: { measure: skipped } }
+  - { name: hours_per_order, type: ratio, type_params: { numerator: hours, denominator: order_count } }
+  - { name: order_count, type: simple, type_params: { measure: order_count } }
+`);
+
+      expect(result.semanticModels[0].measures.map((measure) => measure.name)).toEqual(['order_count']);
+      expect(result.crossModelMetrics).toEqual([]);
+      expect(result.warnings).toEqual([
+        warning,
+        "Metric 'hours': it uses 'skipped', which is not supported, skipped",
+        "Metric 'hours_per_order': it uses 'hours', which is not supported, skipped",
+      ]);
+    });
+  });
+
   describe('parseFiles — names in filters', () => {
     function parseFilter(filter: string) {
       const { semanticModels } = parseOne(yaml`
