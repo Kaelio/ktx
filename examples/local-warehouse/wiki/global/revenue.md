@@ -5,7 +5,7 @@ tags:
   - orders
 refs: []
 sl_refs:
-  - warehouse.orders
+  - warehouse/orders
 usage_mode: auto
 ---
 

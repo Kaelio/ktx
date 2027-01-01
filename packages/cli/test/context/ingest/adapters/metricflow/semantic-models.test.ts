@@ -1,14 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { composeOverlay } from '../../../../../src/context/sl/semantic-layer.service.js';
 import type { SemanticLayerSource } from '../../../../../src/context/sl/types.js';
-import type { ParsedCrossModelMetric, ParsedMetricflowRelationship, ParsedSemanticModel } from '../../../../../src/context/ingest/adapters/metricflow/deep-parse.js';
+import type { ParsedMetricflowRelationship, ParsedSemanticModel } from '../../../../../src/context/ingest/adapters/metricflow/deep-parse.js';
 import {
   buildMetricflowColumns,
   buildMetricflowJoinsForModel,
   buildMetricflowSemanticModelSource,
   countImportableMetricflowRelationships,
   findMatchingMetricflowTable,
-  mapCrossModelMetricToSource,
   mapSemanticModelToSource,
   resolveMetricflowSemanticModelSourceName,
   rewriteMetricflowManifestJoins,
@@ -74,38 +73,6 @@ describe('metricflow semantic model mapping', () => {
       ],
       joins: [],
       descriptions: { dbt: 'Order facts' },
-    });
-  });
-
-  it('maps a cross-model metric to a SQL standalone source', () => {
-    const metric: ParsedCrossModelMetric = {
-      name: 'roas',
-      label: 'ROAS',
-      description: 'Return on ad spend',
-      type: 'derived',
-      expr: 'revenue / spend',
-      dependsOn: [
-        { metricName: 'orders', alias: 'revenue' },
-        { metricName: 'campaigns', alias: 'spend' },
-      ],
-      filter: "channel = 'paid'",
-    };
-
-    expect(mapCrossModelMetricToSource(metric)).toEqual({
-      name: 'roas',
-      sql: 'revenue / spend',
-      descriptions: { dbt: 'Return on ad spend' },
-      grain: [],
-      columns: [],
-      measures: [
-        {
-          name: 'roas',
-          expr: 'revenue / spend',
-          description: 'Return on ad spend',
-          filter: "channel = 'paid'",
-        },
-      ],
-      joins: [],
     });
   });
 

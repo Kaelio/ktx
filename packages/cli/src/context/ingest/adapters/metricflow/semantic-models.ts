@@ -1,9 +1,5 @@
 import type { SemanticLayerSource } from '../../../../context/sl/types.js';
-import type {
-  ParsedCrossModelMetric,
-  ParsedMetricflowRelationship,
-  ParsedSemanticModel,
-} from './deep-parse.js';
+import type { ParsedMetricflowRelationship, ParsedSemanticModel } from './deep-parse.js';
 
 export interface MetricflowHostTable {
   id: string;
@@ -40,7 +36,6 @@ function simpleMeasureExpr(measure: ParsedSimpleMeasure): string {
   }
 }
 
-/** @internal */
 export function toKebabCaseMetricflowName(str: string): string {
   return str
     .toLowerCase()
@@ -77,25 +72,6 @@ export function mapSemanticModelToSource(model: ParsedSemanticModel, tableRef?: 
     }),
     joins: [],
     descriptions: { dbt: model.description ?? model.modelRef },
-  };
-}
-
-export function mapCrossModelMetricToSource(metric: ParsedCrossModelMetric): SemanticLayerSource {
-  return {
-    name: toKebabCaseMetricflowName(metric.name),
-    sql: metric.expr,
-    descriptions: { dbt: metric.description ?? metric.name },
-    grain: [],
-    columns: [],
-    measures: [
-      {
-        name: metric.name,
-        expr: metric.expr,
-        ...(metric.description ? { description: metric.description } : {}),
-        ...(metric.filter ? { filter: metric.filter } : {}),
-      },
-    ],
-    joins: [],
   };
 }
 

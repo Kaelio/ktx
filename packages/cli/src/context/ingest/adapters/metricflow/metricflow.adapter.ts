@@ -109,7 +109,6 @@ function isMetricFlowParseResult(value: unknown): value is MetricFlowParseResult
   const candidate = value as Partial<MetricFlowParseResult>;
   return (
     Array.isArray(candidate.semanticModels) &&
-    Array.isArray(candidate.crossModelMetrics) &&
     Array.isArray(candidate.relationships) &&
     Array.isArray(candidate.warnings)
   );

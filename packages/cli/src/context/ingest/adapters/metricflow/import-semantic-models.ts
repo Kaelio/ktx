@@ -9,7 +9,6 @@ import {
   filterValidMetricflowRelationships,
   findMatchingMetricflowTable,
   getMetricflowAvailableColumnNames,
-  mapCrossModelMetricToSource,
   resolveMetricflowSemanticModelSourceName,
   type MetricflowHostTable,
   type MetricflowSemanticModelImportContext,
@@ -19,7 +18,6 @@ export interface MetricFlowImportResult {
   sourcesCreated: number;
   sourcesUpdated: number;
   sourcesSkipped: number;
-  crossModelSourcesCreated: number;
   relationshipsImported: number;
   warnings: string[];
   errors: string[];
@@ -65,7 +63,6 @@ export async function importMetricflowSemanticModels(
   let sourcesCreated = 0;
   let sourcesUpdated = 0;
   let sourcesSkipped = 0;
-  let crossModelSourcesCreated = 0;
 
   const preexistingSourceNames = new Set(
     (await semanticLayerService.loadAllSources(input.connectionId)).sources.map((source) => source.name),
@@ -170,31 +167,10 @@ export async function importMetricflowSemanticModels(
     );
   }, 0);
 
-  for (const metric of input.parseResult.crossModelMetrics) {
-    try {
-      const source = mapCrossModelMetricToSource(metric);
-      await semanticLayerService.writeSource(
-        input.connectionId,
-        source,
-        DBT_METRICFLOW_AUTHOR.name,
-        DBT_METRICFLOW_AUTHOR.email,
-        `dbt MetricFlow sync: create cross-model source ${source.name}`,
-        { skipValidation: true },
-      );
-      crossModelSourcesCreated++;
-      addTouchedSlSource(touched, input.connectionId, source.name);
-    } catch (error) {
-      errors.push(
-        `Failed to import cross-model metric '${metric.name}': ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-  }
-
   return {
     sourcesCreated,
     sourcesUpdated,
     sourcesSkipped,
-    crossModelSourcesCreated,
     relationshipsImported,
     warnings,
     errors,

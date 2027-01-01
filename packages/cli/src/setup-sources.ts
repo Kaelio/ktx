@@ -686,7 +686,7 @@ async function defaultValidateMetricflow(connection: KtxProjectConnectionConfig)
   const parsed = parseMetricflowFiles(await collectYamlFilesRecursive(path));
   return {
     ok: true,
-    detail: `semanticModels=${parsed.semanticModels.length} metrics=${parsed.crossModelMetrics.length}`,
+    detail: `semanticModels=${parsed.semanticModels.length} measures=${parsed.semanticModels.reduce((total, model) => total + model.measures.length, 0)}`,
   };
 }
 

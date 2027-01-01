@@ -788,12 +788,11 @@ metrics:
       );
 
       // Conversion metric skipped, simple metric processed
-      expect(result.crossModelMetrics).toHaveLength(0);
       const measures = result.semanticModels[0].measures;
       expect(measures).toHaveLength(1);
     });
 
-    it('creates cross-model derived metric when references span models', () => {
+    it('skips a metric whose inputs span models, with a warning naming the inputs and their sources', () => {
       const result = parseMetricflowFiles([
         {
           content: yaml`
@@ -848,14 +847,214 @@ metrics:
         },
       ]);
 
-      expect(result.crossModelMetrics).toHaveLength(1);
-      const cm = result.crossModelMetrics[0];
-      expect(cm.name).toBe('roas');
-      expect(cm.label).toBe('Return on Ad Spend');
-      expect(cm.expr).toBe('SAFE_DIVIDE(revenue, spend)');
-      expect(cm.dependsOn).toHaveLength(2);
-      expect(cm.dependsOn[0].metricName).toBe('orders');
-      expect(cm.dependsOn[1].metricName).toBe('campaigns');
+      expect(result.warnings).toContain(
+        "Metric 'roas': inputs span multiple semantic models (orders.total_revenue, campaigns.total_spend), which ktx does not support; skipped. Query those inputs together to get the numbers.",
+      );
+      // The cross-model metric is not materialized as a measure on either source.
+      expect(result.semanticModels.flatMap((model) => model.measures).some((m) => m.name === 'roas')).toBe(false);
+    });
+
+    it('resolves a derived metric listed before its single-model input', () => {
+      const result = parseOne(yaml`
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    dimensions: []
+    measures:
+      - name: order_count
+        agg: count
+        expr: '1'
+      - name: order_total
+        agg: sum
+        expr: amount
+metrics:
+  - name: twice_avg
+    type: derived
+    type_params:
+      expr: avg_order * 2
+      metrics:
+        - name: avg_order
+  - name: avg_order
+    type: ratio
+    type_params:
+      numerator: tot
+      denominator: cnt
+  - name: tot
+    type: simple
+    type_params:
+      measure: order_total
+  - name: cnt
+    type: simple
+    type_params:
+      measure: order_count
+`);
+
+      // twice_avg is listed before avg_order (its input) but must still land on orders, not skip.
+      const measures = result.semanticModels[0].measures;
+      expect(measures.some((m) => m.name === 'twice_avg')).toBe(true);
+      expect(measures.some((m) => m.name === 'avg_order')).toBe(true);
+      expect(result.warnings).toEqual([]);
+    });
+
+    it('skips a metric built on a skipped cross-model metric, naming the unsupported input', () => {
+      const result = parseMetricflowFiles([
+        {
+          content: yaml`
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    dimensions: []
+    measures:
+      - name: total_revenue
+        agg: sum
+        expr: amount
+`,
+          path: 'orders.yml',
+        },
+        {
+          content: yaml`
+semantic_models:
+  - name: campaigns
+    model: ref('campaigns')
+    dimensions: []
+    measures:
+      - name: total_spend
+        agg: sum
+        expr: spend
+`,
+          path: 'campaigns.yml',
+        },
+        {
+          content: yaml`
+metrics:
+  - name: metric_revenue
+    type: simple
+    type_params:
+      measure: total_revenue
+  - name: metric_spend
+    type: simple
+    type_params:
+      measure: total_spend
+  - name: roas
+    type: ratio
+    type_params:
+      numerator: metric_revenue
+      denominator: metric_spend
+  - name: roas_scaled
+    type: derived
+    type_params:
+      expr: roas * 100
+      metrics:
+        - name: roas
+`,
+          path: 'metrics.yml',
+        },
+      ]);
+
+      // roas spans models and is skipped; roas_scaled then has no importable input.
+      expect(result.warnings).toContain(
+        "Metric 'roas_scaled': it uses 'roas', which is not supported, skipped",
+      );
+      expect(result.semanticModels.flatMap((model) => model.measures).some((m) => m.name === 'roas_scaled')).toBe(
+        false,
+      );
+    });
+
+    it('resolves an input that is a bare measure (dbt create_metric), not only a listed metric', () => {
+      const result = parseOne(yaml`
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    dimensions: []
+    measures:
+      - name: order_total
+        agg: sum
+        expr: amount
+      - name: order_count
+        agg: count
+        expr: '1'
+metrics:
+  - name: revenue
+    type: simple
+    type_params:
+      measure: order_total
+  - name: avg_order_value
+    type: ratio
+    type_params:
+      numerator: revenue
+      denominator: order_count
+`);
+
+      // order_count is not listed under metrics: but create_metric makes it usable as an input;
+      // both inputs live on orders, so the ratio imports rather than being skipped.
+      const measure = result.semanticModels[0].measures.find((m) => m.name === 'avg_order_value');
+      expect(measure).toBeDefined();
+      expect(measure).toMatchObject({ type: 'derived', expr: 'order_total / NULLIF(order_count, 0)' });
+      expect(result.warnings).toEqual([]);
+    });
+
+    it('does not fall back to a measure that shares the name of a skipped cross-model metric', () => {
+      const result = parseMetricflowFiles([
+        {
+          content: yaml`
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    dimensions: []
+    measures:
+      - name: total_revenue
+        agg: sum
+        expr: amount
+`,
+          path: 'orders.yml',
+        },
+        {
+          content: yaml`
+semantic_models:
+  - name: campaigns
+    model: ref('campaigns')
+    dimensions: []
+    measures:
+      - name: total_spend
+        agg: sum
+        expr: spend
+      - name: ok
+        agg: count
+        expr: '1'
+`,
+          path: 'campaigns.yml',
+        },
+        {
+          content: yaml`
+metrics:
+  - name: metric_revenue
+    type: simple
+    type_params:
+      measure: total_revenue
+  - name: metric_spend
+    type: simple
+    type_params:
+      measure: total_spend
+  - name: ok
+    type: ratio
+    type_params:
+      numerator: metric_revenue
+      denominator: metric_spend
+  - name: twice
+    type: derived
+    type_params:
+      expr: ok * 2
+      metrics:
+        - name: ok
+`,
+          path: 'metrics.yml',
+        },
+      ]);
+
+      // 'ok' is a listed cross-model metric that is skipped; it must NOT bind to the measure named
+      // 'ok' on campaigns, or twice would silently compute a wrong number.
+      expect(result.warnings).toContain("Metric 'twice': it uses 'ok', which is not supported, skipped");
+      expect(result.semanticModels.flatMap((model) => model.measures).some((m) => m.name === 'twice')).toBe(false);
     });
 
     it('resolves derived-of-derived metrics within the same model', () => {
@@ -927,7 +1126,6 @@ metrics:
     it('handles empty YAML gracefully', () => {
       const result = parseOne('');
       expect(result.semanticModels).toHaveLength(0);
-      expect(result.crossModelMetrics).toHaveLength(0);
       expect(result.relationships).toHaveLength(0);
     });
 
@@ -947,8 +1145,6 @@ metrics:
       );
 
       expect(result.semanticModels).toHaveLength(0);
-      // Orphan metric referencing non-existent measure is silently skipped
-      expect(result.crossModelMetrics).toHaveLength(0);
     });
 
     it('handles multiple files', () => {
@@ -1271,7 +1467,6 @@ metrics:
       );
 
       expect(result.semanticModels[0].measures.map((measure) => measure.name)).toEqual(['order_total', 'revenue_net']);
-      expect(result.crossModelMetrics).toEqual([]);
       expect(result.warnings).toEqual([
         "Metric 'revenue_to_date': cumulative metrics are not yet supported, skipped",
         "Metric 'revenue_to_date_net': it uses 'revenue_to_date', which is not supported, skipped",
@@ -1335,7 +1530,6 @@ metrics:
         'deposits',
         'deposits_in_thousands',
       ]);
-      expect(result.crossModelMetrics).toEqual([]);
       expect(result.warnings).toEqual([
         "Measure 'total_balance': non_additive_dimension is not yet supported, skipped",
         "Metric 'balance': it uses 'total_balance', which is not supported, skipped",
@@ -1366,7 +1560,6 @@ metrics:
 `);
 
       expect(result.semanticModels[0].measures.map((measure) => measure.name)).toEqual(['order_count']);
-      expect(result.crossModelMetrics).toEqual([]);
       expect(result.warnings).toEqual([
         warning,
         "Metric 'hours': it uses 'skipped', which is not supported, skipped",
@@ -1395,7 +1588,6 @@ metrics:
 
       expect(result.semanticModels[0].measures).toMatchObject([{ name: 'revenue', label: 'Sales' }]);
       expect(result.semanticModels[0].measures).toHaveLength(1);
-      expect(result.crossModelMetrics).toEqual([]);
       expect(result.warnings).toEqual([]);
     });
 
@@ -1702,7 +1894,7 @@ metrics:
     });
 
     it('skips a metric whose plain-name input is not supported', () => {
-      const { semanticModels, crossModelMetrics, warnings } = parseOne(
+      const { semanticModels, warnings } = parseOne(
         orders +
           yaml`
   - name: revenue_mtd
@@ -1714,7 +1906,6 @@ metrics:
 `,
       );
       expect(semanticModels[0].measures.map((m) => m.name)).toEqual(['order_total', 'order_count']);
-      expect(crossModelMetrics).toEqual([]);
       expect(warnings).toContain("Metric 'mtd_share': it uses 'revenue_mtd', which is not supported, skipped");
     });
 

@@ -2,6 +2,7 @@ import { parse as parseYaml } from 'yaml';
 import { noopLogger, type KtxLogger } from '../../../../context/core/config.js';
 import { dbtTableName } from '../../dbt-shared/refs.js';
 import { readMetricflowDefinitions } from './latest-spec.js';
+import { toKebabCaseMetricflowName } from './semantic-models.js';
 
 interface DimensionDefinition {
   name: string;
@@ -155,19 +156,8 @@ export interface ParsedSemanticModel {
   defaultTimeDimension: string | null;
 }
 
-export interface ParsedCrossModelMetric {
-  name: string;
-  label: string | null;
-  description: string | null;
-  type: 'derived';
-  expr: string;
-  dependsOn: Array<{ metricName: string; alias?: string }>;
-  filter: string | null;
-}
-
 export interface MetricFlowParseResult {
   semanticModels: ParsedSemanticModel[];
-  crossModelMetrics: ParsedCrossModelMetric[];
   relationships: ParsedMetricflowRelationship[];
   warnings: string[];
 }
@@ -254,17 +244,16 @@ class MetricflowDeepParser {
     const scopes = this.buildFilterScopes(allMetrics, allRelationshipModels, allSemanticModels);
     const metrics = this.dropUnsupportedMetrics(allMetrics, skippedMeasures, scopes, warnings);
 
-    // Absorb simple metrics as labels on existing measures, identify cross-model derived metrics
-    const crossModelMetrics = this.resolveMetrics(metrics, measureToModel, allSemanticModels, scopes);
+    // Absorb simple metrics as labels on existing measures; skip cross-model metrics with a warning
+    this.resolveMetrics(metrics, measureToModel, allSemanticModels, scopes, warnings);
     const relationships = this.deduplicateRelationships(this.extractRelationships(allRelationshipModels));
 
     this.logger.log(
-      `Total: ${allSemanticModels.length} semantic models, ${crossModelMetrics.length} cross-model metrics, ${relationships.length} relationships`,
+      `Total: ${allSemanticModels.length} semantic models, ${relationships.length} relationships`,
     );
 
     return {
       semanticModels: allSemanticModels,
-      crossModelMetrics,
       relationships,
       warnings,
     };
@@ -693,8 +682,8 @@ class MetricflowDeepParser {
     measureToModel: Map<string, string>,
     models: ParsedSemanticModel[],
     scopes: Map<string, FilterScope>,
-  ): ParsedCrossModelMetric[] {
-    const crossModelMetrics: ParsedCrossModelMetric[] = [];
+    warnings: string[],
+  ): void {
     const renamedMeasures = this.renameShadowedMeasures(metrics, measureToModel, models);
 
     // Build metric→model index from simple metrics (needed for derived-of-derived resolution)
@@ -727,124 +716,178 @@ class MetricflowDeepParser {
     }
 
     for (const metric of metrics) {
-      if (metric.type === 'simple') {
-        const measureName = this.extractMeasureName(metric.type_params.measure);
-        if (!measureName) {
-          continue;
+      if (metric.type !== 'simple') {
+        continue;
+      }
+      const measureName = this.extractMeasureName(metric.type_params.measure);
+      if (!measureName) {
+        continue;
+      }
+
+      const ownerModelName = measureToModel.get(measureName);
+      if (!ownerModelName) {
+        continue;
+      }
+
+      const model = models.find((m) => m.name === ownerModelName);
+      if (!model) {
+        continue;
+      }
+
+      const baseMeasureName = renamedMeasures.get(measureName) ?? measureName;
+      const baseMeasure = model.measures.find((m) => m.name === baseMeasureName);
+      if (!baseMeasure) {
+        continue;
+      }
+
+      const filter = this.translateMeasureMetricFilter(metric, scopes.get(metric.name));
+
+      if (filter && baseMeasure.type === 'simple') {
+        // Filtered metric: create a NEW measure (copy of base with metric's identity + filter)
+        this.putMeasure(model, {
+          ...baseMeasure,
+          name: metric.name,
+          label: metric.label ?? this.toTitleCase(metric.name),
+          description: metric.description?.trim() || baseMeasure.description,
+          filter,
+        });
+        measureToModel.set(metric.name, ownerModelName);
+      } else {
+        // Unfiltered metric: update base measure's label/description in-place
+        if (metric.label) {
+          (baseMeasure as { label?: string }).label = metric.label;
         }
-
-        const ownerModelName = measureToModel.get(measureName);
-        if (!ownerModelName) {
-          continue;
-        }
-
-        const model = models.find((m) => m.name === ownerModelName);
-        if (!model) {
-          continue;
-        }
-
-        const baseMeasureName = renamedMeasures.get(measureName) ?? measureName;
-        const baseMeasure = model.measures.find((m) => m.name === baseMeasureName);
-        if (!baseMeasure) {
-          continue;
-        }
-
-        const filter = this.translateMeasureMetricFilter(metric, scopes.get(metric.name));
-
-        if (filter && baseMeasure.type === 'simple') {
-          // Filtered metric: create a NEW measure (copy of base with metric's identity + filter)
-          this.putMeasure(model, {
-            ...baseMeasure,
-            name: metric.name,
-            label: metric.label ?? this.toTitleCase(metric.name),
-            description: metric.description?.trim() || baseMeasure.description,
-            filter,
-          });
-          measureToModel.set(metric.name, ownerModelName);
-        } else {
-          // Unfiltered metric: update base measure's label/description in-place
-          if (metric.label) {
-            (baseMeasure as { label?: string }).label = metric.label;
-          }
-          if (metric.description) {
-            (baseMeasure as { description?: string }).description = metric.description;
-          }
-        }
-      } else if (metric.type === 'derived' || metric.type === 'ratio') {
-        const referencedMetrics = this.getReferencedMetrics(metric);
-        if (referencedMetrics.length === 0) {
-          continue;
-        }
-
-        // Find which models own the referenced metrics using metricToModel index
-        const ownerModels = new Set<string>();
-        for (const ref of referencedMetrics) {
-          const owner = metricToModel.get(ref.name);
-          if (owner) {
-            ownerModels.add(owner);
-          }
-        }
-
-        if (ownerModels.size <= 1 && ownerModels.size > 0) {
-          // Single-model derived/ratio metric — add as derived measure to that model
-          const ownerModelName = [...ownerModels][0];
-          const model = models.find((m) => m.name === ownerModelName);
-          if (!model) {
-            continue;
-          }
-
-          const dependsOn = referencedMetrics.map((ref) =>
-            this.resolveInputMeasure(metric, ref, metricToMeasureName.get(ref.name) ?? ref.name, model, scopes),
-          );
-
-          let expr: string;
-          if (metric.type === 'ratio' && !metric.type_params.expr) {
-            // For ratio metrics without an explicit expr, generate "numerator / denominator"
-            const [numName, denName] = dependsOn;
-            expr = numName && denName ? `${numName} / NULLIF(${denName}, 0)` : dependsOn.join(' / ');
-          } else {
-            // Replace metric names and aliases with measure names, all at once: a measure can
-            // have the name of another input.
-            const measureNames = new Map(referencedMetrics.map((ref, i) => [ref.alias ?? ref.name, dependsOn[i]]));
-            expr = (metric.type_params.expr ?? '').replace(/\w+/g, (word) => measureNames.get(word) ?? word);
-          }
-          const filter = this.translateFilters(scopes.get(metric.name), metric.filter);
-
-          const derivedMeasure: MeasureDefinition = {
-            type: 'derived' as const,
-            name: metric.name,
-            expr,
-            dependsOn,
-            label: metric.label ?? this.toTitleCase(metric.name),
-            description: metric.description?.trim() || undefined,
-            ...(filter ? { filter } : {}),
-          };
-
-          this.putMeasure(model, derivedMeasure);
-
-          // Register this derived metric in metricToModel so derived-of-derived can find it
-          metricToModel.set(metric.name, ownerModelName);
-        } else {
-          // Cross-model or unresolved derived metric
-          const dependsOn = referencedMetrics.map((ref) => {
-            const ownerModel = metricToModel.get(ref.name);
-            return { metricName: ownerModel ?? ref.name, alias: ref.alias };
-          });
-
-          crossModelMetrics.push({
-            name: metric.name,
-            label: metric.label ?? null,
-            description: metric.description?.trim() || null,
-            type: 'derived',
-            expr: metric.type_params.expr ?? '',
-            dependsOn,
-            filter: this.translateFilters(undefined, metric.filter) ?? null,
-          });
+        if (metric.description) {
+          (baseMeasure as { description?: string }).description = metric.description;
         }
       }
     }
 
-    return crossModelMetrics;
+    // An input is a listed metric, or — with dbt `create_metric: true` — a bare measure that no
+    // `metrics:` entry lists. A listed metric that did not resolve (e.g. a skipped cross-model one)
+    // is unsupported, not a fallback to a measure that happens to share its name.
+    const listedMetricNames = new Set(metrics.map((m) => m.name));
+    const resolveInput = (name: string): { model: string; measure: string } | undefined => {
+      const metricModel = metricToModel.get(name);
+      if (metricModel) {
+        return { model: metricModel, measure: metricToMeasureName.get(name) ?? name };
+      }
+      if (listedMetricNames.has(name)) {
+        return undefined;
+      }
+      const measureModel = measureToModel.get(name);
+      if (measureModel) {
+        return { model: measureModel, measure: renamedMeasures.get(name) ?? name };
+      }
+      return undefined;
+    };
+
+    // A derived or ratio metric can be listed before the inputs it builds on, so resolve in
+    // dependency order: handle one only once every derived/ratio input it uses has been handled.
+    const derivedMetrics = metrics.filter((m) => m.type === 'derived' || m.type === 'ratio');
+    const derivedNames = new Set(derivedMetrics.map((m) => m.name));
+    const handled = new Set<string>();
+    const inputsReady = (metric: MetricFlowMetric): boolean =>
+      this.getReferencedMetrics(metric).every((ref) => !derivedNames.has(ref.name) || handled.has(ref.name));
+
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const metric of derivedMetrics) {
+        if (handled.has(metric.name) || !inputsReady(metric)) {
+          continue;
+        }
+        handled.add(metric.name);
+        progressed = true;
+        this.resolveDerivedMetric(metric, resolveInput, metricToModel, scopes, models, warnings);
+      }
+    }
+    // Anything left is part of a dependency cycle; resolve it anyway, and it will skip.
+    for (const metric of derivedMetrics) {
+      if (!handled.has(metric.name)) {
+        this.resolveDerivedMetric(metric, resolveInput, metricToModel, scopes, models, warnings);
+      }
+    }
+  }
+
+  private resolveDerivedMetric(
+    metric: MetricFlowMetric,
+    resolveInput: (name: string) => { model: string; measure: string } | undefined,
+    metricToModel: Map<string, string>,
+    scopes: Map<string, FilterScope>,
+    models: ParsedSemanticModel[],
+    warnings: string[],
+  ): void {
+    const referencedMetrics = this.getReferencedMetrics(metric);
+    if (referencedMetrics.length === 0) {
+      return;
+    }
+
+    const inputs: Array<{ ref: MetricFlowMetricInput & { role: string }; model: string; measure: string }> = [];
+    for (const ref of referencedMetrics) {
+      const resolution = resolveInput(ref.name);
+      if (!resolution) {
+        // An input is neither a listed metric nor a measure ktx imported (itself skipped, or not
+        // a metric at all).
+        warnings.push(`Metric '${metric.name}': it uses '${ref.name}', which is not supported, skipped`);
+        return;
+      }
+      inputs.push({ ref, model: resolution.model, measure: resolution.measure });
+    }
+
+    const ownerModels = new Set(inputs.map(({ model }) => model));
+    if (ownerModels.size > 1) {
+      // Inputs span multiple semantic models. ktx SL has no cross-source measure, so skip with a
+      // warning naming each input's queryable source and measure.
+      const named = inputs
+        .map(({ model: ownerName, measure }) => {
+          const model = models.find((m) => m.name === ownerName);
+          const source = model ? toKebabCaseMetricflowName(model.modelRef) : ownerName;
+          return `${source}.${measure}`;
+        })
+        .join(', ');
+      // An input filter or the metric's own filter changes the numbers, so say to keep them.
+      const filtered = metric.filter || referencedMetrics.some((ref) => ref.filter);
+      const together = filtered ? 'Query those inputs together, with their filters,' : 'Query those inputs together';
+      warnings.push(
+        `Metric '${metric.name}': inputs span multiple semantic models (${named}), which ktx does not support; skipped. ${together} to get the numbers.`,
+      );
+      return;
+    }
+
+    const ownerModelName = [...ownerModels][0];
+    const model = models.find((m) => m.name === ownerModelName);
+    if (!model) {
+      return;
+    }
+
+    const dependsOn = inputs.map(({ ref, measure }) => this.resolveInputMeasure(metric, ref, measure, model, scopes));
+
+    let expr: string;
+    if (metric.type === 'ratio' && !metric.type_params.expr) {
+      // For ratio metrics without an explicit expr, generate "numerator / denominator"
+      const [numName, denName] = dependsOn;
+      expr = numName && denName ? `${numName} / NULLIF(${denName}, 0)` : dependsOn.join(' / ');
+    } else {
+      // Replace metric names and aliases with measure names, all at once: a measure can
+      // have the name of another input.
+      const measureNames = new Map(referencedMetrics.map((ref, i) => [ref.alias ?? ref.name, dependsOn[i]]));
+      expr = (metric.type_params.expr ?? '').replace(/\w+/g, (word) => measureNames.get(word) ?? word);
+    }
+    const filter = this.translateFilters(scopes.get(metric.name), metric.filter);
+
+    this.putMeasure(model, {
+      type: 'derived' as const,
+      name: metric.name,
+      expr,
+      dependsOn,
+      label: metric.label ?? this.toTitleCase(metric.name),
+      description: metric.description?.trim() || undefined,
+      ...(filter ? { filter } : {}),
+    });
+
+    // Register this derived metric so a derived-of-derived input can find it.
+    metricToModel.set(metric.name, ownerModelName);
   }
 
   /**
