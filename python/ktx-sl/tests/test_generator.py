@@ -2162,6 +2162,23 @@ def test_mysql_granularity_keeps_the_hour(make_engine_factory, granularity, expe
     assert f"SELECT {expected} AS ts_{granularity}" in " ".join(result.sql.split())
 
 
+@pytest.mark.parametrize(
+    "dialect,expected",
+    [
+        ("bigquery", "DATE_TRUNC(events.ts, WEEK(MONDAY))"),
+        ("tsql", "DATETRUNC(ISO_WEEK, events.ts)"),
+    ],
+)
+def test_week_starts_on_monday(make_engine_factory, dialect, expected):
+    result = make_engine_factory({"events": EVENTS}, dialect=dialect).query(
+        {
+            "measures": ["count(events.id)"],
+            "dimensions": [{"field": "events.ts", "granularity": "week"}],
+        }
+    )
+    assert f"{expected} AS ts_week" in " ".join(result.sql.split())
+
+
 class TestTranspileWithNativeCtes:
     def test_bigquery_hyphenated_project_ref_survives_in_sql_source(
         self, make_engine_factory
