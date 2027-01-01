@@ -60,6 +60,11 @@ grain, the SQL shape, and the dialect.
 | `order_by` | Sort fields with optional direction |
 | `limit` | Row cap on the result |
 
+When a time `dimension` carries a `granularity`, **ktx** truncates the
+timestamp to that grain. The `week` grain starts on Monday on every database,
+so weekly totals line up across warehouses. On BigQuery, the `week_sunday`
+grain gives weeks that start on Sunday instead.
+
 A typical agent call looks like this:
 
 ```json
