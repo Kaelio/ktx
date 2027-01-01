@@ -1090,11 +1090,35 @@ describe('loadAllSources — standalone enrichment via inherits_columns_from', (
       });
     });
 
-    const { loadErrors } = await service.loadAllSources('conn-1');
+    const { loadErrors, unloadedSources } = await service.loadAllSources('conn-1');
 
+    expect(unloadedSources).toEqual(['orders']);
     expect(loadErrors.join('\n')).toContain(overlayPath);
     expect(loadErrors.join('\n')).toContain("column 'id' in columns already exists on manifest source 'orders'");
     expect(loadErrors.join('\n')).not.toContain('column_overrides');
+  });
+
+  it('names the sources whose file did not load, and null where the name is lost', async () => {
+    const contents: Record<string, string | Error> = {
+      'semantic-layer/conn-1/_schema/public.yaml': 'tables: [',
+      'semantic-layer/conn-1/customers.yaml': 'name: customers\ntable: customers\ngrain: [id]\ncolumns: [{ name: id, type: number }]\n',
+      'semantic-layer/conn-1/payments.yaml': new Error('permission denied'),
+      'semantic-layer/conn-1/renamed.yaml': 'name: ORDERS\nmeasures: [\n',
+    };
+    configService.listFiles.mockResolvedValue({ files: Object.keys(contents) });
+    configService.readFile.mockImplementation(async (path: string) => {
+      const content = contents[path];
+      if (content instanceof Error) {
+        throw content;
+      }
+      return { content };
+    });
+
+    const { sources, loadErrors, unloadedSources } = await service.loadAllSources('conn-1');
+
+    expect(sources.map((source) => source.name)).toEqual(['customers']);
+    expect(loadErrors).toHaveLength(3);
+    expect(unloadedSources).toEqual([null, null, 'ORDERS']);
   });
 
   it('reports and logs directory listing failures instead of treating them as empty sources', async () => {
@@ -1102,9 +1126,10 @@ describe('loadAllSources — standalone enrichment via inherits_columns_from', (
     configService.listFiles.mockRejectedValue(new Error('permission denied'));
     service = new SemanticLayerService(configService as never, connectionCatalog(), pythonPort, logger as never);
 
-    const { sources, loadErrors } = await service.loadAllSources('conn-1');
+    const { sources, loadErrors, unloadedSources } = await service.loadAllSources('conn-1');
 
     expect(sources).toEqual([]);
+    expect(unloadedSources).toEqual([null]);
     expect(loadErrors).toEqual([
       'Failed to list semantic-layer files under semantic-layer/conn-1: permission denied',
     ]);

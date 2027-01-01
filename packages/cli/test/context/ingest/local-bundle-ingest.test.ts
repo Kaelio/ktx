@@ -537,14 +537,23 @@ describe('canonical local ingest', () => {
     });
   });
 
-  it('keeps the wiki references to one connection when another is ingested', async () => {
-    const configPath = join(project.projectDir, 'ktx.yaml');
-    const config = await readFile(configPath, 'utf-8');
-    await writeFile(configPath, config.replace('connections:\n', 'connections:\n  crm:\n    driver: postgres\n'), 'utf-8');
-    project = await loadKtxProject({ projectDir: project.projectDir });
+  describe('wiki references to several connections', () => {
+    const customersPage = {
+      slRefs: ['customers', 'customers.row_count', 'crm/customers', 'crm/customers.row_count', 'crm/customers.id'],
+      content: 'Trial accounts do not count.',
+    };
 
-    const ingest = async (connectionId: string, source: string, slRefs: string[], content: string) => {
-      const sourceDir = join(tempDir, connectionId);
+    beforeEach(async () => {
+      const configPath = join(project.projectDir, 'ktx.yaml');
+      const config = await readFile(configPath, 'utf-8');
+      await writeFile(configPath, config.replace('connections:\n', 'connections:\n  crm:\n    driver: postgres\n'), 'utf-8');
+      project = await loadKtxProject({ projectDir: project.projectDir });
+      await ingest('crm', 'customers', customersPage.slRefs, customersPage.content);
+      await expect(readPage('customers')).resolves.toEqual(customersPage);
+    });
+
+    async function ingest(connectionId: string, source: string, slRefs: string[], content: string) {
+      const sourceDir = join(tempDir, source);
       await mkdir(join(sourceDir, source), { recursive: true });
       await writeFile(join(sourceDir, source, `${source}.json`), JSON.stringify({ name: source }), 'utf-8');
       const { result } = await runLocalIngest({
@@ -553,35 +562,52 @@ describe('canonical local ingest', () => {
         adapter: 'fake',
         connectionId,
         sourceDir,
-        jobId: `${connectionId}-1`,
+        jobId: `${connectionId}-${source}`,
         agentRunner: new ConnectionContextAgentRunner({ connectionId, source, slRefs, content }),
       });
       expect(result.failedWorkUnits).toEqual([]);
-    };
-    const readPage = async (key: string) => {
+    }
+
+    async function readPage(key: string) {
       const [, frontmatter, content] = (
         await readFile(join(project.projectDir, `wiki/global/${key}.md`), 'utf-8')
       ).split('---\n');
       return { slRefs: YAML.parse(frontmatter).sl_refs, content: content.trim() };
-    };
+    }
 
-    const customersPage = {
-      slRefs: ['customers', 'customers.row_count', 'crm/customers', 'crm/customers.row_count', 'crm/customers.id'],
-      content: 'Trial accounts do not count.',
-    };
-    await ingest('crm', 'customers', customersPage.slRefs, customersPage.content);
-    await expect(readPage('customers')).resolves.toEqual(customersPage);
+    it('keeps the references to one connection when another is ingested', async () => {
+      await ingest(
+        'warehouse',
+        'orders',
+        ['orders', 'customers.row_count', 'refunds'],
+        'Joined to `source:customers` by email.',
+      );
+      await expect(readPage('customers')).resolves.toEqual(customersPage);
+      await expect(readPage('orders')).resolves.toEqual({
+        slRefs: ['orders', 'customers.row_count'],
+        content: 'Joined to `source:customers` by email.',
+      });
+    });
 
-    await ingest(
-      'warehouse',
-      'orders',
-      ['orders', 'customers.row_count', 'refunds'],
-      'Joined to `source:customers` by email.',
-    );
-    await expect(readPage('customers')).resolves.toEqual(customersPage);
-    await expect(readPage('orders')).resolves.toEqual({
-      slRefs: ['orders', 'customers.row_count'],
-      content: 'Joined to `source:customers` by email.',
+    it('keeps the references to a source while its file has invalid YAML', async () => {
+      const sourcePath = 'semantic-layer/crm/customers.yaml';
+      const { content: source } = await project.fileStore.readFile(sourcePath);
+      const writeSource = (content: string) =>
+        project.fileStore.writeFile(sourcePath, content, 'Example', 'example@example.test', 'Edit customers');
+      const content = 'Joined to `source:customers` by email.';
+
+      await writeSource(`${source}segments: [\n`);
+      await ingest('warehouse', 'orders', ['orders', 'crm/customers.row_count', 'crm/refunds'], content);
+      await expect(readPage('customers')).resolves.toEqual(customersPage);
+      await expect(readPage('orders')).resolves.toEqual({ slRefs: ['orders', 'crm/customers.row_count'], content });
+
+      await writeSource(source.replace('row_count', 'customer_count'));
+      await ingest('warehouse', 'payments', ['payments'], 'Paid by card.');
+      await expect(readPage('customers')).resolves.toEqual({
+        ...customersPage,
+        slRefs: ['customers', 'crm/customers', 'crm/customers.id'],
+      });
+      await expect(readPage('orders')).resolves.toEqual({ slRefs: ['orders'], content });
     });
   });
 
