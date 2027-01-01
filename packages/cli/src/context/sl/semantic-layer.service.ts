@@ -3,9 +3,18 @@ import type { KtxFileStorePort } from '../../context/core/file-store.js';
 import type { KtxLogger } from '../../context/core/config.js';
 import { noopLogger } from '../../context/core/config.js';
 import { dialectForConnectionType } from '../connections/connection-type-dialect.js';
+import { getSqlDialectForDriver, isSqlQueryableDriver } from '../connections/dialects.js';
+import { driverForConnectionType } from '../connections/local-warehouse-descriptor.js';
 import type { TableUsageOutput } from '../ingest/adapters/historic-sql/skill-schemas.js';
 import type { SlConnectionCatalogPort, SlPythonPort } from './ports.js';
 import { normalizeSemanticLayerDescriptions } from './description-normalization.js';
+import {
+  applyDisabledJoins,
+  disabledJoinsOf,
+  formatUnmatchedDisabledJoin,
+  type DisabledJoin,
+} from './join-suppression.js';
+import { joinConditionColumns } from './join-key-format.js';
 import { isOverlaySource, resolvedSourceSchema, sourceDefinitionSchema, sourceOverlaySchema } from './schemas.js';
 import { isSlYamlPath, resolveSlSourceFile, slDeclaredSourceName, slSourceFilePath } from './source-files.js';
 import type {
@@ -26,6 +35,15 @@ const CONNECTION_ID_PATTERN = /^[a-zA-Z0-9_][a-zA-Z0-9_-]*$/;
 export interface LoadAllSourcesResult {
   sources: SemanticLayerSource[];
   loadErrors: string[];
+  /** Sources that are missing or incomplete because a file did not load; null stands for names that can't be known. */
+  unloadedSources: Array<string | null>;
+}
+
+interface ConnectionSourceFiles {
+  manifest: Map<string, SemanticLayerSource>;
+  files: Array<{ path: string; data: Record<string, unknown> }>;
+  loadErrors: string[];
+  unloadedSources: Array<string | null>;
 }
 
 /** @internal */
@@ -77,7 +95,7 @@ export function toResolvedWire(source: SemanticLayerSource): ResolvedSemanticLay
   const stripped = {
     ...source,
     columns: source.columns.map((column) => ({ ...column })),
-    joins: source.joins.map(({ source: _source, ...join }) => join),
+    joins: source.joins.map(({ source: _source, unmatched_row_share: _share, ...join }) => join),
   } as Record<string, unknown>;
   delete stripped.inherits_columns_from;
   delete stripped.usage;
@@ -91,6 +109,12 @@ export function toResolvedWire(source: SemanticLayerSource): ResolvedSemanticLay
   return parsed.data as ResolvedSemanticLayerSource;
 }
 
+// A scanned table can have no columns. It stays listed as a source, but the
+// planner contract requires columns, so it is never sent to the planner.
+export function isQueryableSource(source: SemanticLayerSource): boolean {
+  return Boolean(source.table || source.sql) && source.columns.length > 0;
+}
+
 export class SemanticLayerService {
   constructor(
     private readonly configService: KtxFileStorePort,
@@ -98,6 +122,20 @@ export class SemanticLayerService {
     private readonly python: SlPythonPort,
     private readonly logger: KtxLogger = noopLogger,
   ) {}
+
+  // An unknown or unresolvable connection projects without a quoter: its
+  // sources stay searchable, and querying it fails earlier at executeQuery.
+  private async manifestQuoterFor(connectionId: string): Promise<ManifestIdentifierQuoter | null> {
+    return manifestIdentifierQuoterForConnectionType(await this.connectionTypeFor(connectionId));
+  }
+
+  private async connectionTypeFor(connectionId: string): Promise<string | undefined> {
+    try {
+      return (await this.connections.getConnectionById(connectionId))?.connectionType;
+    } catch {
+      return undefined;
+    }
+  }
 
   /**
    * Return a clone of this service whose disk reads/writes go through a worktree-scoped
@@ -251,9 +289,18 @@ export class SemanticLayerService {
   }
 
   async loadAllSources(connectionId: string): Promise<LoadAllSourcesResult> {
+    const loaded = await this.loadConnectionFiles(connectionId);
+    const { sources } = await this.resolveConnectionSources(connectionId, loaded);
+    return { sources, loadErrors: loaded.loadErrors, unloadedSources: loaded.unloadedSources };
+  }
+
+  private async loadConnectionFiles(connectionId: string): Promise<ConnectionSourceFiles> {
     const dir = `${SL_DIR_PREFIX}/${connectionId}`;
     const schemaDir = `${dir}/_schema`;
     const loadErrors: string[] = [];
+    const unloadedSources: Array<string | null> = [];
+    const manifest = new Map<string, SemanticLayerSource>();
+    const files: ConnectionSourceFiles['files'] = [];
 
     let allFiles: string[];
     try {
@@ -262,43 +309,67 @@ export class SemanticLayerService {
     } catch (e) {
       const message = `Failed to list semantic-layer files under ${dir}: ${e instanceof Error ? e.message : String(e)}`;
       loadErrors.push(message);
+      unloadedSources.push(null);
       this.logger.warn(message);
-      return { sources: [], loadErrors };
+      return { manifest, files, loadErrors, unloadedSources };
     }
 
-    // 1. Load manifest shards from _schema/*.yaml → project to sources
-    const sources = new Map<string, SemanticLayerSource>();
-    const schemaFiles = allFiles.filter((f) => f.startsWith(`${schemaDir}/`));
-
-    for (const filePath of schemaFiles) {
+    const quoteIdentifier = await this.manifestQuoterFor(connectionId);
+    for (const filePath of allFiles.filter((f) => f.startsWith(`${schemaDir}/`))) {
       try {
         const { content } = await this.configService.readFile(filePath);
         const shard = YAML.parse(content) as { tables?: Record<string, ManifestTableEntry> };
         if (shard?.tables) {
           for (const [name, entry] of Object.entries(shard.tables)) {
-            sources.set(name, projectManifestEntry(name, entry));
+            manifest.set(name, projectManifestEntry(name, entry, quoteIdentifier));
           }
         }
       } catch (e) {
         const message = `Failed to parse manifest shard ${filePath}: ${e instanceof Error ? e.message : String(e)}`;
         loadErrors.push(message);
+        unloadedSources.push(null);
         this.logger.warn(message);
       }
     }
 
-    // 2. Load files outside _schema/
-    const nonSchemaFiles = allFiles.filter((f) => !f.startsWith(`${schemaDir}/`));
-    for (const filePath of nonSchemaFiles) {
+    for (const filePath of allFiles.filter((f) => !f.startsWith(`${schemaDir}/`))) {
+      let content = '';
       try {
-        const { content } = await this.configService.readFile(filePath);
+        ({ content } = await this.configService.readFile(filePath));
         const data = YAML.parse(content) as Record<string, unknown>;
-        if (!data?.name) {
-          continue;
+        if (data?.name) {
+          files.push({ path: filePath, data });
         }
+      } catch (e) {
+        const message = `Failed to parse YAML file ${filePath}: ${e instanceof Error ? e.message : String(e)}`;
+        loadErrors.push(message);
+        unloadedSources.push(slDeclaredSourceName(content));
+        this.logger.warn(message);
+      }
+    }
 
+    return { manifest, files, loadErrors, unloadedSources };
+  }
+
+  // Disabled joins leave the manifest before overlays compose, so a join an
+  // overlay declares itself (including a corrected replacement) is never suppressed.
+  private async resolveConnectionSources(
+    connectionId: string,
+    loaded: ConnectionSourceFiles,
+  ): Promise<{ sources: SemanticLayerSource[]; unmatched: DisabledJoin[]; failedFiles: Set<string> }> {
+    const isStandalone = (data: Record<string, unknown>) => Boolean(data.sql || data.table);
+    const disabledJoins = loaded.files
+      .filter((file) => !isStandalone(file.data) && loaded.manifest.has(file.data.name as string))
+      .flatMap((file) => disabledJoinsOf(file.data.name as string, file.data));
+    const suppressed = applyDisabledJoins([...loaded.manifest.values()], disabledJoins);
+    const sources = new Map(suppressed.sources.map((source) => [source.name, source]));
+    const failedFiles = new Set<string>();
+
+    for (const { path: filePath, data } of loaded.files) {
+      try {
         const name = data.name as string;
 
-        if (data.sql || data.table) {
+        if (isStandalone(data)) {
           // Standalone source — warn if it conflicts with a manifest entry
           if (sources.has(name)) {
             this.logger.warn(`Standalone source '${name}' in ${filePath} overrides manifest entry of the same name`);
@@ -339,13 +410,15 @@ export class SemanticLayerService {
       } catch (e) {
         const message = isComposeError(e)
           ? formatComposeError(filePath, e)
-          : `Failed to parse YAML file ${filePath}: ${e instanceof Error ? e.message : String(e)}`;
-        loadErrors.push(message);
+          : `Failed to load semantic-layer file ${filePath}: ${e instanceof Error ? e.message : String(e)}`;
+        loaded.loadErrors.push(message);
+        loaded.unloadedSources.push(data.name as string);
+        failedFiles.add(filePath);
         this.logger.warn(message);
       }
     }
 
-    return { sources: Array.from(sources.values()), loadErrors };
+    return { sources: Array.from(sources.values()), unmatched: suppressed.unmatched, failedFiles };
   }
 
   /**
@@ -442,7 +515,7 @@ export class SemanticLayerService {
           const shard = YAML.parse(content) as { tables?: Record<string, ManifestTableEntry> };
           const entry = shard?.tables?.[sourceName];
           if (entry) {
-            return projectManifestEntry(sourceName, entry);
+            return projectManifestEntry(sourceName, entry, await this.manifestQuoterFor(connectionId));
           }
         } catch {
           // skip unparseable shards
@@ -469,8 +542,6 @@ export class SemanticLayerService {
       return exact;
     }
 
-    const lowered = ref.toLowerCase();
-    const dotSuffix = `.${lowered}`;
     const schemaDir = `${SL_DIR_PREFIX}/${connectionId}/_schema`;
 
     let yamlFiles: string[];
@@ -489,9 +560,8 @@ export class SemanticLayerService {
           continue;
         }
         for (const [name, entry] of Object.entries(shard.tables)) {
-          const tablePath = entry.table?.toLowerCase() ?? '';
-          if (tablePath === lowered || tablePath.endsWith(dotSuffix)) {
-            return projectManifestEntry(name, entry);
+          if (entry.table && tableMatchesRef(entry.table, ref)) {
+            return projectManifestEntry(name, entry, await this.manifestQuoterFor(connectionId));
           }
         }
       } catch {
@@ -543,13 +613,34 @@ export class SemanticLayerService {
 
       const manifestSource = manifestMatch.source;
       const manifestColumns = new Map(manifestSource.columns.map((c) => [c.name.toLowerCase(), c.name]));
+      // The table has no column named like the alias of a dotted column, so a source has to give the expr.
+      const connectionType = await this.connectionTypeFor(manifestMatch.connectionId);
+      const dottedColumns = manifestSource.columns.flatMap(({ name, expr }) =>
+        expr?.includes('.') ? [{ name, pattern: dottedColumnPattern(expr, connectionType) }] : [],
+      );
+      const aliases = new Set(dottedColumns.map((c) => c.name.toLowerCase()));
+      const isPhysicalColumn = (name: string) =>
+        manifestColumns.has(name.toLowerCase()) && !aliases.has(name.toLowerCase());
       const declaredColumns = source.columns ?? [];
       const declaredByLower = new Map(declaredColumns.map((c) => [c.name.toLowerCase(), c]));
       const validOutputColumns = new Set(
         declaredColumns
-          .filter((c) => c.expr || manifestColumns.has(c.name.toLowerCase()))
+          .filter((c) => c.expr || isPhysicalColumn(c.name))
           .map((c) => c.name.toLowerCase()),
       );
+      // The identifier scan would read `net.amount` as `table.column`, and only knows ASCII names.
+      // The space keeps a subscript apart, because the scan removes the brackets of `net.amount[1]`.
+      const knownColumn = () => `${KNOWN_DOTTED_COLUMN} `;
+      const withKnownDottedColumns = (expr: string, physicalColumnsAreKnown = false) =>
+        dottedColumns.reduce((text, { name, pattern }) => {
+          const isDeclared = validOutputColumns.has(name.toLowerCase());
+          if (isDeclared || physicalColumnsAreKnown) {
+            text = text.replace(pattern, knownColumn);
+          }
+          return isDeclared
+            ? text.replace(columnPattern(escapeRegExp(name), ...quotedSpellings(name)), knownColumn)
+            : text;
+        }, expr);
       const measureNames = new Set((source.measures ?? []).map((m) => m.name.toLowerCase()));
       const manifestLabel =
         manifestMatch.connectionId === connectionId
@@ -557,19 +648,19 @@ export class SemanticLayerService {
           : `${manifestMatch.connectionId}/${manifestSource.name}`;
 
       const absentDeclaredColumns = declaredColumns
-        .filter((c) => !c.expr && !manifestColumns.has(c.name.toLowerCase()))
+        .filter((c) => !c.expr && !isPhysicalColumn(c.name))
         .map((c) => c.name);
       if (absentDeclaredColumns.length > 0) {
         errors.push(
           `${source.name}: table "${source.table}" matched manifest ${manifestLabel}, ` +
             `but declared column(s) absent from physical table: ${absentDeclaredColumns.join(', ')}. ` +
-            `Available columns: ${[...manifestColumns.values()].join(', ')}`,
+            `Available columns: ${manifestSource.columns.map((c) => (c.expr ? `${c.name} (expr: ${c.expr})` : c.name)).join(', ')}`,
         );
       }
 
       const missingGrainColumns = (source.grain ?? []).filter((grain) => {
         const declared = declaredByLower.get(grain.toLowerCase());
-        return !declared || (!declared.expr && !manifestColumns.has(grain.toLowerCase()));
+        return !declared || (!declared.expr && !isPhysicalColumn(grain));
       });
       if (missingGrainColumns.length > 0) {
         errors.push(
@@ -582,10 +673,10 @@ export class SemanticLayerService {
           continue;
         }
         const missing = missingLocalExpressionRefs({
-          expr: column.expr,
+          expr: withKnownDottedColumns(column.expr, true),
           sourceName: source.name,
           sourceNames,
-          validColumns: new Set([...manifestColumns.keys(), ...validOutputColumns]),
+          validColumns: new Set([...[...manifestColumns.keys()].filter(isPhysicalColumn), ...validOutputColumns]),
           validMeasures: new Set(),
         });
         if (missing.length > 0) {
@@ -597,7 +688,7 @@ export class SemanticLayerService {
 
       for (const segment of source.segments ?? []) {
         const missing = missingLocalExpressionRefs({
-          expr: segment.expr,
+          expr: withKnownDottedColumns(segment.expr),
           sourceName: source.name,
           sourceNames,
           validColumns: validOutputColumns,
@@ -612,7 +703,7 @@ export class SemanticLayerService {
 
       for (const measure of source.measures ?? []) {
         const exprMissing = missingLocalExpressionRefs({
-          expr: measure.expr,
+          expr: withKnownDottedColumns(measure.expr),
           sourceName: source.name,
           sourceNames,
           validColumns: validOutputColumns,
@@ -626,7 +717,7 @@ export class SemanticLayerService {
 
         if (measure.filter) {
           const filterMissing = missingLocalExpressionRefs({
-            expr: measure.filter,
+            expr: withKnownDottedColumns(measure.filter),
             sourceName: source.name,
             sourceNames,
             validColumns: validOutputColumns,
@@ -713,36 +804,49 @@ export class SemanticLayerService {
     connectionId: string,
     proposedSource: SemanticLayerSource,
   ): Promise<{ errors: string[]; warnings: string[]; perSourceWarnings: Record<string, string[]> }> {
-    const loaded = await this.loadAllSources(connectionId);
-    const existing = loaded.sources;
-    const merged = existing.filter((s) => s.name !== proposedSource.name);
-    const loadErrors = [...loaded.loadErrors];
+    const loaded = await this.loadConnectionFiles(connectionId);
+    const loadErrors = loaded.loadErrors;
+    const isOverlay = proposedSource.table == null && proposedSource.sql == null;
+    const proposedPath = `${proposedSource.name}.yaml`;
+    const manifestBase = loaded.manifest.get(proposedSource.name);
+    if (isOverlay && !manifestBase) {
+      return {
+        errors: [
+          `Overlay '${proposedSource.name}' has no matching manifest entry — cannot validate. ` +
+            `Rewrite as a standalone source with 'table:' or 'sql:', or add a manifest shard under _schema/.`,
+        ],
+        warnings: [],
+        perSourceWarnings: {},
+      };
+    }
 
-    // Overlays (no table/sql) must be composed with their manifest base before
-    // validation, otherwise the filter below drops them and the edited source
-    // escapes validation entirely.
+    // The proposed source replaces its on-disk file. An overlay resolves with the
+    // rest of the connection so its disable_joins apply to every source.
+    const files = loaded.files.filter((file) => file.data.name !== proposedSource.name);
+    if (isOverlay) {
+      files.push({ path: proposedPath, data: { ...proposedSource } });
+    }
+    const resolved = await this.resolveConnectionSources(connectionId, { ...loaded, files });
+    const merged = resolved.sources.filter((s) => s.name !== proposedSource.name);
+
     let toPush: SemanticLayerSource = proposedSource;
-    if (proposedSource.table == null && proposedSource.sql == null) {
-      const base = await this.getManifestEntry(connectionId, proposedSource.name);
-      if (!base) {
+    if (isOverlay) {
+      const composed = resolved.sources.find((s) => s.name === proposedSource.name);
+      if (!composed || resolved.failedFiles.has(proposedPath)) {
+        return { errors: loadErrors, warnings: [], perSourceWarnings: {} };
+      }
+      const unmatched = resolved.unmatched.filter((entry) => entry.source === proposedSource.name);
+      if (unmatched.length > 0) {
         return {
           errors: [
-            `Overlay '${proposedSource.name}' has no matching manifest entry — cannot validate. ` +
-              `Rewrite as a standalone source with 'table:' or 'sql:', or add a manifest shard under _schema/.`,
+            ...loadErrors,
+            ...unmatched.map((entry) => formatUnmatchedDisabledJoin(entry, manifestBase?.joins ?? [])),
           ],
           warnings: [],
           perSourceWarnings: {},
         };
       }
-      try {
-        toPush = composeOverlay(base, { ...proposedSource });
-      } catch (error) {
-        return {
-          errors: [...loadErrors, formatComposeError(`${proposedSource.name}.yaml`, error)],
-          warnings: [],
-          perSourceWarnings: {},
-        };
-      }
+      toPush = composed;
     } else if (proposedSource.inherits_columns_from) {
       const base = await this.findManifestEntryByTableRef(connectionId, proposedSource.inherits_columns_from);
       if (base) {
@@ -750,7 +854,7 @@ export class SemanticLayerService {
           toPush = enrichColumnsFromManifest(proposedSource, base);
         } catch (error) {
           return {
-            errors: [...loadErrors, formatComposeError(`${proposedSource.name}.yaml`, error)],
+            errors: [...loadErrors, formatComposeError(proposedPath, error)],
             warnings: [],
             perSourceWarnings: {},
           };
@@ -778,7 +882,7 @@ export class SemanticLayerService {
       return { errors: [...loadErrors, ...joinTargetErrors], warnings: [], perSourceWarnings: {} };
     }
 
-    const validatable = merged.filter((s) => s.table != null || s.sql != null);
+    const validatable = merged.filter((s) => s === toPush || isQueryableSource(s));
     if (validatable.length === 0) {
       return { errors: loadErrors, warnings: [], perSourceWarnings: {} };
     }
@@ -819,7 +923,7 @@ export class SemanticLayerService {
 
   async validateSourcesForConnection(connectionId: string): Promise<{ errors: string[]; warnings: string[] }> {
     const { sources: allSources, loadErrors } = await this.loadAllSources(connectionId);
-    const sources = allSources.filter((source) => source.table != null || source.sql != null);
+    const sources = allSources.filter(isQueryableSource);
     if (sources.length === 0) {
       return { errors: loadErrors, warnings: [] };
     }
@@ -854,143 +958,15 @@ export class SemanticLayerService {
       try {
         const { content } = await this.configService.readFile(filePath);
         const shard = YAML.parse(content) as { tables?: Record<string, ManifestTableEntry> };
+        const quoteIdentifier = await this.manifestQuoterFor(connectionId);
         for (const [name, entry] of Object.entries(shard?.tables ?? {})) {
-          entries.push({ connectionId, source: projectManifestEntry(name, entry) });
+          entries.push({ connectionId, source: projectManifestEntry(name, entry, quoteIdentifier) });
         }
       } catch {
         // skip unparseable shards
       }
     }
     return entries;
-  }
-
-  /**
-   * Validate overlays and standalone sources against the current manifest.
-   * Returns warnings for stale references (non-blocking).
-   */
-  async validateOverlaysAfterScan(connectionId: string): Promise<string[]> {
-    const dir = `${SL_DIR_PREFIX}/${connectionId}`;
-    const schemaDir = `${dir}/_schema`;
-    const warnings: string[] = [];
-
-    let allFiles: string[];
-    try {
-      const result = await this.configService.listFiles(dir);
-      allFiles = result.files.filter((f) => isSlYamlPath(f));
-    } catch {
-      return warnings;
-    }
-
-    // Load manifest entries to know what columns/joins/tables exist
-    const manifestColumns = new Map<string, Set<string>>(); // sourceName → column names
-    const manifestJoins = new Map<string, Set<string>>(); // sourceName → normalized join on clauses
-    const allSourceNames = new Set<string>();
-
-    const schemaFiles = allFiles.filter((f) => f.startsWith(`${schemaDir}/`));
-    for (const filePath of schemaFiles) {
-      try {
-        const { content } = await this.configService.readFile(filePath);
-        const shard = YAML.parse(content) as {
-          tables?: Record<string, { columns?: Array<{ name: string }>; joins?: Array<{ on: string }> }>;
-        };
-        if (shard?.tables) {
-          for (const [name, entry] of Object.entries(shard.tables)) {
-            allSourceNames.add(name);
-            manifestColumns.set(name, new Set((entry.columns ?? []).map((c) => c.name)));
-            manifestJoins.set(name, new Set((entry.joins ?? []).map((j) => j.on.replace(/\s+/g, ' ').trim())));
-          }
-        }
-      } catch {
-        // Skip unparseable shards
-      }
-    }
-
-    // Check overlays and standalone sources
-    const nonSchemaFiles = allFiles.filter((f) => !f.startsWith(`${schemaDir}/`));
-    for (const filePath of nonSchemaFiles) {
-      try {
-        const { content } = await this.configService.readFile(filePath);
-        const data = YAML.parse(content) as Record<string, unknown>;
-        if (!data?.name) {
-          continue;
-        }
-        const name = data.name as string;
-
-        if (data.sql || data.table) {
-          // Standalone source — check join targets exist
-          const joins = (data.joins as Array<{ to: string }>) ?? [];
-          for (const join of joins) {
-            if (!allSourceNames.has(join.to)) {
-              warnings.push(`${name}: join target '${join.to}' does not exist`);
-            }
-          }
-          allSourceNames.add(name);
-        } else {
-          // Overlay — check references against manifest
-          const excludeColumns = (data.exclude_columns as string[]) ?? [];
-          const columnOverrides = (data.column_overrides as Array<{ name: string }> | undefined) ?? [];
-          const disableJoins = (data.disable_joins as string[]) ?? [];
-          const cols = manifestColumns.get(name);
-          const joins = manifestJoins.get(name);
-
-          if (!cols) {
-            warnings.push(`${name}: overlay has no matching manifest entry`);
-            continue;
-          }
-
-          for (const col of excludeColumns) {
-            if (!cols.has(col)) {
-              warnings.push(`${name}: exclude_columns references non-existent column '${col}'`);
-            }
-          }
-
-          const excluded = new Set(excludeColumns);
-          for (const override of columnOverrides) {
-            if (!cols.has(override.name)) {
-              warnings.push(`${name}: column_overrides references non-existent column '${override.name}'`);
-            }
-            if (excluded.has(override.name)) {
-              warnings.push(`${name}: column '${override.name}' appears in both exclude_columns and column_overrides`);
-            }
-          }
-
-          for (const joinOn of disableJoins) {
-            const normalized = joinOn.replace(/\s+/g, ' ').trim();
-            if (!joins?.has(normalized)) {
-              warnings.push(`${name}: disable_joins references non-existent join '${joinOn}'`);
-            }
-          }
-
-          // Check computed column expressions for stale column references
-          const overlayColumns = (data.columns as Array<{ name: string; expr?: string }>) ?? [];
-          for (const col of overlayColumns) {
-            if (col.expr) {
-              for (const ref of extractColumnReferences(col.expr)) {
-                if (!cols.has(ref)) {
-                  warnings.push(`${name}: computed column '${col.name}' references non-existent column '${ref}'`);
-                }
-              }
-            }
-          }
-
-          // Check measure expressions for stale column references
-          const overlayMeasures = (data.measures as Array<{ name: string; expr: string }>) ?? [];
-          for (const measure of overlayMeasures) {
-            if (measure.expr) {
-              for (const ref of extractColumnReferences(measure.expr)) {
-                if (!cols.has(ref)) {
-                  warnings.push(`${name}: measure '${measure.name}' references non-existent column '${ref}'`);
-                }
-              }
-            }
-          }
-        }
-      } catch {
-        // Skip unparseable files
-      }
-    }
-
-    return warnings;
   }
 
   /**
@@ -1113,14 +1089,14 @@ export class SemanticLayerService {
    * the python SL engine, and execute the generated SQL against the data source.
    */
   async executeQuery(connectionId: string, query: SemanticLayerQueryInput): Promise<SemanticLayerQueryExecutionResult> {
-    // 1. Load sources, filtering out sources with no table or sql
+    // 1. Load sources, filtering out sources the planner cannot query
     const { sources: allSources, loadErrors } = await this.loadAllSources(connectionId);
     if (loadErrors.length > 0) {
       throw new Error(`Semantic layer source load failed: ${loadErrors.join('; ')}`);
     }
     const sources = allSources.filter((s) => {
-      if (!s.table && !s.sql) {
-        this.logger.warn(`Skipping source "${s.name}" with no table or sql defined`);
+      if (!isQueryableSource(s)) {
+        this.logger.warn(`Skipping source "${s.name}" with no table, sql, or columns defined`);
         return false;
       }
       return true;
@@ -1183,6 +1159,7 @@ interface ManifestJoinEntry {
   on: string;
   relationship: string;
   source?: string;
+  unmatched_row_share?: number;
 }
 
 export interface ManifestTableEntry {
@@ -1195,34 +1172,138 @@ export interface ManifestTableEntry {
   usage?: TableUsageOutput;
 }
 
-export function projectManifestEntry(name: string, entry: ManifestTableEntry): SemanticLayerSource {
-  const columns = entry.columns.map((c) => ({
-    name: c.name,
-    type: c.type,
-    role: c.type === 'time' ? 'time' : undefined,
-    descriptions: c.descriptions,
-    constraints: c.constraints,
-    enum_values: c.enum_values,
-    tests: c.tests,
-  }));
+export interface ManifestIdentifierQuoter {
+  quote(identifier: string): string;
+  /** Whether the warehouse reads the name as another one when it has no quotes. */
+  changesWithoutQuotes(identifier: string): boolean;
+}
 
-  const pkColumns = entry.columns.filter((c) => c.pk).map((c) => c.name);
-  const grain = pkColumns.length > 0 ? pkColumns : entry.columns.map((c) => c.name);
+/**
+ * Quotes a physical reference in the dialect the Python planner parses
+ * `expr` with. Null for non-SQL connections, which are never SQL-queried.
+ */
+export function manifestIdentifierQuoterForConnectionType(
+  connectionType: string | undefined,
+): ManifestIdentifierQuoter | null {
+  const driver = driverForConnectionType(connectionType);
+  if (!driver || !isSqlQueryableDriver(driver)) {
+    return null;
+  }
+  const dialect = getSqlDialectForDriver(driver);
+  const nameCase = dialect.unquotedNameCase;
+  return {
+    quote:
+      driver === 'bigquery'
+        ? // BigQuery column names cannot contain '.', so a dotted name is a path into a STRUCT.
+          (path) =>
+            path
+              .split('.')
+              .map((field) => dialect.quoteIdentifier(field))
+              .join('.')
+        : (identifier) => dialect.quoteIdentifier(identifier),
+    changesWithoutQuotes: (identifier) =>
+      nameCase !== null &&
+      identifier !== (nameCase === 'lower' ? identifier.toLowerCase() : identifier.toUpperCase()),
+  };
+}
+
+// A scan stores the exact names, so quotes are right wherever the warehouse would
+// change a name without them. A name written by hand may rely on that change.
+function manifestTableRef(name: string, table: string, quoter: ManifestIdentifierQuoter | null): string {
+  if (!quoter || /["`[\]]/.test(table)) {
+    return table;
+  }
+  const parts = table.endsWith(`.${name}`)
+    ? [...table.slice(0, -name.length - 1).split('.'), name]
+    : table.split('.');
+  return parts.some((part) => quoter.changesWithoutQuotes(part))
+    ? parts.map((part) => (part ? quoter.quote(part) : part)).join('.')
+    : table;
+}
+
+function manifestColumnExpr(name: string, quoter: ManifestIdentifierQuoter | null): string | undefined {
+  return quoter && (name.includes('.') || quoter.changesWithoutQuotes(name)) ? quoter.quote(name) : undefined;
+}
+
+// A physical column name may contain '.', but the contract reads a dot in `name`
+// as a table qualification (#337), so dotted names get a deterministic '_' alias.
+// Aliases are unique ignoring case, because overlays look columns up that way.
+export function manifestColumnRenames(physicalNames: readonly string[]): Map<string, string> {
+  const renames = new Map<string, string>();
+  const taken = new Set(physicalNames.filter((name) => !name.includes('.')).map((name) => name.toLowerCase()));
+  for (const name of physicalNames) {
+    if (!name.includes('.') || renames.has(name)) {
+      continue;
+    }
+    const base = name.replace(/\./g, '_');
+    let candidate = base;
+    for (let suffix = 2; taken.has(candidate.toLowerCase()); suffix += 1) {
+      candidate = `${base}_${suffix}`;
+    }
+    taken.add(candidate.toLowerCase());
+    renames.set(name, candidate);
+  }
+  return renames;
+}
+
+// In a join condition the engine reads `orders.account.id` as column `id`. A join on
+// a dotted column is left out, because it would match the wrong rows without an error.
+function joinsOnDottedColumn(join: { to: string; on: string }, sourceName: string): boolean {
+  const sides = joinConditionColumns(join.on).trim().split(/\s+and\s+|\s*=\s*/i);
+  return sides.some((side) => {
+    const columns = [sourceName, join.to]
+      .filter((table) => side.startsWith(`${table}.`))
+      .map((table) => side.slice(table.length + 1));
+    return columns.length > 0 && columns.every((column) => column.includes('.'));
+  });
+}
+
+export function projectManifestEntry(
+  name: string,
+  entry: ManifestTableEntry,
+  quoter: ManifestIdentifierQuoter | null,
+): SemanticLayerSource {
+  const renames = manifestColumnRenames(entry.columns.map((c) => c.name));
+  const columns = entry.columns.map((c) => {
+    const expr = manifestColumnExpr(c.name, quoter);
+    return {
+      name: renames.get(c.name) ?? c.name,
+      type: c.type,
+      role: c.type === 'time' ? 'time' : undefined,
+      descriptions: c.descriptions,
+      constraints: c.constraints,
+      enum_values: c.enum_values,
+      tests: c.tests,
+      ...(expr ? { expr } : {}),
+    };
+  });
+
+  const pkColumns = entry.columns.filter((c) => c.pk).map((c) => renames.get(c.name) ?? c.name);
+  const grain = pkColumns.length > 0 ? pkColumns : columns.map((c) => c.name);
 
   // Table-level dbt config from manifest shards is surfaced on the source for search / tools.
   const source: SemanticLayerSource = {
     name,
-    table: entry.table,
+    table: manifestTableRef(name, entry.table, quoter),
     descriptions: entry.descriptions,
     grain,
     columns,
-    joins: (entry.joins ?? []).map((j) => ({ to: j.to, on: j.on, relationship: j.relationship })),
+    joins: (entry.joins ?? [])
+      .filter((j) => !joinsOnDottedColumn(j, name))
+      .map((j) => ({
+        to: j.to,
+        on: j.on,
+        relationship: j.relationship,
+        ...(j.unmatched_row_share === undefined ? {} : { unmatched_row_share: j.unmatched_row_share }),
+      })),
     measures: [],
     ...(entry.tags?.dbt?.length ? { tags: entry.tags } : {}),
     ...(entry.freshness?.dbt ? { freshness: entry.freshness } : {}),
     ...(entry.usage ? { usage: entry.usage } : {}),
   };
-  toResolvedWire(source);
+  if (columns.length > 0) {
+    toResolvedWire(source);
+  }
   return source;
 }
 
@@ -1305,19 +1386,17 @@ const SQL_KEYWORDS = new Set([
   'boolean',
 ]);
 
-function extractColumnReferences(expr: string): string[] {
-  const cleaned = expr.replace(/'[^']*'/g, '').replace(/\b\d+(\.\d+)?\b/g, '');
-  const tokens = cleaned.match(/\b[a-zA-Z_]\w*\b/g) ?? [];
-  return [...new Set(tokens.filter((t) => !SQL_KEYWORDS.has(t.toLowerCase())))];
-}
-
 function manifestEntryMatchesRef(source: SemanticLayerSource, ref: string): boolean {
   if (source.name.toLowerCase() === ref.toLowerCase()) {
     return true;
   }
-  const table = source.table?.toLowerCase();
-  const lowered = ref.toLowerCase();
-  return !!table && (table === lowered || table.endsWith(`.${lowered}`));
+  return !!source.table && tableMatchesRef(source.table, ref);
+}
+
+/** Compares table paths without their quotes and case. `ref` may leave out the leading parts. */
+function tableMatchesRef(table: string, ref: string): boolean {
+  const [path, wanted] = [table, ref].map((value) => value.replace(/["`[\]]/g, '').toLowerCase());
+  return path === wanted || path.endsWith(`.${wanted}`);
 }
 
 function normalizeSqlExpressionForIdentifierScan(expr: string): string {
@@ -1329,6 +1408,43 @@ function normalizeSqlExpressionForIdentifierScan(expr: string): string {
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\[([^\]]+)\]/g, '$1')
     .replace(/::\s*[A-Za-z_][\w$]*(?:\s*\([^)]*\))?/g, ' ');
+}
+
+// Stands for a dotted column that an expression may use.
+const KNOWN_DOTTED_COLUMN = 'dotted$column';
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function quotedSpellings(name: string): string[] {
+  const text = escapeRegExp(name);
+  return [`"${text}"`, `\`${text}\``, `\\[${text}\\]`];
+}
+
+/** Matches a column in any of the given spellings, unless it is part of a longer name or path. */
+function columnPattern(...spellings: string[]): RegExp {
+  return new RegExp(
+    `(?<![\\p{L}\\p{N}_$"\`])(?:${spellings.join('|')})(?![\\p{L}\\p{N}_$"\`]|\\s*\\.)`,
+    'giu',
+  );
+}
+
+/**
+ * Matches a dotted physical column, given as quoted in the manifest, in the spellings that its warehouse reads as
+ * that column: the whole name in quotes, a path of names on BigQuery, and either on ClickHouse.
+ */
+function dottedColumnPattern(expr: string, connectionType: string | undefined): RegExp {
+  const name = expr.slice(1, -1);
+  const path = name
+    .split(/`?\.`?/)
+    .map((part) => `(?:${[escapeRegExp(part), ...quotedSpellings(part)].join('|')})`)
+    .join('\\s*\\.\\s*');
+  const driver = driverForConnectionType(connectionType);
+  return columnPattern(
+    ...(driver === 'bigquery' ? [] : quotedSpellings(name)),
+    ...(driver === 'bigquery' || driver === 'clickhouse' ? [path] : []),
+  );
 }
 
 function extractSqlIdentifierRefs(expr: string): Array<{ qualifier?: string; name: string }> {
@@ -1383,7 +1499,7 @@ function missingLocalExpressionRefs(input: {
       continue;
     }
     const name = ref.name.toLowerCase();
-    if (!input.validColumns.has(name) && !input.validMeasures.has(name)) {
+    if (name !== KNOWN_DOTTED_COLUMN && !input.validColumns.has(name) && !input.validMeasures.has(name)) {
       missing.add(ref.name);
     }
   }
@@ -1403,7 +1519,7 @@ function parseJoinColumns(
   sourceName: string,
   targetName: string,
 ): { localColumn: string; targetColumn: string } | null {
-  const sides = on.split('=');
+  const sides = joinConditionColumns(on).split('=');
   if (sides.length !== 2) {
     return null;
   }
@@ -1590,9 +1706,8 @@ export function composeOverlay(base: SemanticLayerSource, overlay: Record<string
       normalizedOverlay.default_time_dimension as SemanticLayerSource['default_time_dimension'];
   }
 
-  // Union + dedupe joins, apply suppressions
-  const disabled = new Set(((normalizedOverlay.disable_joins as string[] | undefined) ?? []).map(normalizeWs));
-  const manifestJoins = result.joins.filter((j) => !disabled.has(normalizeWs(j.on)));
+  // Union + dedupe joins. `disable_joins` is applied per connection by applyDisabledJoins.
+  const manifestJoins = result.joins;
   const overlayJoins = (normalizedOverlay.joins as SemanticLayerSource['joins'] | undefined) ?? [];
   const existingKeys = new Set(manifestJoins.map((j) => `${j.to}::${normalizeWs(j.on)}`));
   const newJoins = overlayJoins.filter((j) => !existingKeys.has(`${j.to}::${normalizeWs(j.on)}`));
@@ -1603,7 +1718,9 @@ export function composeOverlay(base: SemanticLayerSource, overlay: Record<string
     const issues = overlayParse.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ');
     throw new ComposeContractError(`overlay for '${base.name}' violates the authoring schema: ${issues}`);
   }
-  toResolvedWire(result);
+  if (base.columns.length > 0 || result.columns.length > 0) {
+    toResolvedWire(result);
+  }
   return result;
 }
 
@@ -1617,7 +1734,7 @@ function parseJoinOn(
   targetName: string,
 ): { fromColumn: string; toColumn: string } | null {
   // Match: table.column = table.column (with optional whitespace)
-  const match = on.match(/^(\w+)\.(\w+)\s*=\s*(\w+)\.(\w+)$/);
+  const match = joinConditionColumns(on).match(/^(\w+)\.(\w+)\s*=\s*(\w+)\.(\w+)$/);
   if (!match) {
     return null;
   }

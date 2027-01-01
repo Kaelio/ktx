@@ -2,11 +2,15 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { queryDeadlineExceededError } from '../../../src/context/connections/query-deadline.js';
 import { getSqlDialectForDriver } from '../../../src/context/connections/dialects.js';
+import { KtxQueryError } from '../../../src/errors.js';
 import type { KtxEnrichedColumn, KtxEnrichedSchema, KtxEnrichedTable } from '../../../src/context/scan/enrichment-types.js';
 import { snapshotToKtxEnrichedSchema } from '../../../src/context/scan/local-enrichment.js';
 import { loadKtxRelationshipBenchmarkFixture, maskKtxRelationshipBenchmarkSnapshot } from '../../../src/context/scan/relationship-benchmarks.js';
+import { generateKtxRelationshipDiscoveryCandidates } from '../../../src/context/scan/relationship-candidates.js';
 import { createKtxRelationshipProfileCache, profileKtxRelationshipSchema } from '../../../src/context/scan/relationship-profiling.js';
+import { validateKtxRelationshipDiscoveryCandidates } from '../../../src/context/scan/relationship-validation.js';
 import type { KtxQueryResult, KtxReadOnlyQueryInput, KtxScanContext } from '../../../src/context/scan/types.js';
 
 class InMemorySqliteExecutor {
@@ -97,6 +101,50 @@ describe('relationship profiling', () => {
   afterEach(() => {
     executor?.close();
     executor = null;
+  });
+
+  it('profiles BigQuery binary keys in bytes and validates the native foreign key', async () => {
+    executor = new InMemorySqliteExecutor();
+    executor.db.function('byte_length', (value: Buffer) => value.length);
+    executor.db.function('to_hex', (value: Buffer) => value.toString('hex'));
+    executor.db.exec(`
+      CREATE TABLE accounts (id BLOB, previous_keys TEXT);
+      CREATE TABLE users (account_id BLOB);
+      INSERT INTO accounts VALUES (X'ff000000000000000000000000000001', '[]');
+      INSERT INTO users SELECT id FROM accounts;
+    `);
+    const columnType = { nativeType: 'BYTES(16)', normalizedType: 'VARBINARY', dimensionType: 'string' } as const;
+    const testSchema = schema([
+      table('accounts', [
+        column('accounts', 'id', { ...columnType, primaryKey: true }),
+        column('accounts', 'previous_keys', { nativeType: 'ARRAY<BYTES(16)>', normalizedType: 'ARRAY<BYTES(16)>', dimensionType: 'string' }),
+      ]),
+      table('users', [column('users', 'account_id', columnType)]),
+    ]);
+    const input = {
+      connectionId: 'warehouse', dialect: getSqlDialectForDriver('bigquery'), executor, ctx: { runId: 'binary-keys' },
+    };
+    const profiles = await profileKtxRelationshipSchema({ ...input, driver: 'bigquery', schema: testSchema });
+
+    expect(profiles.warnings).toEqual([]);
+    expect(profiles.columns['accounts.previous_keys']).toBeUndefined();
+    expect(profiles.columns['accounts.id']).toMatchObject({
+      distinctCount: 1, minTextLength: 16, maxTextLength: 16, sampleValues: ['ff000000000000000000000000000001'],
+    });
+    const candidates = generateKtxRelationshipDiscoveryCandidates(testSchema, { profiles });
+    const coverageQueries = vi.spyOn(executor, 'executeReadOnly');
+    const validated = await validateKtxRelationshipDiscoveryCandidates({
+      ...input, candidates, profiles, tableCount: testSchema.tables.length,
+    });
+    expect(validated).toContainEqual(expect.objectContaining({
+      from: expect.objectContaining({ columns: ['account_id'] }),
+      to: expect.objectContaining({ columns: ['id'] }),
+      status: 'accepted',
+      validation: expect.objectContaining({ overlap: 1, sourceCoverage: 1 }),
+    }));
+    const sql = coverageQueries.mock.calls[0]?.[0].sql;
+    expect(sql).toContain('SELECT DISTINCT `account_id` AS value');
+    expect(sql).toContain('SELECT `id` AS value');
   });
 
   it('keeps profiling on the batched table path', async () => {
@@ -343,6 +391,83 @@ describe('relationship profiling', () => {
     } finally {
       scaleExecutor.close();
     }
+  });
+
+  it('profiles every column of a table that is too wide for one statement', async () => {
+    executor = new InMemorySqliteExecutor();
+    const names = Array.from({ length: 620 }, (_, index) => `c${index}`);
+    executor.db.exec(`CREATE TABLE wide (${names.map((name) => `${name} INTEGER`).join(', ')})`);
+    executor.db.exec(`INSERT INTO wide (c0, c619) VALUES (1, 7), (2, 7), (3, 8)`);
+
+    const result = await profileKtxRelationshipSchema({
+      connectionId: 'warehouse',
+      driver: 'sqlite',
+      dialect: getSqlDialectForDriver('sqlite'),
+      schema: schema([table('wide', names.map((name) => column('wide', name)))]),
+      executor,
+      ctx: { runId: 'profile-wide' },
+    });
+
+    expect(result.warnings).toEqual([]);
+    expect(result.tables).toEqual([{ table: { catalog: null, db: null, name: 'wide' }, rowCount: 3 }]);
+    expect(Object.keys(result.columns)).toHaveLength(620);
+    expect(result.columns['wide.c619']).toMatchObject({ rowCount: 3, distinctCount: 2, sampleValues: ['7', '8'] });
+  });
+
+  it.each([
+    { refused: true, warnings: [] },
+    { refused: false, warnings: ['profile_failed:v.broken:malformed JSON'] },
+  ])('leaves out only the column that cannot be read (refused: $refused)', async ({ refused, warnings }) => {
+    executor = new InMemorySqliteExecutor();
+    executor.db.exec(`
+      CREATE TABLE t (id INTEGER, name TEXT);
+      INSERT INTO t VALUES (1, 'a'), (2, 'b');
+      CREATE VIEW v AS SELECT id, json_extract(name, '$.x') AS broken, name FROM t;
+    `);
+    const db = executor;
+
+    const result = await profileKtxRelationshipSchema({
+      connectionId: 'warehouse',
+      driver: 'sqlite',
+      dialect: getSqlDialectForDriver('sqlite'),
+      schema: schema([table('v', [column('v', 'id'), column('v', 'broken'), column('v', 'name')])]),
+      executor: {
+        async executeReadOnly(input, ctx) {
+          try {
+            return await db.executeReadOnly(input, ctx);
+          } catch (error) {
+            throw refused ? new KtxQueryError((error as Error).message) : error;
+          }
+        },
+      },
+      ctx: { runId: 'profile-broken-column' },
+    });
+
+    expect(result.tables[0]).toMatchObject({
+      rowCount: 2,
+      skippedColumns: [{ column: 'broken', error: 'malformed JSON', refused }],
+    });
+    expect(result.tables[0]?.error).toBeUndefined();
+    expect(Object.keys(result.columns)).toEqual(['v.id', 'v.name']);
+    expect(result.warnings).toEqual(warnings);
+  });
+
+  it('does not split the columns when the statement ran out of time', async () => {
+    const executeReadOnly = vi.fn(async () => {
+      throw queryDeadlineExceededError(30_000);
+    });
+
+    const result = await profileKtxRelationshipSchema({
+      connectionId: 'warehouse',
+      driver: 'sqlite',
+      dialect: getSqlDialectForDriver('sqlite'),
+      schema: schemaWithTables(['accounts']),
+      executor: { executeReadOnly },
+      ctx: { runId: 'profile-deadline' },
+    });
+
+    expect(executeReadOnly).toHaveBeenCalledTimes(1);
+    expect(result.tables[0]?.error).toBe('query exceeded 30s');
   });
 
   it('profiles tables concurrently up to profileConcurrency', async () => {

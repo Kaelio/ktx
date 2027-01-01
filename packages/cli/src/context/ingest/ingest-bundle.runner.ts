@@ -9,7 +9,13 @@ import type { KtxRuntimeToolSet } from '../../context/llm/runtime-port.js';
 import type { KtxModelRole } from '../../llm/types.js';
 import type { CaptureSession, MemoryAction } from '../../context/memory/types.js';
 import type { SemanticLayerService } from '../../context/sl/semantic-layer.service.js';
-import { isSlYamlPath, slSourceFilePath, slSourceNameForFile, sourceNameFromPath } from '../../context/sl/source-files.js';
+import {
+  isSlYamlPath,
+  resolveSlSourceFile,
+  slSourceFilePath,
+  slSourceNameForFile,
+  sourceNameFromPath,
+} from '../../context/sl/source-files.js';
 import type { SemanticLayerSource } from '../../context/sl/types.js';
 import type { SlValidationDeps } from '../../context/sl/tools/sl-warehouse-validation.js';
 import { createTouchedSlSources, type TouchedSlSource } from '../../context/tools/touched-sl-sources.js';
@@ -53,6 +59,7 @@ import type {
   IngestSessionWorktree,
   PageTriageRunResult,
 } from './ports.js';
+import { findPendingEvictions } from './pending-evictions.js';
 import { buildSyncId, rawSourcesDirForSync } from './raw-sources-paths.js';
 import {
   buildStageIndexFromReportBody,
@@ -216,7 +223,7 @@ type ProvenanceRowOrigin =
       resolution: NonNullable<StageIndex['artifactResolutions']>[number];
     }
   | {
-      source: 'raw_snapshot_fallback';
+      source: 'raw_snapshot_fallback' | 'eviction';
       rawPath: string;
     };
 
@@ -757,6 +764,7 @@ export class IngestBundleRunner {
     stageIndex: StageIndex;
     reconcileActions: MemoryAction[];
     finalizationActions: MemoryAction[];
+    evictedRawPaths: string[];
   }): ProvenancePlan {
     const rows: IngestProvenanceInsert[] = [];
     const diagnostics: ProvenanceRowDiagnostic[] = [];
@@ -773,6 +781,10 @@ export class IngestBundleRunner {
       producedPaths.add(row.rawPath);
     };
     const pushActionProvenance = (rawPath: string, action: MemoryAction, origin: ProvenanceRowOrigin): void => {
+      if (action.type === 'removed' && !input.currentHashes.has(rawPath)) {
+        // Removing what a deleted file left behind is not a new artifact of that file.
+        return;
+      }
       const hash = input.currentHashes.get(rawPath) ?? '';
       pushRow(
         {
@@ -863,6 +875,23 @@ export class IngestBundleRunner {
           actionType: 'skipped',
         },
         { source: 'raw_snapshot_fallback', rawPath },
+      );
+    }
+    for (const rawPath of input.evictedRawPaths) {
+      pushRow(
+        {
+          connectionId: input.job.connectionId,
+          sourceKey: input.job.sourceKey,
+          syncId: input.syncId,
+          rawPath,
+          rawContentHash: '',
+          artifactKind: null,
+          artifactKey: null,
+          targetConnectionId: null,
+          artifactContentHash: null,
+          actionType: 'evicted',
+        },
+        { source: 'eviction', rawPath },
       );
     }
 
@@ -2256,15 +2285,22 @@ export class IngestBundleRunner {
       const rcStageDiffTool = {
         stage_diff: createRuntimeToolDescriptorFromAiTool('stage_diff', createStageDiffTool({ stageIndex })),
       };
+      const findPending = (laterActions: MemoryAction[]) =>
+        findPendingEvictions({
+          provenance: this.deps.provenance,
+          wikiService: rcScopedWiki,
+          semanticLayerService: rcScopedSl,
+          connectionId: job.connectionId,
+          sourceKey: job.sourceKey,
+          deletedRawPaths: eviction?.deletedRawPaths ?? [],
+          currentRawPaths: allStagedPaths,
+          stageIndex,
+          laterActions,
+        });
       const rcEvictionListTool = {
         eviction_list: createRuntimeToolDescriptorFromAiTool(
           'eviction_list',
-          createEvictionListTool({
-            provenance: this.deps.provenance,
-            connectionId: job.connectionId,
-            sourceKey: job.sourceKey,
-            deletedRawPaths: eviction?.deletedRawPaths ?? [],
-          }),
+          createEvictionListTool({ findPending: () => findPending(reconcileActions) }),
         ),
       };
       const rcEmitConflictResolutionTool = {
@@ -2709,10 +2745,13 @@ export class IngestBundleRunner {
         await runTrace.event('debug', 'finalization', 'finalization_skipped', { sourceKey: job.sourceKey });
       }
 
-      const repairConnectionIds = [
+      // Wiki pages are shared by all connections, so a reference is stale only
+      // when no connection has its target, including ones this run doesn't touch.
+      const wikiRefConnectionIds = [
         ...new Set([
           ...slConnectionIds,
           ...finalizationTouchedSources.map((source) => source.connectionId),
+          ...(await this.deps.semanticLayerService.forWorktree(sessionWorktree.workdir).listConnectionIds()),
         ]),
       ].sort();
       const preWikiSlRefRepairSha = await sessionWorktree.git.revParseHead();
@@ -2737,13 +2776,13 @@ export class IngestBundleRunner {
         runTrace,
         'wiki_sl_ref_repair',
         'wiki_sl_refs_repair',
-        { connectionIds: repairConnectionIds },
+        { connectionIds: wikiRefConnectionIds },
         () =>
           repairWikiSlRefs({
             wikiService: this.deps.wikiService.forWorktree(sessionWorktree.workdir),
             semanticLayerService: this.deps.semanticLayerService.forWorktree(sessionWorktree.workdir),
             configService: sessionWorktree.config,
-            connectionIds: repairConnectionIds,
+            connectionIds: wikiRefConnectionIds,
             deferGlobalPageKeys: wikiPageKeysForFinalPrune,
           }),
       );
@@ -2826,9 +2865,13 @@ export class IngestBundleRunner {
       emitStageProgress('final_gates', 89, 'Running final artifact gates');
       let finalGatePrunedReferences: FinalGatePrunedReference[] = [];
       let finalGateDroppedSources: FinalGateDroppedSource[] = [];
-      const runFinalArtifactGates = async (touchedSources = finalTouchedSlSources) =>
-        validateFinalIngestArtifacts({
-          connectionIds: repairConnectionIds,
+      const finalGateKeptSources = new Map<string, FinalGateDroppedSource>();
+      const ingestChangedPaths = new Set(
+        (await sessionWorktree.git.diffNameStatus(baseSha, 'HEAD')).map((entry) => entry.path),
+      );
+      const runFinalArtifactGates = async (touchedSources = finalTouchedSlSources) => {
+        const gate = await validateFinalIngestArtifacts({
+          connectionIds: wikiRefConnectionIds,
           changedWikiPageKeys: finalChangedWikiPageKeys,
           touchedSlSources: touchedSources,
           wikiService: this.deps.wikiService.forWorktree(sessionWorktree.workdir),
@@ -2853,6 +2896,21 @@ export class IngestBundleRunner {
               tableRef,
             ),
         });
+        // The prune deletes the sources it finds here, so an invalid one this ingest did not change stays out.
+        const findings: typeof gate.findings = [];
+        for (const finding of gate.findings) {
+          if (finding.kind === 'invalid_source') {
+            const file = await resolveSlSourceFile(sessionWorktree.config, finding.connectionId, finding.sourceName);
+            if (file && !ingestChangedPaths.has(file.path)) {
+              const { connectionId, sourceName, errors } = finding;
+              finalGateKeptSources.set(file.path, { connectionId, sourceName, reason: errors.join('; ') });
+              continue;
+            }
+          }
+          findings.push(finding);
+        }
+        return { ok: findings.length === 0, findings };
+      };
 
       const firstGate = await traceTimed(
         runTrace,
@@ -2945,6 +3003,7 @@ export class IngestBundleRunner {
         finalizationOutcome.provenanceExclusions = finalizationProvenance.exclusions;
         latestFinalizationOutcome = finalizationOutcome;
       }
+      const pendingEvictions = await findPending([...reconcileActions, ...finalizationActions]);
       const provenancePlan = this.buildProvenancePlan({
         job,
         syncId,
@@ -2952,6 +3011,7 @@ export class IngestBundleRunner {
         stageIndex,
         reconcileActions,
         finalizationActions: finalizationProvenance.actions,
+        evictedRawPaths: [...pendingEvictions].filter(([, rows]) => rows.length === 0).map(([rawPath]) => rawPath),
       });
       const provenanceRows = provenancePlan.rows;
       const currentRawPaths = new Set(currentHashes.keys());
@@ -3149,6 +3209,7 @@ export class IngestBundleRunner {
         finalization: finalizationOutcome,
         finalGatePrunedReferences,
         finalGateDroppedSources,
+        finalGateKeptSources: [...finalGateKeptSources.values()],
         wikiSlRefRepairs: wikiSlRefRepairResult.repairs,
         wikiSlRefRepairWarnings: wikiSlRefRepairResult.warnings,
         ...(reportMemoryFlow ? { memoryFlow: reportMemoryFlow } : {}),
@@ -3258,7 +3319,7 @@ export class IngestBundleRunner {
         diffSummary,
         workUnitCount: workUnits.length,
         failedWorkUnits,
-        artifactsWritten: provenanceRows.filter((r) => r.actionType !== 'skipped').length,
+        artifactsWritten: provenanceRows.filter((r) => r.artifactKind !== null).length,
         commitSha,
         finalGatePrunedReferences,
         finalGateDroppedSources,

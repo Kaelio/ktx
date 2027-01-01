@@ -1,6 +1,6 @@
 ---
 name: metricflow_ingest
-description: Map a MetricFlow semantic_model or metric into ktx semantic layer sources. Covers the MetricFlow to ktx primitive table, `extends:` inheritance flattening, metric-type handling (simple / derived / ratio / cumulative / conversion), `model: ref('x')` resolution, and four worked examples. Load when the turn contains `.yml`/`.yaml` files with top-level `semantic_models:` or `metrics:`.
+description: Map a MetricFlow semantic_model or metric into ktx semantic layer sources. Covers the MetricFlow to ktx primitive table, `extends:` inheritance flattening, metric-type handling (simple / derived / ratio / cumulative / conversion), `model: ref('x')` resolution, and four worked examples. Load when the turn contains `.yml`/`.yaml` files with top-level `semantic_models:` or `metrics:`, or dbt `models:` with a `semantic_model:`.
 callers: [memory_agent]
 ---
 
@@ -23,7 +23,12 @@ A MetricFlow `semantic_model` maps to an SL source; MetricFlow `measures` map to
 | `metrics: [{ type: simple, filter: <jinja> }]` | **New measure** on the same source, with the filter translated to SQL and attached via `filter:` | Translate Jinja `{{ Dimension('x__y') }}` to the column name `y`. |
 | `metrics: [{ type: derived, type_params: { expr, metrics } }]` | **Derived measure** on whichever source owns the referenced measures, with `expr:` referencing measure names | If the metric spans models, still write it once on the source owning the "primary" measure (the one the agent judges most central). Mention the cross-model chain in the description. |
 | `metrics: [{ type: ratio, type_params: { numerator, denominator } }]` | Same as derived; `expr: "numerator / NULLIF(denominator, 0)"` if no explicit expr | Safe-division by default. |
+| `filter:` on an input (`numerator: { name, filter }`, `metrics: [{ name, filter }]`) | **Extra measure** `<metric>__<numerator\|denominator\|alias>` with `expr: <input measure>` and `filter:`; the metric's `expr:` uses it | Without it, a filtered share reads 100%. The import already writes these; keep them. |
+| `filter:` on a derived or ratio metric | `filter:` on the derived measure | It applies to every input. |
+| `non_additive_dimension: { name, window_choice, window_groupings }` on a measure | **Standalone** source with SQL that keeps only the rows at the `min` or `max` (`window_choice`, `min` if omitted) of that dimension, for each combination of `window_groupings` | Never write it as a plain measure: a daily balance would be added up once for every day. The import skips it and the metrics that use it. |
+| `agg: percentile` without a `percentile` | **Do not write** it, nor the metrics that use it | dbt refuses to run it. Never guess the median. The import skips it with a warning. |
 | `metrics: [{ type: cumulative, type_params: { window, grain_to_date } }]` | **Standalone** source with a window-function SQL; reference the resulting column as a normal measure | ktx SL has no first-class cumulative primitive (spec Non-goals). |
+| `offset_window:` or `offset_to_grain:` on an input of a derived metric | **Standalone** source with SQL that puts each period and the earlier one it is compared with on the same row | Never drop the offset: `(revenue - revenue) / revenue` is always 0. |
 | `metrics: [{ type: conversion }]` | **Flag for human** - do NOT write. Emit a wiki note describing the intended semantics. | No ktx equivalent in v1. |
 | Metric not mappable | Wiki page `<metric_name>-definition.md` with the full YAML body quoted | Capture the intent even if we can't emit SL. |
 
@@ -31,6 +36,22 @@ Type map: MetricFlow `time` to ktx `time`; `categorical` to `string`; `number` t
 
 Verify each MetricFlow model source table with entity_details before producing
 the corresponding sl_write_source.
+
+## Latest dbt spec
+
+The table and the examples use dbt's legacy spec. In the latest spec (dbt 1.12 and later) a semantic model is part of its dbt model. Read it as the legacy form and apply the same rules:
+
+| Latest spec | Legacy spec |
+|---|---|
+| `models: [{ name: t, semantic_model: true }]`, or `semantic_model: { name: X }` | `semantic_models: [{ name: X, model: ref('t') }]`; the name defaults to `t`. `false` and `enabled: false` mean no semantic model. |
+| `entity: { type, name }` or `dimension: { type, name }` on a column | An item of `entities` or `dimensions` with the column as `expr`. The name defaults to the column. |
+| `derived_semantics: { entities, dimensions }` | Items of `entities` and `dimensions` with an `expr` |
+| `agg_time_dimension` on the model | `defaults.agg_time_dimension` |
+| `metrics: [{ type: simple, agg, expr }]` on the model | A measure, and a simple metric with the same name |
+| `percentile`, `percentile_type: discrete` | `agg_params: { percentile, use_discrete_percentile: true }` |
+| `non_additive_dimension: { name, window_agg, group_by }` | `non_additive_dimension: { name, window_choice, window_groupings }` |
+| `numerator`, `denominator`, `expr`, `window`, `grain_to_date` on the metric | The same keys under `type_params` |
+| `input_metrics`, `input_metric`, `base_metric`, `conversion_metric` | `type_params.metrics`, `type_params.measure`, `base_measure`, `conversion_measure` |
 
 ## Identifier Verification Protocol
 
@@ -76,7 +97,8 @@ The spec's worked example has `orders`, `orders_ext` (extends orders), and `metr
 
 The `model:` field on a semantic_model is a string like `ref('table_name')`, `source('src','table_name')`, or a literal. Resolve:
 
-- `ref('x')` → table name `x`. Verify via `sl_discover(x)`.
+- `ref('x')` or `ref('project', 'x')` → table name `x`. Verify via `sl_discover(x)`.
+- `ref('x', v=2)` or `ref('x', version=2)` → table name `x_v2`, dbt's default name for version 2 of `x`.
 - `source('s','t')` → table name `t`. Verify via `sl_discover(t)`.
 - Literal (no `ref(...)` / `source(...)`) → treat as the table name directly.
 

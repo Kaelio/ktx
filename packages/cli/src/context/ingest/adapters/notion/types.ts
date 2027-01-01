@@ -48,6 +48,8 @@ export const notionManifestSchema = z.object({
   capped: z.boolean().default(false),
   continuedFromCursor: z.boolean().default(false),
   partialSnapshot: z.boolean().default(false),
+  /** Page directories that are missing because a page could not be loaded, not because Notion no longer has them. */
+  unloadedPaths: z.array(z.string()).default([]),
   maxPagesPerRun: z.number().int(),
   maxKnowledgeCreatesPerRun: z.number().int(),
   maxKnowledgeUpdatesPerRun: z.number().int(),

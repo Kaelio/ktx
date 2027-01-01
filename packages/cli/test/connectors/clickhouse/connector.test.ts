@@ -1,3 +1,4 @@
+import { ClickHouseError } from '@clickhouse/client';
 import { describe, expect, it, vi } from 'vitest';
 import { KtxQueryError } from '../../../src/errors.js';
 import { clickHouseClientConfigFromConfig, isKtxClickHouseConnectionConfig, KtxClickHouseScanConnector, prepareClickHouseReadOnlyQuery, type KtxClickHouseClientFactory } from '../../../src/connectors/clickhouse/connector.js';
@@ -14,21 +15,25 @@ function result<T>(payload: T) {
 
 function fakeClientFactory(): KtxClickHouseClientFactory {
   const query = vi.fn(async (input: { query: string; format: string; query_params?: Record<string, unknown> }) => {
+    if (input.query.includes('total_rows AS count')) {
+      return result({
+        meta: [{ name: 'count', type: 'UInt64' }],
+        data: [[2]],
+        rows: 1,
+      });
+    }
     if (input.query.includes('FROM system.tables')) {
       return result([
-        { database: 'analytics', name: 'event_summary', engine: 'View', comment: '' },
-        { database: 'analytics', name: 'events', engine: 'MergeTree', comment: 'Event stream' },
+        { database: 'analytics', name: 'event_summary', engine: 'View', comment: '', total_rows: null },
+        { database: 'analytics', name: 'events', engine: 'MergeTree', comment: 'Event stream', total_rows: '2' },
       ]);
     }
     if (input.query.includes('FROM system.columns')) {
       return result([
-        { table: 'events', name: 'id', type: 'UInt64', comment: 'PK', is_in_primary_key: 1 },
-        { table: 'events', name: 'event_name', type: 'LowCardinality(String)', comment: '', is_in_primary_key: 0 },
-        { table: 'event_summary', name: 'event_name', type: 'String', comment: '', is_in_primary_key: 0 },
+        { table: 'events', name: 'id', type: 'UInt64', comment: 'Sorting key' },
+        { table: 'events', name: 'event_name', type: 'LowCardinality(String)', comment: '' },
+        { table: 'event_summary', name: 'event_name', type: 'String', comment: '' },
       ]);
-    }
-    if (input.query.includes('FROM system.parts') && input.query.includes('GROUP BY')) {
-      return result([{ table: 'events', row_count: '2' }]);
     }
     if (input.query.includes('SELECT `id`, `event_name` FROM `analytics`.`events` LIMIT 1')) {
       return result({
@@ -61,13 +66,6 @@ function fakeClientFactory(): KtxClickHouseClientFactory {
         rows: 2,
       });
     }
-    if (input.query.includes('sum(rows) AS count')) {
-      return result({
-        meta: [{ name: 'count', type: 'UInt64' }],
-        data: [[2]],
-        rows: 1,
-      });
-    }
     if (input.query.includes('FROM system.databases')) {
       return result([{ name: 'analytics' }, { name: 'warehouse' }]);
     }
@@ -97,8 +95,8 @@ function multiDatabaseClickHouseClientFactory(): KtxClickHouseClientFactory {
     if (input.query.includes('FROM system.tables')) {
       expect(input.query_params).toEqual({ databases: ['analytics', 'mart'] });
       return result([
-        { database: 'analytics', name: 'events', engine: 'MergeTree', comment: 'Event stream' },
-        { database: 'mart', name: 'order_events', engine: 'MergeTree', comment: '' },
+        { database: 'analytics', name: 'events', engine: 'MergeTree', comment: 'Event stream', total_rows: '2' },
+        { database: 'mart', name: 'order_events', engine: 'MergeTree', comment: '', total_rows: '5' },
       ]);
     }
     if (input.query.includes('FROM system.columns')) {
@@ -110,7 +108,6 @@ function multiDatabaseClickHouseClientFactory(): KtxClickHouseClientFactory {
           name: 'id',
           type: 'UInt64',
           comment: '',
-          is_in_primary_key: 1,
         },
         {
           database: 'mart',
@@ -118,15 +115,7 @@ function multiDatabaseClickHouseClientFactory(): KtxClickHouseClientFactory {
           name: 'id',
           type: 'UInt64',
           comment: '',
-          is_in_primary_key: 1,
         },
-      ]);
-    }
-    if (input.query.includes('FROM system.parts') && input.query.includes('GROUP BY')) {
-      expect(input.query_params).toEqual({ databases: ['analytics', 'mart'] });
-      return result([
-        { database: 'analytics', table: 'events', row_count: '2' },
-        { database: 'mart', table: 'order_events', row_count: '5' },
       ]);
     }
     throw new Error(`Unexpected SQL: ${input.query}`);
@@ -233,8 +222,8 @@ describe('KtxClickHouseScanConnector', () => {
       normalizedType: 'UInt64',
       dimensionType: 'number',
       nullable: false,
-      primaryKey: true,
-      comment: 'PK',
+      primaryKey: false,
+      comment: 'Sorting key',
     });
     expect(snapshot.tables.find((table) => table.name === 'events')?.foreignKeys).toEqual([]);
   });
@@ -274,7 +263,7 @@ describe('KtxClickHouseScanConnector', () => {
         query: vi.fn(async (input: { query: string; format: string; query_params?: Record<string, unknown> }) => {
           queries.push({ query: input.query, query_params: input.query_params });
           if (input.query.includes('FROM system.tables')) {
-            return result([{ database: 'analytics', name: 'events', engine: 'MergeTree', comment: '' }]);
+            return result([{ database: 'analytics', name: 'events', engine: 'MergeTree', comment: '', total_rows: '2' }]);
           }
           if (input.query.includes('FROM system.columns')) {
             return result([
@@ -284,12 +273,8 @@ describe('KtxClickHouseScanConnector', () => {
                 name: 'id',
                 type: 'UInt64',
                 comment: '',
-                is_in_primary_key: 1,
               },
             ]);
-          }
-          if (input.query.includes('FROM system.parts')) {
-            return result([{ database: 'analytics', table: 'events', row_count: '2' }]);
           }
           throw new Error(`Unexpected SQL: ${input.query}`);
         }),
@@ -423,6 +408,59 @@ describe('KtxClickHouseScanConnector', () => {
     expect(capturedConfig?.request_timeout).toBe(10_000);
   });
 
+  it('tells a query the server rejected from a lost connection', async () => {
+    const failWith = (error: Error) =>
+      new KtxClickHouseScanConnector({
+        connectionId: 'warehouse',
+        connection: { driver: 'clickhouse', host: 'ch.example.test', username: 'reader' },
+        clientFactory: {
+          createClient: () => ({
+            query: async () => {
+              throw error;
+            },
+            close: async () => undefined,
+          }),
+        },
+      }).executeReadOnly({ connectionId: 'warehouse', sql: 'select 1' }, { runId: 'scan-run-1' });
+
+    const rejected = new ClickHouseError({
+      message: 'There is no supertype for types UInt64, Int64',
+      code: '386',
+      type: 'NO_COMMON_TYPE',
+    });
+    await expect(failWith(rejected)).rejects.toThrow(new KtxQueryError(rejected.message));
+    await expect(failWith(rejected)).rejects.toBeInstanceOf(KtxQueryError);
+    await expect(failWith(new Error('socket hang up'))).rejects.not.toBeInstanceOf(KtxQueryError);
+  });
+
+  it('explains how to fix a user whose readonly = 1 refuses query settings', async () => {
+    const connectorFailingWith = (message: string) =>
+      new KtxClickHouseScanConnector({
+        connectionId: 'warehouse',
+        connection: { driver: 'clickhouse', host: 'ch.example.test', username: 'reader' },
+        clientFactory: {
+          createClient: () => ({
+            query: async () => {
+              throw new Error(message);
+            },
+            close: async () => undefined,
+          }),
+        },
+      });
+
+    const refused = connectorFailingWith("Cannot modify 'max_execution_time' setting in readonly mode. ");
+    await expect(refused.testConnection()).resolves.toMatchObject({
+      success: false,
+      error: expect.stringContaining('Set readonly = 2 for this user'),
+    });
+    await expect(refused.listSchemas()).rejects.toBeInstanceOf(KtxQueryError);
+
+    const readonlyItself = "Cannot modify 'readonly' setting in readonly mode. ";
+    await expect(connectorFailingWith(readonlyItself).testConnection()).resolves.toMatchObject({
+      error: readonlyItself,
+    });
+  });
+
   it('adapts native ClickHouse snapshots to live-database introspection for local ingest', async () => {
     const introspection = createClickHouseLiveDatabaseIntrospection({
       connections: {
@@ -455,8 +493,8 @@ describe('KtxClickHouseScanConnector', () => {
           normalizedType: 'UInt64',
           dimensionType: 'number',
           nullable: false,
-          primaryKey: true,
-          comment: 'PK',
+          primaryKey: false,
+          comment: 'Sorting key',
         },
         {
           name: 'event_name',

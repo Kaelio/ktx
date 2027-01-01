@@ -194,6 +194,7 @@ describe('parseMetricFlowStagedDir', () => {
         '  - {name: a, model: "ref(\'orders\')", measures: [{name: c, agg: count, expr: id}]}',
         "  - {name: b, model: \"source('raw','orders_raw')\", measures: [{name: c, agg: count, expr: id}]}",
         '  - {name: c, model: plain_table, measures: [{name: c, agg: count, expr: id}]}',
+        "  - {name: d, model: \"ref('platform', 'orders', v=2)\", measures: [{name: c, agg: count, expr: id}]}",
         '',
       ].join('\n'),
     );
@@ -202,5 +203,6 @@ describe('parseMetricFlowStagedDir', () => {
     expect(byName.get('a')?.modelRef).toBe('orders');
     expect(byName.get('b')?.modelRef).toBe('orders_raw');
     expect(byName.get('c')?.modelRef).toBe('plain_table');
+    expect(byName.get('d')?.modelRef).toBe('orders_v2');
   });
 });

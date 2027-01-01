@@ -240,6 +240,25 @@ describe('relationship graph resolver', () => {
     expect(result.relationships[0]?.fkScore).toBeGreaterThanOrEqual(0.55);
   });
 
+  it('prefers a parent that has all keys over a higher-scored one that lacks some', () => {
+    const complete = validatedCandidate({ confidence: 0.85, score: 0.9 });
+    const lacking = validatedCandidate({
+      to: endpoint('account_archive', 'id'),
+      confidence: 0.95,
+      score: 0.96,
+      validation: { ...complete.validation, reasons: ['few_unmatched_rows', 'validation_passed'] },
+    });
+
+    const result = resolveKtxRelationshipGraph({
+      schema: schema(),
+      profiles: profiles(),
+      candidates: [lacking, complete],
+    });
+
+    const accepted = result.relationships.filter((relationship) => relationship.status === 'accepted');
+    expect(accepted.map((relationship) => relationship.to.table.name)).toEqual(['accounts']);
+  });
+
   it('accepts at most one target per source column and rejects the lower-scored conflict loser', () => {
     const winner = validatedCandidate({ confidence: 0.95, score: 0.96 });
     const loser = validatedCandidate({

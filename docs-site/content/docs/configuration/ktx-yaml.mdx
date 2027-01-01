@@ -111,7 +111,7 @@ context-source drivers share the map.
 | `sqlite` | Warehouse | `driver` | `url` or `path`, `enabled_tables` |
 | `duckdb` | Warehouse | `driver` | `url` or `path`, `enabled_tables` |
 | `sqlserver` | Warehouse | `driver` | `url`, `enabled_tables` |
-| `bigquery` | Warehouse | `driver` | `credentials_json`, `dataset_ids`, `enabled_tables`, `historicSql` |
+| `bigquery` | Warehouse | `driver`, and `project_id` or `credentials_json` | `dataset_ids`, `enabled_tables`, `historicSql` |
 | `snowflake` | Warehouse | `driver` | `schema_names`, `enabled_tables`, `historicSql` |
 | `clickhouse` | Warehouse | `driver` | `url`, `database`, `databases`, `enabled_tables` |
 | `metabase` | Context source | `driver`, `api_url` | `api_key_ref`, `mappings` |
@@ -169,15 +169,15 @@ connections:
     databases: [analytics, mart]
   bigquery-warehouse:
     driver: bigquery
-    credentials_json: file:./service-account.json
+    project_id: my-gcp-project
     location: US
     dataset_ids: [analytics, mart]
 ```
 
 A BigQuery `dataset_ids` / `dataset_id` entry may be written `project.dataset`
 to introspect a dataset hosted in another project (for example
-`bigquery-public-data.austin_311`); jobs still bill to the `project_id` in
-`credentials_json`. A bare `dataset` keeps using your own project. See
+`bigquery-public-data.austin_311`); jobs still bill to the connection's own
+project. A bare `dataset` keeps using that project. See
 [Primary sources → BigQuery](/docs/integrations/primary-sources#cross-project-datasets).
 
 For Postgres, MySQL, SQL Server, and Snowflake connections, set
@@ -250,7 +250,7 @@ With `semantic-layer-only`:
 The policy governs agent-facing query authorship, not data access: **ktx**'s
 own scan, ingest, and semantic-layer-generated SQL still run, and context
 tools such as `entity_details` and `dictionary_search` still expose schema
-metadata and sampled values.
+metadata and column values.
 
 ### Metabase
 
@@ -455,12 +455,12 @@ llm:
     anthropic:
       api_key: env:ANTHROPIC_API_KEY
   models:
-    default: claude-sonnet-4-6
-    triage: claude-haiku-4-5
-    candidateExtraction: claude-sonnet-4-6
-    curator: claude-opus-4-7
-    reconcile: claude-opus-4-7
-    repair: claude-haiku-4-5
+    default: claude-sonnet-5-6
+    triage: claude-haiku-5-5
+    candidateExtraction: claude-sonnet-5-6
+    curator: claude-opus-5-6
+    reconcile: claude-opus-5-6
+    repair: claude-haiku-5-5
   promptCaching:
     enabled: true
     systemTtl: 1h
@@ -478,7 +478,7 @@ llm:
 | `provider.anthropic.base_url` | `string` | - | Override the Anthropic API base URL (proxy, self-hosted gateway). |
 | `provider.gateway.api_key` / `base_url` | `string` | - | Credentials for an AI Gateway provider. Required when `backend: gateway`. |
 | `provider.vertex.project` | `string` | - | Google Cloud project ID hosting the Vertex AI endpoint. |
-| `provider.vertex.location` | `string` | - | Vertex AI region (for example `us-east5`). Required when the `vertex` block is present. |
+| `provider.vertex.location` | `string` | - | Vertex AI location where the model is available. Use a multi-region (`us` or `eu`) or `global`. A single region such as `europe-west1` only serves Claude Sonnet 4.6 and older models. Required when the `vertex` block is present. |
 
 Use `codex` when local Codex authentication should power **ktx** LLM work:
 
@@ -487,12 +487,12 @@ llm:
   provider:
     backend: codex
   models:
-    default: gpt-5.5
-    triage: gpt-5.5
-    candidateExtraction: gpt-5.5
-    curator: gpt-5.5
-    reconcile: gpt-5.5
-    repair: gpt-5.5
+    default: gpt-6.2-sol
+    triage: gpt-6.2-sol
+    candidateExtraction: gpt-6.2-sol
+    curator: gpt-6.2-sol
+    reconcile: gpt-6.2-sol
+    repair: gpt-6.2-sol
 ```
 
 ### Model roles
@@ -572,8 +572,12 @@ connector that **ktx** ships locally:
 
 ### Embeddings
 
-The `embeddings` block can also appear inside `scan.enrichment`; that override
-wins when present.
+The `embeddings` block belongs under `ingest`. **ktx** uses that one model for
+both ingest and scan enrichment, so the column vectors written during a scan
+share the vector space the search query is embedded in. A
+`scan.enrichment.embeddings` block from an older `ktx.yaml` still loads but is
+ignored (`ktx status` and `ktx doctor` flag it as an unknown field); move its
+value to `ingest.embeddings`.
 
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
@@ -644,7 +648,7 @@ scan:
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
 | `enrichment.mode` | `none` \| `deterministic` \| `llm` | `none` | How columns and tables get described. `deterministic` uses local heuristics; `llm` calls the configured provider. |
-| `enrichment.embeddings` | embedding block | - | Optional override for enrichment-time vectorization. Falls back to `ingest.embeddings`. |
+| `enrichment.embeddings` | embedding block | - | Deprecated and ignored; set `ingest.embeddings` instead. An existing value still loads but is not used. |
 
 ### Relationships
 
@@ -665,7 +669,14 @@ the manifest.
 | `relationships.profileConcurrency` | `int > 0` | `4` | Parallel relationship-profile queries against the database. For pooled connectors, effective database concurrency is also bounded by the connection's `maxConnections`. |
 | `relationships.validationConcurrency` | `int > 0` | `4` | Parallel relationship validation queries against the database. |
 | `relationships.validationBudget` | `all` \| `int ≥ 0` | runtime default | Cap on validation queries per scan. `all` means unlimited. |
-| `relationships.detectionBudgetMs` | `int > 0` | `600000` | Wall-clock budget (ms) for the whole relationship-detection stage, checked at table-profile, candidate-validation, and composite-probe boundaries. On exhaustion the stage stops scheduling new work and writes the joins found so far, marked partial; descriptions and embeddings are already durable. Sits above the per-query deadline. Raise it to trigger a fresher, fuller run. |
+| `relationships.detectionBudgetMs` | `int > 0` | `600000` | Wall-clock budget (ms) for the whole relationship-detection stage, checked at table-profile, candidate-validation, composite-probe, and value-listing boundaries. On exhaustion the stage stops scheduling new work and writes the joins found so far, marked partial; descriptions and embeddings are already durable. Sits above the per-query deadline. Raise it to trigger a fresher, fuller run. |
+
+The scan also lists the values that `dictionary_search` looks up. For each text
+column with up to 200 distinct values, it reads the whole table and saves every
+value under `raw-sources/<connection>/live-database/` in the project directory.
+Columns with values longer than 200 characters, or with names such as `*_id`,
+`*_date`, `email`, `phone*`, or `*address`, are left out. The list is as fresh
+as the last scan.
 
 ## `agent`
 

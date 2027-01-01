@@ -188,6 +188,8 @@ const makeDeps = () => {
   };
   const semanticLayerService = {
     forWorktree: vi.fn(),
+    readSourceFile: vi.fn().mockResolvedValue({ content: 'name: source', path: 'source.yaml' }),
+    listConnectionIds: vi.fn().mockResolvedValue([]),
     listFilesForConnection: vi
       .fn()
       .mockImplementation((connectionId: string) =>
@@ -199,6 +201,7 @@ const makeDeps = () => {
         Promise.resolve({
           sources: connectionId === 'warehouse-2' ? [{ name: 'looker__orders' }] : [],
           loadErrors: [],
+          unloadedSources: [],
         }),
       ),
   };
@@ -1674,7 +1677,7 @@ describe('IngestBundleRunner — Stages 1 → 7', () => {
       frontmatter: { sl_refs: ['looker__b2b__sales_pipeline.arr'] },
     });
     deps.semanticLayerService.loadAllSources.mockImplementation((connectionId: string) =>
-      Promise.resolve({ sources: [{ name: `${connectionId}_source` }], loadErrors: [] }),
+      Promise.resolve({ sources: [{ name: `${connectionId}_source` }], loadErrors: [], unloadedSources: [] }),
     );
     deps.agentRunner.runLoop.mockImplementation(async (params: any) => {
       if (params.telemetryTags.operationName === 'ingest-bundle-wu') {
@@ -1802,6 +1805,7 @@ describe('IngestBundleRunner — Stages 1 → 7', () => {
             ? [{ name: `${connectionId}_source` }, { name: 'orders' }]
             : [{ name: `${connectionId}_source` }],
         loadErrors: [],
+        unloadedSources: [],
       }),
     );
     const git = {
@@ -2174,6 +2178,7 @@ describe('IngestBundleRunner — Stages 1 → 7', () => {
       Promise.resolve({
         sources: connectionId === 'postgres-warehouse' ? [{ name: 'stg_accounts' }] : [],
         loadErrors: [],
+        unloadedSources: [],
       }),
     );
 
@@ -2205,6 +2210,7 @@ describe('IngestBundleRunner — Stages 1 → 7', () => {
     deps.semanticLayerService.loadAllSources.mockResolvedValue({
       sources: [{ name: 'orders', table: 'sales.orders' }],
       loadErrors: [],
+      unloadedSources: [],
     });
     const runner = buildRunner(deps);
 

@@ -1,3 +1,4 @@
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -99,6 +100,7 @@ class TestFanOut:
             {
                 "measures": ["sum(orders.amount)"],
                 "dimensions": ["regions.name"],
+                "include_empty": False,
             },
             ecommerce_sources,
         )
@@ -174,8 +176,7 @@ class TestChasmTrap:
         # Should have pre-aggregation CTEs
         assert "orders_agg" in sql
         assert "tickets_agg" in sql
-        assert "FULL JOIN" in sql.upper() or "full join" in sql.lower()
-        assert "COALESCE" in sql.upper() or "coalesce" in sql.lower()
+        assert "UNION ALL" in sql
 
 
 class TestDerivedExpression:
@@ -830,6 +831,69 @@ class TestOrderBySupported:
         assert "DESC" in sql.upper()
         assert_valid_sql(sql)
 
+    @pytest.mark.parametrize(
+        ("dialect", "ascending", "descending"),
+        [
+            ("postgres", "total_amount NULLS LAST", "DESC NULLS LAST"),
+            ("snowflake", "total_amount", "DESC NULLS LAST"),
+            ("bigquery", "total_amount NULLS LAST", "DESC"),
+            ("mysql", "CASE WHEN {expr} IS NULL THEN 1 ELSE 0 END, {expr}", "DESC"),
+            ("sqlite", "total_amount NULLS LAST", "DESC"),
+            ("tsql", "CASE WHEN {expr} IS NULL THEN 1 ELSE 0 END, {expr}", "DESC"),
+            ("duckdb", "total_amount", "DESC"),
+            ("clickhouse", "total_amount", "DESC"),
+            ("athena", "total_amount", "DESC"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("measures", "dimension", "expr"),
+        [
+            (["orders.total_amount"], "orders.status", "SUM(orders.amount)"),
+            (
+                ["orders.total_amount", "count(customers.id)"],
+                "customers.segment",
+                "merged_facts.total_amount",
+            ),
+        ],
+        ids=["one_fact", "two_facts"],
+    )
+    def test_order_by_measure_puts_groups_without_data_last(
+        self, measures, dimension, expr, dialect, ascending, descending
+    ):
+        engine = SemanticEngine(SOURCES_DIR, dialect=dialect)
+        for direction, expected in (
+            ("asc", ascending.format(expr=expr)),
+            ("desc", f"total_amount {descending}"),
+        ):
+            sql = engine.query(
+                {
+                    "measures": measures,
+                    "dimensions": [dimension],
+                    "order_by": [
+                        {"field": "orders.total_amount", "direction": direction},
+                        dimension,
+                    ],
+                }
+            ).sql
+            order_by = " ".join(sql.split("ORDER BY")[-1].split())
+            assert order_by.startswith(f"{expected}, {dimension.split('.')[1]}")
+
+    @pytest.mark.parametrize("dialect", ["mysql", "tsql"])
+    @pytest.mark.parametrize("measures", [[], ["orders.total_amount"]])
+    def test_ascending_dimension_is_ordered_by_its_alias(self, measures, dialect):
+        """MySQL rejects a CASE on a month, and SQL Server rejects it with DISTINCT."""
+        engine = SemanticEngine(SOURCES_DIR, dialect=dialect)
+        sql = engine.query(
+            {
+                "measures": measures,
+                "dimensions": [{"field": "orders.created_at", "granularity": "month"}],
+                "order_by": ["orders.created_at"],
+            }
+        ).sql
+        order_by = " ".join(sql.split("ORDER BY")[-1].split())
+        assert order_by.startswith("created_at_month")
+        assert "CASE" not in order_by
+
     def test_default_order_by_when_not_specified(self):
         engine = SemanticEngine(SOURCES_DIR, dialect="postgres")
         result = engine.query(
@@ -962,8 +1026,8 @@ class TestWhereFilterInLocalityCTE:
         assert sql.count("Enterprise") >= 2
 
 
-class TestThreeCteFullJoinCoalesce:
-    def test_three_cte_join_uses_coalesce(self):
+class TestThreeFactMerge:
+    def test_three_facts_merge_pairwise(self):
         sources = {
             "hub": SourceDefinition(
                 name="hub",
@@ -1027,24 +1091,7 @@ class TestThreeCteFullJoinCoalesce:
                 "dimensions": ["hub.segment"],
             }
         )
-        sql_upper = result.sql.upper()
-        assert "COALESCE(" in result.sql
-        assert sql_upper.count("FULL JOIN") == 2
-
-    def test_two_cte_join_no_coalesce_needed(self):
-        engine = SemanticEngine(SOURCES_DIR, dialect="postgres")
-        result = engine.query(
-            {
-                "measures": ["sum(orders.amount)", "avg(churn_risk.score)"],
-                "dimensions": ["customers.segment"],
-            }
-        )
-        sql = result.sql
-        lines = [
-            line.strip() for line in sql.split("\n") if "FULL JOIN" in line.upper()
-        ]
-        for line in lines:
-            assert "COALESCE" not in line
+        assert result.sql.count("UNION ALL") == 2
 
 
 # ── From test_bug_fixes.py ───────────────────────────────────────────
@@ -1445,7 +1492,7 @@ class TestIncludeEmpty:
         assert "LEFT JOIN" in result.sql.upper()
         assert_valid_sql(result.sql)
 
-    def test_include_empty_false_uses_inner_join(self):
+    def test_include_empty_false_reads_only_measured_groups(self):
         from conftest import make_engine
 
         sources = {
@@ -1484,9 +1531,7 @@ class TestIncludeEmpty:
                 "include_empty": False,
             }
         )
-        sql_upper = result.sql.upper()
-        assert "LEFT JOIN" not in sql_upper
-        assert "JOIN" in sql_upper
+        assert "all_groups" not in result.sql
         assert_valid_sql(result.sql)
 
     def test_include_empty_true_different_from_false(self):
@@ -1578,7 +1623,7 @@ class TestIncludeEmpty:
         )
         assert plan.include_empty is True
 
-    def test_include_empty_locality_uses_full_join(self):
+    def test_include_empty_locality_keeps_one_sided_groups(self):
         from conftest import make_engine
 
         chasm = {
@@ -1633,10 +1678,10 @@ class TestIncludeEmpty:
                 "include_empty": True,
             }
         )
-        assert "FULL JOIN" in result.sql.upper()
+        assert "ktx_sides = 2" not in result.sql
         assert_valid_sql(result.sql)
 
-    def test_include_empty_false_locality_uses_inner_join_between_ctes(self):
+    def test_include_empty_false_locality_requires_both_facts(self):
         from conftest import make_engine
 
         chasm = {
@@ -1691,102 +1736,11 @@ class TestIncludeEmpty:
                 "include_empty": False,
             }
         )
-        sql_upper = result.sql.upper()
-        assert "FULL JOIN" not in sql_upper
+        assert "ktx_sides = 2" in result.sql
         assert_valid_sql(result.sql)
 
 
 class TestFilterPushDown:
-    def test_where_filter_only_pushed_to_relevant_cte(self):
-        from conftest import make_engine
-
-        chasm = {
-            "customers": {
-                "name": "customers",
-                "table": "public.customers",
-                "grain": ["id"],
-                "columns": [
-                    {"name": "id", "type": "number"},
-                    {"name": "segment", "type": "string"},
-                ],
-            },
-            "orders": {
-                "name": "orders",
-                "table": "public.orders",
-                "grain": ["id"],
-                "columns": [
-                    {"name": "id", "type": "number"},
-                    {"name": "customer_id", "type": "number"},
-                    {"name": "amount", "type": "number"},
-                ],
-                "joins": [
-                    {
-                        "to": "customers",
-                        "on": "customer_id = customers.id",
-                        "relationship": "many_to_one",
-                    }
-                ],
-            },
-            "tickets": {
-                "name": "tickets",
-                "table": "public.tickets",
-                "grain": ["id"],
-                "columns": [
-                    {"name": "id", "type": "number"},
-                    {"name": "customer_id", "type": "number"},
-                ],
-                "joins": [
-                    {
-                        "to": "customers",
-                        "on": "customer_id = customers.id",
-                        "relationship": "many_to_one",
-                    }
-                ],
-            },
-        }
-        engine = make_engine(chasm)
-        result = engine.query(
-            {
-                "measures": ["sum(orders.amount)", "count(tickets.id)"],
-                "dimensions": ["customers.segment"],
-                "filters": ["orders.amount > 100"],
-            }
-        )
-        sql = result.sql
-        assert_valid_sql(sql)
-
-        tickets_start = sql.find("tickets_agg AS (")
-        assert tickets_start >= 0
-        depth = 0
-        tickets_body_start = tickets_start + len("tickets_agg AS (")
-        tickets_end = tickets_body_start
-        for i, c in enumerate(sql[tickets_body_start:], tickets_body_start):
-            if c == "(":
-                depth += 1
-            elif c == ")":
-                if depth == 0:
-                    tickets_end = i
-                    break
-                depth -= 1
-        tickets_body = sql[tickets_body_start:tickets_end]
-        assert "orders.amount" not in tickets_body
-
-        orders_start = sql.find("orders_agg AS (")
-        assert orders_start >= 0
-        depth = 0
-        orders_body_start = orders_start + len("orders_agg AS (")
-        orders_end = orders_body_start
-        for i, c in enumerate(sql[orders_body_start:], orders_body_start):
-            if c == "(":
-                depth += 1
-            elif c == ")":
-                if depth == 0:
-                    orders_end = i
-                    break
-                depth -= 1
-        orders_body = sql[orders_body_start:orders_end]
-        assert "orders.amount > 100" in orders_body
-
     def test_filter_on_shared_dimension_pushed_to_all_ctes(self):
         from conftest import make_engine
 
@@ -1990,8 +1944,110 @@ class TestMedianPercentile:
         assert_valid_sql(result.sql)
 
 
+ORDERS_WITH_MEDIANS = {
+    "name": "orders",
+    "table": "orders",
+    "grain": ["id"],
+    "columns": [
+        {"name": "id", "type": "number"},
+        {"name": "customer_id", "type": "number"},
+        {"name": "amount", "type": "number"},
+        {"name": "status", "type": "string"},
+    ],
+    "joins": [
+        {
+            "to": "customers",
+            "on": "customer_id = customers.id",
+            "relationship": "many_to_one",
+        }
+    ],
+    "measures": [
+        {"name": "median", "expr": "median(amount)"},
+        {"name": "p95", "expr": "percentile(amount, 0.95)"},
+        {"name": "paid", "expr": "median(amount)", "filter": "status = 'paid'"},
+        {"name": "paid_p95", "expr": "p95 * 2", "filter": "status = 'paid'"},
+    ],
+}
+CUSTOMERS_WITH_MEDIANS = {
+    "name": "customers",
+    "table": "customers",
+    "grain": ["id"],
+    "columns": [
+        {"name": "id", "type": "number"},
+        {"name": "region", "type": "string"},
+        {"name": "age", "type": "number"},
+    ],
+    "measures": [{"name": "median_age", "expr": "median(age)"}],
+}
+
+
+class TestPercentilesByDialect:
+    """These databases can't group by PERCENTILE_CONT WITHIN GROUP."""
+
+    FUNCTIONS = {
+        "bigquery": "APPROX_QUANTILES({value}, 1000)[OFFSET({permille})]",
+        "tsql": "APPROX_PERCENTILE_CONT({p}) WITHIN GROUP (ORDER BY {value})",
+        "sqlite": "PERCENTILE_CONT({value}, {p})",
+        "athena": "APPROX_PERCENTILE({value}, {p})",
+        "clickhouse": "quantile({p})({value})",
+    }
+
+    @pytest.fixture
+    def compile_sql(self, make_engine_factory):
+        sources = {"orders": ORDERS_WITH_MEDIANS, "customers": CUSTOMERS_WITH_MEDIANS}
+
+        def _compile(dialect, **query):
+            engine = make_engine_factory(sources, dialect=dialect)
+            return " ".join(engine.query(query).sql.split())
+
+        return _compile
+
+    @pytest.mark.parametrize("dialect", FUNCTIONS)
+    @pytest.mark.parametrize(
+        "measure,value,p,permille",
+        [
+            ("median", "orders.amount", "0.5", 500),
+            ("p95", "orders.amount", "0.95", 950),
+            ("paid", "CASE WHEN {paid} THEN orders.amount END", "0.5", 500),
+            ("paid_p95", "CASE WHEN {paid} THEN orders.amount END", "0.95", 950),
+        ],
+    )
+    def test_uses_the_function_of_the_database(
+        self, compile_sql, dialect, measure, value, p, permille
+    ):
+        sql = compile_sql(
+            dialect, measures=[f"orders.{measure}"], dimensions=["orders.status"]
+        )
+        value = value.format(paid="orders.status = 'paid'")
+        function = self.FUNCTIONS[dialect].format(value=value, p=p, permille=permille)
+        assert function in sql
+
+    @pytest.mark.parametrize("dialect", FUNCTIONS)
+    def test_group_without_rows_has_no_median(self, compile_sql, dialect):
+        sql = compile_sql(
+            dialect,
+            measures=["orders.median", "customers.median_age"],
+            dimensions=["customers.region"],
+        )
+        assert "NULL AS median_age" in sql
+        assert "NULL[" not in sql
+
+    @pytest.mark.parametrize("p", ["0.9995", "1.5", "-0.5", "9 / 10"])
+    def test_bigquery_rejects_a_percentile_it_would_round(self, compile_sql, p):
+        with pytest.raises(ValueError, match="at most 3 decimal places"):
+            compile_sql("bigquery", measures=[f"percentile(orders.amount, {p})"])
+
+    @pytest.mark.parametrize(
+        "measure",
+        ["orders.median", "orders.p95", "orders.paid", "median(orders.amount)"],
+    )
+    def test_mysql_has_no_percentiles(self, compile_sql, measure):
+        with pytest.raises(ValueError, match="not supported on mysql"):
+            compile_sql("mysql", measures=[measure])
+
+
 class TestSqlSourceWithClause:
-    """BUG 3: SQL sources with inner WITH clauses should not produce nested WITH."""
+    """T-SQL can't read a WITH clause inside a CTE, so its CTEs move to the top."""
 
     def test_sql_source_with_inner_with_clause(self):
         """SQL source containing WITH base AS (...) SELECT ... should not produce nested WITH."""
@@ -2008,7 +2064,7 @@ class TestSqlSourceWithClause:
                 ],
             },
         }
-        engine = make_engine(sources)
+        engine = make_engine(sources, dialect="tsql")
         result = engine.query(
             {
                 "measures": ["sum(enriched_orders.amount)"],
@@ -2016,7 +2072,7 @@ class TestSqlSourceWithClause:
             }
         )
         sql = result.sql
-        assert_valid_sql(sql)
+        sqlglot.parse_one(sql, read="tsql")
         # Should NOT have nested WITH (WITH ... WITH ...)
         # The inner WITH should be promoted/flattened
         upper_sql = sql.upper()
@@ -2072,7 +2128,7 @@ class TestSqlSourceWithClause:
                 ],
             },
         }
-        engine = make_engine(sources)
+        engine = make_engine(sources, dialect="tsql")
         result = engine.query(
             {
                 "measures": ["sum(analysis.amount)"],
@@ -2080,7 +2136,7 @@ class TestSqlSourceWithClause:
             }
         )
         sql = result.sql
-        assert_valid_sql(sql)
+        sqlglot.parse_one(sql, read="tsql")
         assert "analysis__q" in sql
         assert "analysis__filtered" in sql
         # Unaliased CTE refs should get AS old_name so column qualifiers work
@@ -2089,6 +2145,17 @@ class TestSqlSourceWithClause:
             "analysis__filtered AS filtered" in sql
             or 'analysis__filtered AS "filtered"' in sql
         )
+
+
+EVENTS = {
+    "name": "events",
+    "table": "events",
+    "grain": ["id"],
+    "columns": [
+        {"name": "id", "type": "number"},
+        {"name": "ts", "type": "time", "role": "time"},
+    ],
+}
 
 
 class TestSqliteTimeGranularity:
@@ -2129,6 +2196,41 @@ class TestSqliteTimeGranularity:
         assert expected_fragment in sql, f"Expected '{expected_fragment}' in:\n{sql}"
         assert "DATE_TRUNC" not in sql
 
+    @pytest.mark.parametrize(
+        "granularity,expected",
+        [
+            ("week", [("2025-12-29", 1), ("2026-01-05", 3)]),
+            (
+                "hour",
+                [
+                    ("2026-01-04 23:00:00", 1),
+                    ("2026-01-05 09:00:00", 1),
+                    ("2026-01-05 13:00:00", 1),
+                    ("2026-01-06 08:00:00", 1),
+                ],
+            ),
+        ],
+    )
+    def test_granularity_results(self, make_engine_factory, granularity, expected):
+        result = make_engine_factory({"events": EVENTS}, dialect="sqlite").query(
+            {
+                "measures": ["count(events.id)"],
+                "dimensions": [{"field": "events.ts", "granularity": granularity}],
+            }
+        )
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE events (id, ts)")
+        db.executemany(
+            "INSERT INTO events VALUES (?, ?)",
+            [
+                (1, "2026-01-04 23:59:59"),  # Sunday
+                (2, "2026-01-05 09:10:00"),  # Monday
+                (3, "2026-01-05 13:45:00"),
+                (4, "2026-01-06 08:00:00"),
+            ],
+        )
+        assert sorted(db.execute(result.sql).fetchall()) == expected
+
     def test_postgres_unchanged(self, ecommerce_sources):
         """Postgres still generates DATE_TRUNC as before."""
         gen = SqlGenerator(dialect="postgres")
@@ -2143,6 +2245,44 @@ class TestSqliteTimeGranularity:
         )
         sql = gen.generate(plan, ecommerce_sources)
         assert "DATE_TRUNC" in sql
+
+
+@pytest.mark.parametrize(
+    "granularity,expected",
+    [
+        ("hour", "DATE_FORMAT(events.ts, '%Y-%m-%d %H:00:00')"),
+        ("day", "DATE(DATE_FORMAT(events.ts, '%Y-%m-%d'))"),
+    ],
+)
+def test_mysql_granularity_keeps_the_hour(make_engine_factory, granularity, expected):
+    result = make_engine_factory({"events": EVENTS}, dialect="mysql").query(
+        {
+            "measures": ["count(events.id)"],
+            "dimensions": [{"field": "events.ts", "granularity": granularity}],
+        }
+    )
+    assert f"SELECT {expected} AS ts_{granularity}" in " ".join(result.sql.split())
+
+
+@pytest.mark.parametrize(
+    "dialect,expected",
+    [
+        ("bigquery", "DATE_TRUNC(events.ts, WEEK(MONDAY))"),
+        ("tsql", "DATETRUNC(ISO_WEEK, events.ts)"),
+        (
+            "snowflake",
+            "DATEADD(DAY, 1 - DAYOFWEEKISO(events.ts), DATE_TRUNC('DAY', events.ts))",
+        ),
+    ],
+)
+def test_week_starts_on_monday(make_engine_factory, dialect, expected):
+    result = make_engine_factory({"events": EVENTS}, dialect=dialect).query(
+        {
+            "measures": ["count(events.id)"],
+            "dimensions": [{"field": "events.ts", "granularity": "week"}],
+        }
+    )
+    assert f"{expected} AS ts_week" in " ".join(result.sql.split())
 
 
 class TestTranspileWithNativeCtes:

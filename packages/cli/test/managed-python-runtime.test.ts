@@ -116,12 +116,12 @@ describe('managedPythonRuntimeLayout', () => {
       assetDir: '/repo/packages/cli/assets/python',
     });
 
-    expect(layout.runtimeRoot).toBe('/Users/alex/.ktx/runtime');
-    expect(layout.versionDir).toBe('/Users/alex/.ktx/runtime/0.2.0');
-    expect(layout.venvDir).toBe('/Users/alex/.ktx/runtime/0.2.0/.venv');
-    expect(layout.pythonPath).toBe('/Users/alex/.ktx/runtime/0.2.0/.venv/bin/python');
-    expect(layout.daemonPath).toBe('/Users/alex/.ktx/runtime/0.2.0/.venv/bin/ktx-daemon');
-    expect(layout.assetManifestPath).toBe('/repo/packages/cli/assets/python/manifest.json');
+    expect(layout.runtimeRoot).toBe(join('/Users/alex', '.ktx', 'runtime'));
+    expect(layout.versionDir).toBe(join('/Users/alex', '.ktx', 'runtime', '0.2.0'));
+    expect(layout.venvDir).toBe(join('/Users/alex', '.ktx', 'runtime', '0.2.0', '.venv'));
+    expect(layout.pythonPath).toBe(join('/Users/alex', '.ktx', 'runtime', '0.2.0', '.venv', 'bin', 'python'));
+    expect(layout.daemonPath).toBe(join('/Users/alex', '.ktx', 'runtime', '0.2.0', '.venv', 'bin', 'ktx-daemon'));
+    expect(layout.assetManifestPath).toBe(join('/repo/packages/cli/assets/python', 'manifest.json'));
   });
 
   it('uses ~/.ktx/runtime on Linux too', () => {
@@ -133,8 +133,8 @@ describe('managedPythonRuntimeLayout', () => {
       assetDir: '/repo/packages/cli/assets/python',
     });
 
-    expect(layout.runtimeRoot).toBe('/home/alex/.ktx/runtime');
-    expect(layout.versionDir).toBe('/home/alex/.ktx/runtime/0.2.0');
+    expect(layout.runtimeRoot).toBe(join('/home/alex', '.ktx', 'runtime'));
+    expect(layout.versionDir).toBe(join('/home/alex', '.ktx', 'runtime', '0.2.0'));
   });
 
   it('uses Scripts/*.exe layout on Windows under ~/.ktx/runtime', () => {
@@ -146,9 +146,9 @@ describe('managedPythonRuntimeLayout', () => {
       assetDir: 'C:\\repo\\packages\\cli\\assets\\python',
     });
 
-    expect(layout.runtimeRoot).toBe('C:\\Users\\Alex/.ktx/runtime');
-    expect(layout.pythonPath).toBe('C:\\Users\\Alex/.ktx/runtime/0.2.0/.venv/Scripts/python.exe');
-    expect(layout.daemonPath).toBe('C:\\Users\\Alex/.ktx/runtime/0.2.0/.venv/Scripts/ktx-daemon.exe');
+    expect(layout.runtimeRoot).toBe(join('C:\\Users\\Alex', '.ktx', 'runtime'));
+    expect(layout.pythonPath).toBe(join('C:\\Users\\Alex', '.ktx', 'runtime', '0.2.0', '.venv', 'Scripts', 'python.exe'));
+    expect(layout.daemonPath).toBe(join('C:\\Users\\Alex', '.ktx', 'runtime', '0.2.0', '.venv', 'Scripts', 'ktx-daemon.exe'));
   });
 
   it('honors KTX_RUNTIME_ROOT before the default ~/.ktx/runtime', () => {
@@ -161,7 +161,7 @@ describe('managedPythonRuntimeLayout', () => {
     });
 
     expect(layout.runtimeRoot).toBe('/tmp/ktx-runtime');
-    expect(layout.versionDir).toBe('/tmp/ktx-runtime/0.2.0');
+    expect(layout.versionDir).toBe(join('/tmp/ktx-runtime', '0.2.0'));
   });
 });
 
@@ -177,10 +177,10 @@ describe('managedPythonDaemonLayout', () => {
     });
 
     expect(layout.projectDir).toBe('/work/orbit-analytics');
-    expect(layout.daemonStateDir).toBe('/work/orbit-analytics/.ktx/runtime');
-    expect(layout.daemonStatePath).toBe('/work/orbit-analytics/.ktx/runtime/daemon.json');
-    expect(layout.daemonStdoutPath).toBe('/work/orbit-analytics/.ktx/runtime/daemon.stdout.log');
-    expect(layout.daemonStderrPath).toBe('/work/orbit-analytics/.ktx/runtime/daemon.stderr.log');
+    expect(layout.daemonStateDir).toBe(join('/work/orbit-analytics', '.ktx', 'runtime'));
+    expect(layout.daemonStatePath).toBe(join('/work/orbit-analytics', '.ktx', 'runtime', 'daemon.json'));
+    expect(layout.daemonStdoutPath).toBe(join('/work/orbit-analytics', '.ktx', 'runtime', 'daemon.stdout.log'));
+    expect(layout.daemonStderrPath).toBe(join('/work/orbit-analytics', '.ktx', 'runtime', 'daemon.stderr.log'));
   });
 
   it('keeps install paths under the global runtime root regardless of projectDir', () => {
@@ -193,9 +193,9 @@ describe('managedPythonDaemonLayout', () => {
       assetDir: '/repo/packages/cli/assets/python',
     });
 
-    expect(layout.runtimeRoot).toBe('/Users/alex/.ktx/runtime');
-    expect(layout.versionDir).toBe('/Users/alex/.ktx/runtime/0.2.0');
-    expect(layout.pythonPath).toBe('/Users/alex/.ktx/runtime/0.2.0/.venv/bin/python');
+    expect(layout.runtimeRoot).toBe(join('/Users/alex', '.ktx', 'runtime'));
+    expect(layout.versionDir).toBe(join('/Users/alex', '.ktx', 'runtime', '0.2.0'));
+    expect(layout.pythonPath).toBe(join('/Users/alex', '.ktx', 'runtime', '0.2.0', '.venv', 'bin', 'python'));
   });
 });
 
@@ -429,6 +429,37 @@ describe('installManagedPythonRuntime', () => {
     await expect(readFile(survivingRuntimeFile, 'utf8')).resolves.toContain('stale');
   });
 
+  it('installs once when several calls need the runtime at the same time', async () => {
+    const { assetDir } = await writeAsset(tempDir);
+    const uvPath = await placeFakeUv(join(tempDir, 'runtime'));
+    let venvs = 0;
+    const exec: ManagedPythonRuntimeExec = vi.fn(async (command, args) => {
+      if (args[0] === 'venv') {
+        venvs += 1;
+      }
+      if (args[0] === 'pip') {
+        const python = args[3] as string;
+        await mkdir(dirname(python), { recursive: true });
+        await writeFile(python, '');
+        await writeFile(join(dirname(python), process.platform === 'win32' ? 'ktx-daemon.exe' : 'ktx-daemon'), '');
+      }
+      return { stdout: command === uvPath && args[0] === '--version' ? 'uv 0.9.5\n' : '', stderr: '' };
+    });
+    const install = () =>
+      installManagedPythonRuntime({
+        cliVersion: '0.2.0',
+        runtimeRoot: join(tempDir, 'runtime'),
+        assetDir,
+        features: ['core'],
+        exec,
+      });
+
+    const results = await Promise.all([install(), install(), install()]);
+
+    expect(venvs).toBe(1);
+    expect(results.map((result) => result.status).sort()).toEqual(['installed', 'ready', 'ready']);
+  });
+
   it('reuses an existing compatible runtime when force is false', async () => {
     const { assetDir } = await writeAsset(tempDir, { label: 'core-wheel' });
     const uvPath = await placeFakeUv(join(tempDir, 'runtime'));
@@ -444,7 +475,7 @@ describe('installManagedPythonRuntime', () => {
       features: ['core'],
       exec,
     });
-    await mkdir(join(first.layout.venvDir, 'bin'), { recursive: true });
+    await mkdir(dirname(first.layout.pythonPath), { recursive: true });
     await writeFile(first.layout.pythonPath, '#!/usr/bin/env python\n');
     await writeFile(first.layout.daemonPath, '#!/usr/bin/env python\n');
 
@@ -612,7 +643,7 @@ describe('readManagedPythonRuntimeStatus', () => {
       features: ['core'],
       exec,
     });
-    await mkdir(join(install.layout.venvDir, 'bin'), { recursive: true });
+    await mkdir(dirname(install.layout.pythonPath), { recursive: true });
     await writeFile(install.layout.pythonPath, '#!/usr/bin/env python\n');
     await writeFile(install.layout.daemonPath, '#!/usr/bin/env python\n');
 

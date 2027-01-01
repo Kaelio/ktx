@@ -18,6 +18,37 @@ Set `llm.provider.backend` to one of these values:
   SDK. **ktx** strips provider-routing environment variables from child processes.
 - `codex`: Use your local Codex authentication through the Codex SDK.
 
+New direct Anthropic projects use `claude-sonnet-5-6` for the default and
+`candidateExtraction` roles, `claude-haiku-5-5` for `triage` and `repair`, and
+`claude-opus-5-6` for `curator` and `reconcile`. Opus 5.6 requires 30-day data
+retention. If your organization has zero data retention, use `claude-opus-5-5`
+for those two roles. Changing the API key preserves your saved model IDs.
+
+## Vertex AI
+
+Choose **Vertex AI** in `ktx setup` and enter a Claude model ID enabled in
+Model Garden for your project and location. Use the `us` (default) or `eu`
+multi-region, or `global`. A single region such as `europe-west1` only serves
+Claude Sonnet 4.6 and older models. The same location applies to all model roles.
+On a new project, the Vertex preset uses `claude-sonnet-5-6`, `claude-haiku-5-5`,
+and `claude-opus-5-5`. If a check fails, setup shows the project, location, model,
+and the error returned by Google.
+
+For an existing project with Google Cloud credentials and
+`GOOGLE_CLOUD_PROJECT` set, this example configures Opus 4.6 in Belgium.
+
+```bash
+ktx setup --no-input --llm-backend vertex \
+  --vertex-project env:GOOGLE_CLOUD_PROJECT --vertex-location europe-west1 \
+  --vertex-model claude-opus-4-6
+```
+
+Setup tests the selected model and saves its ID as `llm.models.default`.
+You can later assign another enabled model to an individual role in
+`ktx.yaml`. For structured extraction with Opus 5.5, your Google Cloud
+organization policy must allow the `structured_outputs` feature.
+[Google Cloud's structured output setup](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/structured-outputs#control-access)
+
 ## Claude Code
 
 Use aliases or full Claude model IDs in `llm.models`:
@@ -58,12 +89,12 @@ llm:
   provider:
     backend: codex
   models:
-    default: gpt-5.5
-    triage: gpt-5.5
-    candidateExtraction: gpt-5.5
-    curator: gpt-5.5
-    reconcile: gpt-5.5
-    repair: gpt-5.5
+    default: gpt-6.2-sol
+    triage: gpt-6.2-sol
+    candidateExtraction: gpt-6.2-sol
+    curator: gpt-6.2-sol
+    reconcile: gpt-6.2-sol
+    repair: gpt-6.2-sol
 ```
 
 Configure it non-interactively:

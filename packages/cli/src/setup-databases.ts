@@ -54,12 +54,10 @@ import { isDemoConnection } from './telemetry/demo-detect.js';
 import { emitTelemetryEvent } from './telemetry/index.js';
 import {
   createKtxSetupPromptAdapter,
-  createKtxSetupUiAdapter,
   type KtxSetupPromptOption,
 } from './setup-prompts.js';
 
 const HISTORIC_SQL_WORK_UNIT_MAX_CONCURRENCY = 6;
-const KTX_DEMO_START_URL = 'https://www.kaelio.com/start';
 const execFileAsync = promisify(execFileCallback);
 
 export type KtxSetupDatabaseDriver =
@@ -856,22 +854,38 @@ async function buildConnectionConfig(input: {
     });
   }
   if (driver === 'bigquery') {
-    const credentialsPath = await promptText(
-      prompts,
-      'Path to service account JSON file',
-      displayFileReference(stringConfigField(input.existingConnection, 'credentials_json')),
-    );
-    if (credentialsPath === undefined) return 'back';
+    const authChoice = await prompts.select({
+      message: 'How should ktx sign in to BigQuery?',
+      options: [
+        { value: 'adc', label: 'Application Default Credentials (gcloud login or attached service account)' },
+        { value: 'key', label: 'Service account JSON file' },
+        { value: 'back', label: 'Back' },
+      ],
+    });
+    if (authChoice === 'back') return 'back';
+    const usesAdc = authChoice === 'adc';
+    const auth = usesAdc
+      ? await promptText(
+          prompts,
+          'Google Cloud project ID\nQueries run in and bill to this project.',
+          stringConfigField(input.existingConnection, 'project_id'),
+        )
+      : await promptText(
+          prompts,
+          'Path to service account JSON file',
+          displayFileReference(stringConfigField(input.existingConnection, 'credentials_json')),
+        );
+    if (auth === undefined) return 'back';
     const location = await promptText(
       prompts,
       'BigQuery location\nPress Enter for US, or enter a location like EU.',
       stringConfigField(input.existingConnection, 'location') ?? 'US',
     );
     if (location === undefined) return 'back';
-    if (!credentialsPath) return null;
+    if (!auth) return null;
     return {
       driver: 'bigquery',
-      credentials_json: normalizeFileReference(credentialsPath),
+      ...(usesAdc ? { project_id: auth } : { credentials_json: normalizeFileReference(auth) }),
       ...(location ? { location } : {}),
       ...scriptedScopeConfigForDriver('bigquery', args.databaseSchemas),
     };
@@ -895,25 +909,32 @@ async function buildConnectionConfig(input: {
       stringConfigField(input.existingConnection, 'database'),
     );
     if (database === undefined) return 'back';
-    const username = await promptText(
-      prompts,
-      'Snowflake username',
-      stringConfigField(input.existingConnection, 'username'),
-    );
-    if (username === undefined) return 'back';
     const authChoice = await prompts.select({
       message: 'Snowflake authentication method',
       options: [
         { value: 'password', label: 'Password' },
         { value: 'rsa', label: 'Key-pair (RSA / JWT)' },
+        { value: 'oauth', label: 'OAuth token' },
+        { value: 'pat', label: 'Programmatic access token' },
+        { value: 'externalbrowser', label: 'Browser SSO' },
         { value: 'back', label: 'Back' },
       ],
     });
     if (authChoice === 'back') return 'back';
-    const authMethod: 'password' | 'rsa' = authChoice === 'rsa' ? 'rsa' : 'password';
+    const authMethod = authChoice as 'password' | 'rsa' | 'oauth' | 'pat' | 'externalbrowser';
+    const usernameRequired = authMethod === 'password' || authMethod === 'rsa';
+    const username = await promptText(
+      prompts,
+      usernameRequired
+        ? 'Snowflake username'
+        : 'Snowflake username (optional)\nPress Enter to skip — identity is carried by the token or resolved by the IDP.',
+      stringConfigField(input.existingConnection, 'username'),
+    );
+    if (username === undefined) return 'back';
     let passwordRef: string | null = null;
     let privateKeyInput: string | undefined;
     let passphraseRef: string | null = null;
+    let tokenRef: string | null = null;
     if (authMethod === 'password') {
       const ref = await promptCredential({
         prompts,
@@ -924,7 +945,7 @@ async function buildConnectionConfig(input: {
       });
       if (ref === 'back') return 'back'; // pragma: allowlist secret
       passwordRef = ref;
-    } else {
+    } else if (authMethod === 'rsa') {
       privateKeyInput = await promptText(
         prompts,
         'Path to Snowflake private key (PEM)\nFor example ~/.ssh/snowflake_rsa_key.p8, or $ENV_VAR / env:NAME / file:/abs/path.',
@@ -940,7 +961,18 @@ async function buildConnectionConfig(input: {
       });
       if (phr === 'back') return 'back';
       passphraseRef = phr;
+    } else if (authMethod === 'oauth' || authMethod === 'pat') {
+      const ref = await promptCredential({
+        prompts,
+        message: authMethod === 'oauth' ? 'Snowflake OAuth token' : 'Snowflake programmatic access token (PAT)',
+        projectDir: args.projectDir,
+        connectionId: input.connectionId,
+        secretName: 'token', // pragma: allowlist secret
+      });
+      if (ref === 'back') return 'back';
+      tokenRef = ref;
     }
+    // externalbrowser needs no credential prompt — the SDK opens a browser for SSO/MFA.
     const role = await promptText(
       prompts,
       'Snowflake role (optional)\nPress Enter to skip.',
@@ -961,20 +993,46 @@ async function buildConnectionConfig(input: {
         ...(role ? { role } : {}),
       };
     }
-    const resolvedPrivateKey = privateKeyInput
-      ? normalizeFileReference(privateKeyInput)
-      : stringConfigField(input.existingConnection, 'privateKey');
-    if (!account || !warehouse || !database || !username || !resolvedPrivateKey) return null;
-    const resolvedPassphrase = passphraseRef ?? stringConfigField(input.existingConnection, 'passphrase');
+    if (authMethod === 'rsa') {
+      const resolvedPrivateKey = privateKeyInput
+        ? normalizeFileReference(privateKeyInput)
+        : stringConfigField(input.existingConnection, 'privateKey');
+      if (!account || !warehouse || !database || !username || !resolvedPrivateKey) return null;
+      const resolvedPassphrase = passphraseRef ?? stringConfigField(input.existingConnection, 'passphrase');
+      return {
+        driver: 'snowflake',
+        authMethod: 'rsa',
+        account,
+        warehouse,
+        database,
+        username,
+        privateKey: resolvedPrivateKey,
+        ...(resolvedPassphrase ? { passphrase: resolvedPassphrase } : {}),
+        ...(role ? { role } : {}),
+      };
+    }
+    if (authMethod === 'oauth' || authMethod === 'pat') {
+      const resolvedToken = tokenRef ?? stringConfigField(input.existingConnection, 'token');
+      if (!account || !warehouse || !database || !resolvedToken) return null;
+      return {
+        driver: 'snowflake',
+        authMethod,
+        account,
+        warehouse,
+        database,
+        ...(username ? { username } : {}),
+        token: resolvedToken,
+        ...(role ? { role } : {}),
+      };
+    }
+    if (!account || !warehouse || !database) return null;
     return {
       driver: 'snowflake',
-      authMethod: 'rsa',
+      authMethod: 'externalbrowser',
       account,
       warehouse,
       database,
-      username,
-      privateKey: resolvedPrivateKey,
-      ...(resolvedPassphrase ? { passphrase: resolvedPassphrase } : {}),
+      ...(username ? { username } : {}),
       ...(role ? { role } : {}),
     };
   }
@@ -2106,11 +2164,6 @@ async function chooseDrivers(
     return 'missing-input';
   }
   const initialValues = unique(options?.initialDrivers ?? []);
-  createKtxSetupUiAdapter().note(
-    `Get demo credentials: ${KTX_DEMO_START_URL}`,
-    '🎁 Need a warehouse to play with?',
-    io,
-  );
   const choices = await prompts.multiselect({
     message: withMultiselectNavigation('Which databases should ktx connect to?'),
     options: [...DRIVER_OPTIONS],

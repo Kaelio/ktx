@@ -39,11 +39,12 @@ test("docs pages expose a canonical Markdown copy disclosure", async () => {
   const action = await readDocsFile("components/docs-page-actions.tsx");
 
   assert.match(page, /<DocsPageActions/);
-  assert.match(page, /markdownHref=\{`\$\{page\.url\}\.md`\}/);
   assert.doesNotMatch(page, /contentId/);
   assert.doesNotMatch(page, /<DocsBody id=/);
   assert.match(action, /await fetch\(markdownHref/);
   assert.match(action, /await navigator\.clipboard\.writeText\(await response\.text\(\)\)/);
+  assert.match(action, /setCopyState\("error"\)/);
+  assert.match(action, /error: "Copy failed"/);
   assert.match(action, /Copy page as Markdown for LLMs/);
   assert.match(action, /View as Markdown/);
   assert.match(action, /Open in ChatGPT/);

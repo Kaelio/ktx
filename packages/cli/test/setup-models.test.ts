@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { initKtxProject } from '../src/context/project/project.js';
 import { parseKtxProjectConfig } from '../src/context/project/config.js';
 import { readKtxSetupState, writeKtxSetupState } from '../src/context/project/setup-config.js';
+import type { KtxLlmConfig } from '../src/llm/types.js';
+import type { KtxLlmHealthCheckResult } from '../src/llm/model-health.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   type KtxSetupModelPromptAdapter,
@@ -48,7 +50,7 @@ function makePromptAdapter(options: {
   selectValues?: string[];
   credentialChoice?: string;
   modelChoice?: string;
-  textValues?: string[];
+  textValues?: Array<string | undefined>;
   passwordValue?: string;
   passwordValues?: Array<string | undefined>;
 }): KtxSetupModelPromptAdapter {
@@ -86,7 +88,7 @@ function makePromptAdapter(options: {
   return {
     select: vi.fn(choose),
     autocomplete: vi.fn(choose),
-    text: vi.fn(async () => textValues.shift() ?? ''),
+    text: vi.fn(async () => textValues.length > 0 ? textValues.shift() : ''),
     password: vi.fn(
       async () =>
         passwordValues.length > 0 ? passwordValues.shift() : options.passwordValue ?? 'sk-ant-pasted', // pragma: allowlist secret
@@ -96,12 +98,12 @@ function makePromptAdapter(options: {
 }
 
 const anthropicPreset = {
-  default: 'claude-sonnet-4-6',
-  triage: 'claude-haiku-4-5',
-  candidateExtraction: 'claude-sonnet-4-6',
-  curator: 'claude-opus-4-7',
-  reconcile: 'claude-opus-4-7',
-  repair: 'claude-haiku-4-5',
+  default: 'claude-sonnet-5-6',
+  triage: 'claude-haiku-5-5',
+  candidateExtraction: 'claude-sonnet-5-6',
+  curator: 'claude-opus-5-6',
+  reconcile: 'claude-opus-5-6',
+  repair: 'claude-haiku-5-5',
 };
 
 const claudeCodePreset = {
@@ -114,12 +116,12 @@ const claudeCodePreset = {
 };
 
 const codexPreset = {
-  default: 'gpt-5.5',
-  triage: 'gpt-5.5',
-  candidateExtraction: 'gpt-5.5',
-  curator: 'gpt-5.5',
-  reconcile: 'gpt-5.5',
-  repair: 'gpt-5.5',
+  default: 'gpt-6.2-sol',
+  triage: 'gpt-6.2-sol',
+  candidateExtraction: 'gpt-6.2-sol',
+  curator: 'gpt-6.2-sol',
+  reconcile: 'gpt-6.2-sol',
+  repair: 'gpt-6.2-sol',
 };
 
 describe('setup Anthropic model step', () => {
@@ -244,17 +246,17 @@ describe('setup Anthropic model step', () => {
       models: codexPreset,
     });
     expect(codexAuthProbe).toHaveBeenCalledTimes(1);
-    expect(codexAuthProbe).toHaveBeenCalledWith(expect.objectContaining({ projectDir: tempDir, model: 'gpt-5.5' }));
+    expect(codexAuthProbe).toHaveBeenCalledWith(expect.objectContaining({ projectDir: tempDir, model: 'gpt-6.2-sol' }));
     expect(spinnerEvents).toEqual([
-      'start:Checking Codex LLM (gpt-5.5).',
-      'stop:LLM test passed (Codex, gpt-5.5)',
+      'start:Checking Codex LLM (gpt-6.2-sol).',
+      'stop:LLM test passed (Codex, gpt-6.2-sol)',
     ]);
     // The warning carries the clack gutter so it renders inside the setup frame.
     expect(io.stderr()).toContain('│  Codex backend isolation is limited');
     expect(io.stderr()).toContain('may still load user Codex config');
   });
 
-  it('defaults the Codex model to gpt-5.5 when none is provided non-interactively', async () => {
+  it('defaults the Codex model to gpt-6.2-sol when none is provided non-interactively', async () => {
     const io = makeIo();
     const codexAuthProbe = vi.fn(async () => ({ ok: true as const }));
     const { spinner } = makeSpinnerEvents();
@@ -277,7 +279,7 @@ describe('setup Anthropic model step', () => {
       models: codexPreset,
     });
     expect(codexAuthProbe).toHaveBeenCalledTimes(1);
-    expect(codexAuthProbe).toHaveBeenCalledWith(expect.objectContaining({ projectDir: tempDir, model: 'gpt-5.5' }));
+    expect(codexAuthProbe).toHaveBeenCalledWith(expect.objectContaining({ projectDir: tempDir, model: 'gpt-6.2-sol' }));
   });
 
   it('warns during Claude Code setup when existing prompt-caching fields will be ignored', async () => {
@@ -370,15 +372,30 @@ describe('setup Anthropic model step', () => {
     expect(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8')).not.toContain('completed_steps:');
     expect((await readKtxSetupState(tempDir)).completed_steps).toContain('llm');
     expect(spinnerEvents).toEqual([
-      'start:Checking Anthropic API LLM (claude-sonnet-4-6).',
-      'stop:LLM test passed (Anthropic API, claude-sonnet-4-6)',
-      'start:Checking Anthropic API LLM (claude-haiku-4-5).',
-      'stop:LLM test passed (Anthropic API, claude-haiku-4-5)',
-      'start:Checking Anthropic API LLM (claude-opus-4-7).',
-      'stop:LLM test passed (Anthropic API, claude-opus-4-7)',
+      'start:Checking Anthropic API LLM (claude-sonnet-5-6).',
+      'stop:LLM test passed (Anthropic API, claude-sonnet-5-6)',
+      'start:Checking Anthropic API LLM (claude-haiku-5-5).',
+      'stop:LLM test passed (Anthropic API, claude-haiku-5-5)',
+      'start:Checking Anthropic API LLM (claude-opus-5-6).',
+      'stop:LLM test passed (Anthropic API, claude-opus-5-6)',
     ]);
     expect(io.stdout()).toContain('LLM ready: yes');
     expect(io.stdout()).not.toContain('sk-ant-test');
+  });
+
+  it('keeps saved Anthropic models when revalidating with replacement credentials', async () => {
+    const models = { default: 'claude-sonnet-4-6', curator: 'env:CURATOR_MODEL' };
+    const path = join(tempDir, 'ktx.yaml');
+    await writeFile(path, JSON.stringify({ llm: { provider: { backend: 'anthropic' }, models } }));
+    const healthCheck = vi.fn(async (_config: KtxLlmConfig) => ({ ok: true as const }));
+    const result = await runKtxSetupAnthropicModelStep(
+      { projectDir: tempDir, inputMode: 'disabled', anthropicApiKeyEnv: 'TEST_KEY', skipLlm: false }, // pragma: allowlist secret
+      makeIo().io,
+      { env: { TEST_KEY: 'test', CURATOR_MODEL: 'claude-opus-5-6' }, healthCheck, spinner: makeSpinnerEvents().spinner },
+    );
+    expect(result.status).toBe('ready');
+    expect(healthCheck.mock.calls.map(([config]) => config.modelSlots.default)).toEqual(['claude-sonnet-4-6', 'claude-opus-5-6']);
+    expect(parseKtxProjectConfig(await readFile(path, 'utf8')).llm.models).toEqual(models);
   });
 
   it('degrades unavailable Anthropic non-anchor models to the anchor before persisting', async () => {
@@ -408,23 +425,23 @@ describe('setup Anthropic model step', () => {
     expect(result.status).toBe('ready');
     const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
     expect(config.llm.models).toMatchObject({
-      default: 'claude-sonnet-4-6',
-      triage: 'claude-sonnet-4-6',
-      candidateExtraction: 'claude-sonnet-4-6',
-      curator: 'claude-opus-4-7',
-      reconcile: 'claude-opus-4-7',
-      repair: 'claude-sonnet-4-6',
+      default: 'claude-sonnet-5-6',
+      triage: 'claude-sonnet-5-6',
+      candidateExtraction: 'claude-sonnet-5-6',
+      curator: 'claude-opus-5-6',
+      reconcile: 'claude-opus-5-6',
+      repair: 'claude-sonnet-5-6',
     });
     expect(io.stderr()).toContain(
-      'LLM model claude-haiku-4-5 is unavailable for triage, repair; using claude-sonnet-4-6 for those roles.',
+      'LLM model claude-haiku-5-5 is unavailable for triage, repair; using claude-sonnet-5-6 for those roles.',
     );
     expect(spinnerEvents).toEqual([
-      'start:Checking Anthropic API LLM (claude-sonnet-4-6).',
-      'stop:LLM test passed (Anthropic API, claude-sonnet-4-6)',
-      'start:Checking Anthropic API LLM (claude-haiku-4-5).',
+      'start:Checking Anthropic API LLM (claude-sonnet-5-6).',
+      'stop:LLM test passed (Anthropic API, claude-sonnet-5-6)',
+      'start:Checking Anthropic API LLM (claude-haiku-5-5).',
       'error:LLM test failed',
-      'start:Checking Anthropic API LLM (claude-opus-4-7).',
-      'stop:LLM test passed (Anthropic API, claude-opus-4-7)',
+      'start:Checking Anthropic API LLM (claude-opus-5-6).',
+      'stop:LLM test passed (Anthropic API, claude-opus-5-6)',
     ]);
   });
 
@@ -439,7 +456,7 @@ describe('setup Anthropic model step', () => {
         inputMode: 'disabled',
         llmBackend: 'vertex',
         vertexProject: 'local-gcp-project',
-        vertexLocation: 'us-east5',
+        vertexLocation: 'us',
         skipLlm: false,
       },
       io.io,
@@ -449,43 +466,217 @@ describe('setup Anthropic model step', () => {
     expect(result.status).toBe('ready');
     expect(healthCheck).toHaveBeenNthCalledWith(1, {
       backend: 'vertex',
-      vertex: { project: 'local-gcp-project', location: 'us-east5' },
-      modelSlots: { default: 'claude-sonnet-4-6' },
+      vertex: { project: 'local-gcp-project', location: 'us' },
+      modelSlots: { default: 'claude-sonnet-5-6' },
       promptCaching: { enabled: true, vertexFallbackTo5m: true },
     });
     expect(healthCheck).toHaveBeenNthCalledWith(2, {
       backend: 'vertex',
-      vertex: { project: 'local-gcp-project', location: 'us-east5' },
-      modelSlots: { default: 'claude-haiku-4-5' },
+      vertex: { project: 'local-gcp-project', location: 'us' },
+      modelSlots: { default: 'claude-haiku-5-5' },
       promptCaching: { enabled: true, vertexFallbackTo5m: true },
     });
     expect(healthCheck).toHaveBeenNthCalledWith(3, {
       backend: 'vertex',
-      vertex: { project: 'local-gcp-project', location: 'us-east5' },
-      modelSlots: { default: 'claude-opus-4-7' },
+      vertex: { project: 'local-gcp-project', location: 'us' },
+      modelSlots: { default: 'claude-opus-5-5' },
       promptCaching: { enabled: true, vertexFallbackTo5m: true },
     });
     const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
     expect(config.llm).toMatchObject({
       provider: {
         backend: 'vertex',
-        vertex: { project: 'local-gcp-project', location: 'us-east5' },
+        vertex: { project: 'local-gcp-project', location: 'us' },
       },
-      models: anthropicPreset,
+      models: { ...anthropicPreset, curator: 'claude-opus-5-5', reconcile: 'claude-opus-5-5' },
       promptCaching: { enabled: true, vertexFallbackTo5m: true },
     });
     expect(config.scan.enrichment.mode).toBe('llm');
     expect(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8')).not.toContain('completed_steps:');
     expect((await readKtxSetupState(tempDir)).completed_steps).toContain('llm');
     expect(spinnerEvents).toEqual([
-      'start:Checking Vertex AI LLM (claude-sonnet-4-6).',
-      'stop:LLM test passed (Vertex AI, claude-sonnet-4-6)',
-      'start:Checking Vertex AI LLM (claude-haiku-4-5).',
-      'stop:LLM test passed (Vertex AI, claude-haiku-4-5)',
-      'start:Checking Vertex AI LLM (claude-opus-4-7).',
-      'stop:LLM test passed (Vertex AI, claude-opus-4-7)',
+      'start:Checking Vertex AI LLM (claude-sonnet-5-6).',
+      'stop:LLM test passed (Vertex AI, claude-sonnet-5-6)',
+      'start:Checking Vertex AI LLM (claude-haiku-5-5).',
+      'stop:LLM test passed (Vertex AI, claude-haiku-5-5)',
+      'start:Checking Vertex AI LLM (claude-opus-5-5).',
+      'stop:LLM test passed (Vertex AI, claude-opus-5-5)',
     ]);
-    expect(io.stdout()).toContain('LLM ready: yes (claude-sonnet-4-6)');
+    expect(io.stdout()).toContain('LLM ready: yes (claude-sonnet-5-6)');
+  });
+
+  it.each(['auto', 'disabled'] as const)('uses only the selected Model Garden ID in %s setup', async (inputMode) => {
+    const model = 'claude-opus-4-1@20250805';
+    const healthCheck = vi.fn(async (config: KtxLlmConfig) => {
+      return config.modelSlots.default === model
+        ? { ok: true as const }
+        : { ok: false as const, message: 'Unavailable' };
+    });
+    const prompts = makePromptAdapter({ textValues: ['eu', model, undefined, undefined] });
+
+    const result = await runKtxSetupAnthropicModelStep(
+      {
+        projectDir: tempDir,
+        inputMode,
+        vertexProject: 'opus-only',
+        skipLlm: false,
+        ...(inputMode === 'disabled' ? { vertexModel: model, vertexLocation: 'eu' } : {}),
+      },
+      makeIo().io,
+      { env: {}, healthCheck, prompts, spinner: makeSpinnerEvents().spinner },
+    );
+
+    expect(result.status).toBe('ready');
+    expect(healthCheck.mock.calls.map(([config]) => config.modelSlots.default)).toEqual([model]);
+    expect(healthCheck.mock.calls[0]?.[0].vertex?.location).toBe('eu');
+    const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
+    expect(config.llm.models).toEqual({ default: model });
+    expect(config.llm.provider.vertex).toEqual({ project: 'opus-only', location: 'eu' });
+  });
+
+  it('rechecks existing Vertex model slots and references when reconfiguring without a model', async () => {
+    await writeFile(join(tempDir, 'ktx.yaml'), [
+      'llm:',
+      '  provider:',
+      '    backend: vertex',
+      '    vertex: {project: opus-only, location: global}',
+      '  models: {default: "env:ENABLED_MODEL", repair: custom-repair}',
+    ].join('\n'));
+    const healthCheck = vi.fn(async (_config: KtxLlmConfig) => ({ ok: true as const }));
+
+    const result = await runKtxSetupAnthropicModelStep(
+      { projectDir: tempDir, inputMode: 'disabled', vertexProject: 'opus-only', skipLlm: false },
+      makeIo().io,
+      { env: { ENABLED_MODEL: 'claude-opus-4-1@20250805' }, healthCheck, spinner: makeSpinnerEvents().spinner },
+    );
+
+    expect(result.status).toBe('ready');
+    expect(healthCheck.mock.calls.map(([config]) => config.modelSlots.default)).toEqual(['claude-opus-4-1@20250805', 'custom-repair']);
+    const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
+    expect(config.llm.models).toEqual({ default: 'env:ENABLED_MODEL', repair: 'custom-repair' });
+    expect(config.llm.provider.vertex).toEqual({ project: 'opus-only', location: 'global' });
+  });
+
+  it('shows the resolved Vertex location and keeps the reference when the user accepts it', async () => {
+    const prompts = makePromptAdapter({ textValues: ['', 'my-enabled-model'] });
+    const healthCheck = vi.fn(async (_config: KtxLlmConfig) => ({ ok: true as const }));
+    const result = await runKtxSetupAnthropicModelStep(
+      { projectDir: tempDir, inputMode: 'auto', vertexProject: 'test-project', skipLlm: false },
+      makeIo().io,
+      { env: { GOOGLE_VERTEX_LOCATION: 'eu' }, prompts, healthCheck, spinner: makeSpinnerEvents().spinner },
+    );
+
+    expect(result.status).toBe('ready');
+    expect(prompts.text).toHaveBeenCalledWith(expect.objectContaining({ placeholder: 'eu' }));
+    expect(healthCheck.mock.calls[0]?.[0].vertex?.location).toBe('eu');
+    const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
+    expect(config.llm.provider.vertex?.location).toBe('env:GOOGLE_VERTEX_LOCATION');
+  });
+
+  it('offers the saved project first when interactively editing a Vertex configuration', async () => {
+    await writeFile(join(tempDir, 'ktx.yaml'), [
+      'llm:',
+      '  provider: {backend: vertex, vertex: {project: "env:CUSTOMER_PROJECT", location: global}}',
+      '  models: {default: my-model}',
+    ].join('\n'));
+    const prompts = makePromptAdapter({ selectValues: ['vertex', 'customer'] });
+    const result = await runKtxSetupAnthropicModelStep(
+      { projectDir: tempDir, inputMode: 'auto', forcePrompt: true, skipLlm: false },
+      makeIo().io,
+      {
+        env: { CUSTOMER_PROJECT: 'customer', GOOGLE_VERTEX_PROJECT: 'sandbox' },
+        prompts,
+        readGcloudProject: async () => 'sandbox',
+        listGcloudProjects: async () => [{ projectId: 'sandbox' }],
+        healthCheck: async () => ({ ok: true }),
+        spinner: makeSpinnerEvents().spinner,
+      },
+    );
+
+    expect(result.status).toBe('ready');
+    expect(vi.mocked(prompts.autocomplete).mock.calls[0]?.[0].options[0]?.value).toBe('customer');
+    const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
+    expect(config.llm.provider.vertex?.project).toBe('env:CUSTOMER_PROJECT');
+  });
+
+  it('reports the rejected Vertex model and leaves the working configuration intact', async () => {
+    const path = join(tempDir, 'ktx.yaml');
+    const original = 'llm:\n  provider: {backend: vertex, vertex: {project: test-project, location: global}}\n  models: {default: working-model}\n';
+    await writeFile(path, original);
+    const io = makeIo();
+    const healthCheck = vi.fn(async (_config: KtxLlmConfig) => ({ ok: false as const, message: 'Permission denied' }));
+
+    const result = await runKtxSetupAnthropicModelStep(
+      { projectDir: tempDir, inputMode: 'disabled', vertexModel: 'disabled-model', skipLlm: false },
+      io.io,
+      { env: {}, healthCheck, spinner: makeSpinnerEvents().spinner },
+    );
+
+    expect(result.status).toBe('failed');
+    expect(healthCheck).toHaveBeenCalledWith(expect.objectContaining({
+      modelSlots: { default: 'disabled-model' },
+      vertex: { project: 'test-project', location: 'global' },
+    }));
+    expect(io.stderr()).toContain('disabled-model in global (project test-project)');
+    expect(await readFile(path, 'utf-8')).toBe(original);
+  });
+
+  it('keeps explicit Vertex role overrides when a new location cannot serve them', async () => {
+    const path = join(tempDir, 'ktx.yaml');
+    const original = [
+      'llm:',
+      '  provider: {backend: vertex, vertex: {project: test-project, location: global}}',
+      '  models: {default: working-model, curator: custom-curator}',
+    ].join('\n');
+    await writeFile(path, original);
+    const io = makeIo();
+    const healthCheck = async (config: KtxLlmConfig) => config.modelSlots.default === 'working-model'
+      ? { ok: true as const }
+      : { ok: false as const, message: 'Not available' };
+
+    const result = await runKtxSetupAnthropicModelStep(
+      { projectDir: tempDir, inputMode: 'disabled', vertexLocation: 'eu', skipLlm: false },
+      io.io,
+      { env: {}, healthCheck, spinner: makeSpinnerEvents().spinner },
+    );
+
+    expect(result.status).toBe('failed');
+    expect(io.stderr()).toContain('custom-curator');
+    expect(await readFile(path, 'utf-8')).toBe(original);
+  });
+
+  it('lets an interactive user correct an unavailable model in the same project and location', async () => {
+    const prompts = makePromptAdapter({ textValues: ['wrong-model', 'enabled-model', undefined] });
+    const healthCheck = vi.fn(async (config: KtxLlmConfig) => {
+      return config.modelSlots.default === 'enabled-model'
+        ? { ok: true as const }
+        : { ok: false as const, message: 'Not found' };
+    });
+
+    const result = await runKtxSetupAnthropicModelStep(
+      { projectDir: tempDir, inputMode: 'auto', vertexProject: 'my-project', vertexLocation: 'global', skipLlm: false },
+      makeIo().io,
+      { env: {}, healthCheck, prompts, spinner: makeSpinnerEvents().spinner },
+    );
+
+    expect(result.status).toBe('ready');
+    expect(healthCheck.mock.calls.map(([config]) => config.modelSlots.default)).toEqual(['wrong-model', 'enabled-model']);
+    expect(healthCheck.mock.calls[1]?.[0].vertex).toEqual({ project: 'my-project', location: 'global' });
+  });
+
+  it('retries the same selected Vertex model after the user fixes access', async () => {
+    const prompts = makePromptAdapter({ textValues: ['my-enabled-model', '', undefined] });
+    const healthCheck = vi.fn<(config: KtxLlmConfig) => Promise<KtxLlmHealthCheckResult>>()
+      .mockResolvedValueOnce({ ok: false, message: 'Forbidden' })
+      .mockResolvedValue({ ok: true });
+    const result = await runKtxSetupAnthropicModelStep(
+      { projectDir: tempDir, inputMode: 'auto', vertexProject: 'test-project', vertexLocation: 'eu', skipLlm: false },
+      makeIo().io,
+      { env: {}, healthCheck, prompts, spinner: makeSpinnerEvents().spinner },
+    );
+
+    expect(result.status).toBe('ready');
+    expect(healthCheck.mock.calls.map(([config]) => config.modelSlots.default)).toEqual(['my-enabled-model', 'my-enabled-model']);
   });
 
   it('uses existing Vertex AI credentials without an extra auth choice', async () => {
@@ -518,7 +709,7 @@ describe('setup Anthropic model step', () => {
     );
     expect(readGcloudProject).toHaveBeenCalled();
     expect(listGcloudProjects).toHaveBeenCalled();
-    expect(prompts.text).not.toHaveBeenCalled();
+    expect(prompts.text).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('Model Garden') }));
     expect(prompts.autocomplete).toHaveBeenCalledWith(
       expect.objectContaining({
         message: expect.stringContaining('Which Google Cloud project should ktx use for Vertex AI?'),
@@ -532,14 +723,14 @@ describe('setup Anthropic model step', () => {
     );
     expect(healthCheck).toHaveBeenCalledWith({
       backend: 'vertex',
-      vertex: { project: 'local-gcp-project', location: 'us-east5' },
-      modelSlots: { default: 'claude-sonnet-4-6' },
+      vertex: { project: 'local-gcp-project', location: 'us' },
+      modelSlots: { default: 'claude-sonnet-5-6' },
       promptCaching: { enabled: true, vertexFallbackTo5m: true },
     });
     const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
     expect(config.llm.provider).toMatchObject({
       backend: 'vertex',
-      vertex: { project: 'local-gcp-project', location: 'us-east5' },
+      vertex: { project: 'local-gcp-project', location: 'us' },
     });
   });
 
@@ -574,7 +765,7 @@ describe('setup Anthropic model step', () => {
     expect(healthCheck).toHaveBeenCalledWith(
       expect.objectContaining({
         backend: 'vertex',
-        vertex: { project: 'local-gcp-project', location: 'us-east5' },
+        vertex: { project: 'local-gcp-project', location: 'us' },
       }),
     );
   });
@@ -602,14 +793,14 @@ describe('setup Anthropic model step', () => {
     expect(result.status).toBe('ready');
     expect(healthCheck).toHaveBeenCalledWith({
       backend: 'vertex',
-      vertex: { project: 'other-gcp-project', location: 'us-east5' },
-      modelSlots: { default: 'claude-sonnet-4-6' },
+      vertex: { project: 'other-gcp-project', location: 'us' },
+      modelSlots: { default: 'claude-sonnet-5-6' },
       promptCaching: { enabled: true, vertexFallbackTo5m: true },
     });
     const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
     expect(config.llm.provider).toMatchObject({
       backend: 'vertex',
-      vertex: { project: 'other-gcp-project', location: 'us-east5' },
+      vertex: { project: 'other-gcp-project', location: 'us' },
     });
   });
 
@@ -647,7 +838,7 @@ describe('setup Anthropic model step', () => {
     );
     expect(healthCheck).toHaveBeenCalledWith(
       expect.objectContaining({
-        vertex: { project: 'manual-gcp-project', location: 'us-east5' },
+        vertex: { project: 'manual-gcp-project', location: 'us' },
       }),
     );
   });
@@ -705,7 +896,7 @@ describe('setup Anthropic model step', () => {
     );
     expect(healthCheck).toHaveBeenCalledWith(
       expect.objectContaining({
-        vertex: { project: 'other-gcp-project', location: 'us-east5' },
+        vertex: { project: 'other-gcp-project', location: 'us' },
       }),
     );
   });
@@ -757,6 +948,7 @@ describe('setup Anthropic model step', () => {
     expect(io.stderr()).toContain('Vertex AI API is enabled');
     expect(io.stderr()).toContain('Anthropic Claude model access');
     expect(io.stderr()).toContain('roles/aiplatform.user');
+    expect(io.stderr()).toContain('--vertex-model');
   });
 
   it('resolves --anthropic-api-key-file for health checks and stores a file reference', async () => {
@@ -781,21 +973,21 @@ describe('setup Anthropic model step', () => {
       1,
       expect.objectContaining({
         anthropic: { apiKey: 'sk-ant-file' }, // pragma: allowlist secret
-        modelSlots: { default: 'claude-sonnet-4-6' },
+        modelSlots: { default: 'claude-sonnet-5-6' },
       }),
     );
     expect(healthCheck).toHaveBeenNthCalledWith(
       2,
       expect.objectContaining({
         anthropic: { apiKey: 'sk-ant-file' }, // pragma: allowlist secret
-        modelSlots: { default: 'claude-haiku-4-5' },
+        modelSlots: { default: 'claude-haiku-5-5' },
       }),
     );
     expect(healthCheck).toHaveBeenNthCalledWith(
       3,
       expect.objectContaining({
         anthropic: { apiKey: 'sk-ant-file' }, // pragma: allowlist secret
-        modelSlots: { default: 'claude-opus-4-7' },
+        modelSlots: { default: 'claude-opus-5-6' },
       }),
     );
     const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));

@@ -1,14 +1,16 @@
 import { DuckDBInstance } from '@duckdb/node-api';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { KtxQueryError } from '../../../src/errors.js';
 import {
   KtxDuckDbScanConnector,
   duckDbDatabasePathFromConfig,
   isKtxDuckDbConnectionConfig,
 } from '../../../src/connectors/duckdb/connector.js';
+import { lockDuckDbQuerySettings } from '../../../src/connectors/duckdb/query-settings.js';
 import { tableRefSet } from '../../../src/context/scan/table-ref.js';
 
 let dir: string;
@@ -133,6 +135,24 @@ describe('KtxDuckDbScanConnector', () => {
     await c.cleanup();
   });
 
+  it('reads inline and named enums as strings', async () => {
+    const enumPath = join(dir, 'enums.duckdb');
+    const instance = await DuckDBInstance.create(enumPath);
+    const connection = await instance.connect();
+    await connection.run("CREATE TYPE priority AS ENUM ('low', 'high')");
+    await connection.run("CREATE TABLE tickets (id INTEGER, status ENUM('new', 'paid'), priority priority)");
+    connection.closeSync();
+    instance.closeSync();
+    const c = connector({ driver: 'duckdb', path: enumPath });
+    const snapshot = await c.introspect({ connectionId: 'warehouse', driver: 'duckdb' }, { runId: 't' });
+    expect(snapshot.tables[0]?.columns.map((column) => [column.name, column.nativeType, column.dimensionType])).toEqual([
+      ['id', 'INTEGER', 'number'],
+      ['status', "ENUM('new', 'paid')", 'string'],
+      ['priority', "ENUM('low', 'high')", 'string'],
+    ]);
+    await c.cleanup();
+  });
+
   it('maps a composite foreign key column-for-column to the referenced table', async () => {
     const c = connector();
     const snapshot = await c.introspect({ connectionId: 'warehouse', driver: 'duckdb' }, { runId: 't' });
@@ -141,6 +161,26 @@ describe('KtxDuckDbScanConnector', () => {
     expect(fks).toEqual([
       { fromColumn: 'country', toTable: 'regions', toColumn: 'country' },
       { fromColumn: 'code', toTable: 'regions', toColumn: 'code' },
+    ]);
+    await c.cleanup();
+  });
+
+  it('reads foreign keys with the names of the columns and referenced table as they were created', async () => {
+    const casingPath = join(dir, 'casing.duckdb');
+    const instance = await DuckDBInstance.create(casingPath);
+    const connection = await instance.connect();
+    await connection.run('CREATE TABLE Regions (Country VARCHAR, Code VARCHAR, PRIMARY KEY (Country, Code))');
+    await connection.run(
+      'CREATE TABLE stores (Land VARCHAR, area VARCHAR, FOREIGN KEY (land, area) REFERENCES regions(COUNTRY, code))',
+    );
+    connection.closeSync();
+    instance.closeSync();
+    const c = connector({ driver: 'duckdb', path: casingPath });
+    const snapshot = await c.introspect({ connectionId: 'warehouse', driver: 'duckdb' }, { runId: 't' });
+    const stores = snapshot.tables.find((t) => t.name === 'stores');
+    expect(stores?.foreignKeys.map((fk) => [fk.fromColumn, fk.toTable, fk.toColumn])).toEqual([
+      ['Land', 'Regions', 'Country'],
+      ['area', 'Regions', 'Code'],
     ]);
     await c.cleanup();
   });
@@ -169,6 +209,17 @@ describe('KtxDuckDbScanConnector', () => {
       { runId: 't' },
     );
     expect(result.rows[0][0]).toBe('9223372036854775807');
+    await c.cleanup();
+  });
+
+  it('reports a comparison DuckDB refuses as KtxQueryError', async () => {
+    const c = connector();
+    const execution = c.executeReadOnly(
+      { connectionId: 'warehouse', sql: "SELECT 1 AS one WHERE 1 = DATE '2020-01-01'" },
+      { runId: 't' },
+    );
+    await expect(execution).rejects.toBeInstanceOf(KtxQueryError);
+    await expect(execution).rejects.toThrow('Unimplemented type for cast');
     await c.cleanup();
   });
 
@@ -276,5 +327,40 @@ describe('KtxDuckDbScanConnector', () => {
     });
     expect(distinct).toEqual({ values: [], cardinality: 0 });
     await c.cleanup();
+  });
+
+  it.each([
+    ['a function', (file: string) => `SELECT * FROM read_text('${file}')`],
+    ['a file name in FROM', (file: string) => `SELECT * FROM '${file}'`],
+    ['a nested query', (file: string) => `SELECT * FROM query('SELECT * FROM read_csv(''${file}'')')`],
+    ['glob', (file: string) => `SELECT * FROM glob('${file}')`],
+  ])('refuses to read files outside the database through %s', async (_name, sql) => {
+    const file = join(dir, 'outside.csv');
+    await writeFile(file, 'a\n1\n');
+    const c = connector();
+    await expect(
+      c.executeReadOnly({ connectionId: 'warehouse', sql: sql(file) }, { runId: 't' }),
+    ).rejects.toThrow(/Cannot access file/);
+    await c.cleanup();
+  });
+
+  it('refuses to fetch a url', async () => {
+    const c = connector();
+    await expect(
+      c.executeReadOnly(
+        { connectionId: 'warehouse', sql: "SELECT * FROM read_text('http://127.0.0.1:9/x')" },
+        { runId: 't' },
+      ),
+    ).rejects.toThrow(/Cannot access file/);
+    await c.cleanup();
+  });
+
+  it('refuses to change its settings back', async () => {
+    const instance = await DuckDBInstance.create(':memory:');
+    const connection = await instance.connect();
+    await lockDuckDbQuerySettings(connection);
+    await expect(connection.run('RESET allowed_paths')).rejects.toThrow(/configuration has been locked/);
+    connection.closeSync();
+    instance.closeSync();
   });
 });

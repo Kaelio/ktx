@@ -12,6 +12,7 @@ import {
 } from '../../../src/context/scan/local-enrichment-artifacts.js';
 import { runLocalScanEnrichment, type KtxLocalScanEnrichmentResult } from '../../../src/context/scan/local-enrichment.js';
 import { SqliteLocalScanEnrichmentStateStore } from '../../../src/context/scan/sqlite-local-enrichment-state-store.js';
+import { tableRefKey } from '../../../src/context/scan/table-ref.js';
 import { createKtxConnectorCapabilities, type KtxScanConnector, type KtxSchemaSnapshot } from '../../../src/context/scan/types.js';
 
 const PROGRESS_PATH = 'raw-sources/warehouse/live-database/enrichment-progress/descriptions.json';
@@ -179,7 +180,7 @@ describe('descriptions stage incremental persistence + resume', () => {
       generateText: vi.fn(async () => 'AI column description'),
       generateObject: vi.fn(async (input: { prompt: string }) => {
         calls += 1;
-        if (input.prompt.includes('orders')) {
+        if (input.prompt.includes('Table: orders')) {
           throw new Error('backend overloaded');
         }
         return { tableDescription: 'AI table description', columns: [] };
@@ -255,10 +256,123 @@ describe('descriptions stage incremental persistence + resume', () => {
       descriptionUpdates: [
         { table: { catalog: null, db: 'sales', name: 'customers' }, tableDescription: 'desc', columnDescriptions: {} },
       ],
-      onlyChangedTableNames: new Set(['customers']),
+      onlyChangedTables: new Set([tableRefKey({ catalog: null, db: 'sales', name: 'customers' })]),
     });
 
     expect(flushed.manifestShards).toHaveLength(1);
     expect(flushed.manifestShards[0]).toContain('sales');
+  });
+
+  describe('rewriting stored descriptions', () => {
+    let stateStore: SqliteLocalScanEnrichmentStateStore;
+
+    async function ingest(input: {
+      runId: string;
+      text?: string;
+      rewrite?: boolean;
+      fails?: (table: string) => boolean;
+    }) {
+      const asked: string[] = [];
+      const runtime: KtxLlmRuntimePort = {
+        ...countingRuntime().runtime,
+        generateObject: vi.fn(async ({ prompt }: { prompt: string }) => {
+          const name = /Table: (\w+)/.exec(prompt)?.[1] ?? '';
+          if (!asked.includes(name)) {
+            asked.push(name);
+          }
+          if (input.fails?.(name)) {
+            throw new Error('backend overloaded');
+          }
+          return { tableDescription: `${input.text} ${name}`, columns: [] };
+        }) as KtxLlmRuntimePort['generateObject'],
+      };
+      const result = await runLocalScanEnrichment({
+        connectionId: 'warehouse',
+        mode: 'enriched',
+        connector: connector(),
+        snapshot,
+        context: { runId: input.runId },
+        providers: { llmRuntime: runtime, embedding: null },
+        descriptionResumeStore: createKtxScanDescriptionResumeStore({
+          project,
+          connectionId: 'warehouse',
+          syncId: 'sync-1',
+          driver: 'postgres',
+        }),
+        stateStore,
+        syncId: 'sync-1',
+        ...(input.rewrite ? { stages: ['descriptions'] } : {}),
+        relationshipSettings: relationshipsDisabled(),
+      });
+      return {
+        asked: asked.sort(),
+        texts: result.descriptionUpdates.map((update) => update.tableDescription),
+        outdated: result.warnings.find((warning) => warning.code === 'descriptions_outdated')?.metadata?.outdatedCount,
+      };
+    }
+
+    async function storeAsOlderVersion(): Promise<void> {
+      const { inputHash, descriptions } = await readProgress();
+      const older = descriptions.map(({ promptVersion: _promptVersion, ...rest }: Record<string, unknown>) => rest);
+      await writeProgress({ inputHash, descriptions: older });
+    }
+
+    beforeEach(() => {
+      stateStore = new SqliteLocalScanEnrichmentStateStore({ dbPath: join(tempDir, 'state.sqlite') });
+    });
+
+    it('rewrites every description on request and keeps the new ones on the next run', async () => {
+      await ingest({ runId: 'run-1', text: 'old' });
+      expect(await ingest({ runId: 'run-2', text: 'new', rewrite: true })).toEqual({
+        asked: ['customers', 'orders', 'products'],
+        texts: ['new customers', 'new orders', 'new products'],
+        outdated: undefined,
+      });
+      expect(await ingest({ runId: 'run-3' })).toMatchObject({
+        asked: [],
+        texts: ['new customers', 'new orders', 'new products'],
+      });
+    });
+
+    it('reports descriptions of an older version without rewriting them', async () => {
+      await ingest({ runId: 'run-1', text: 'old' });
+      await storeAsOlderVersion();
+      expect(await ingest({ runId: 'run-2' })).toEqual({
+        asked: [],
+        texts: ['old customers', 'old orders', 'old products'],
+        outdated: 3,
+      });
+    });
+
+    it('keeps the old description of a table that fails, and then retries only that table', async () => {
+      await ingest({ runId: 'run-1', text: 'old' });
+      await storeAsOlderVersion();
+      const partial = ['new customers', 'old orders', 'new products'];
+      expect(
+        await ingest({ runId: 'run-2', text: 'new', rewrite: true, fails: (name) => name === 'orders' }),
+      ).toMatchObject({ texts: partial, outdated: 1 });
+      expect(await ingest({ runId: 'run-3' })).toEqual({ asked: [], texts: partial, outdated: 1 });
+      expect(await ingest({ runId: 'run-4', text: 'new', rewrite: true })).toEqual({
+        asked: ['orders'],
+        texts: ['new customers', 'new orders', 'new products'],
+        outdated: undefined,
+      });
+    });
+
+    it('retries only the failed table of a rewrite that started from current descriptions', async () => {
+      await ingest({ runId: 'run-1', text: 'old' });
+      await ingest({ runId: 'run-2', text: 'new', rewrite: true, fails: (name) => name === 'orders' });
+      expect(await ingest({ runId: 'run-3', text: 'new', rewrite: true })).toEqual({
+        asked: ['orders'],
+        texts: ['new customers', 'new orders', 'new products'],
+        outdated: undefined,
+      });
+    });
+
+    it('fails when a rewrite writes nothing, and keeps the old descriptions', async () => {
+      await ingest({ runId: 'run-1', text: 'old' });
+      await expect(ingest({ runId: 'run-2', rewrite: true, fails: () => true })).rejects.toThrow('backend overloaded');
+      expect((await ingest({ runId: 'run-3' })).texts).toEqual(['old customers', 'old orders', 'old products']);
+    });
   });
 });

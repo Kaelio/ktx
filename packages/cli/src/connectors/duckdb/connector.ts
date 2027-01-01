@@ -5,8 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { resolveStringReference } from '../shared/string-reference.js';
 import { getSqlDialectForDriver } from '../../context/connections/dialects.js';
 import { assertReadOnlySql, limitSqlForExecution } from '../../context/connections/read-only-sql.js';
-import { normalizeQueryRows } from '../../context/connections/query-executor.js';
-import { toJsonSafeRows } from '../shared/duckdb-json-safe.js';
+import { jsonSafeRows } from '../shared/duckdb-json-safe.js';
+import { lockDuckDbQuerySettings } from './query-settings.js';
 import {
   connectorTestFailure,
   createKtxConnectorCapabilities,
@@ -29,6 +29,7 @@ import {
   type KtxTableSampleResult,
 } from '../../context/scan/types.js';
 import { scopedTableNames } from '../../context/scan/table-ref.js';
+import { KtxQueryError } from '../../errors.js';
 
 const MAIN_SCHEMA = 'main';
 
@@ -120,6 +121,11 @@ export function duckDbDatabasePathFromConfig(input: DuckDbDatabasePathInput): st
   return isAbsolute(configuredPath) ? configuredPath : resolve(input.projectDir ?? process.cwd(), configuredPath);
 }
 
+// DuckDB errors carry no code, only this prefix.
+function isDuckDbRejectedQuery(error: Error): boolean {
+  return /^(?:Binder|Catalog|Conversion|Invalid Input|Not implemented|Out of Range) Error:/u.test(error.message);
+}
+
 export class KtxDuckDbScanConnector implements KtxScanConnector {
   readonly id: string;
   readonly driver = 'duckdb' as const;
@@ -137,8 +143,7 @@ export class KtxDuckDbScanConnector implements KtxScanConnector {
   private readonly dbPath: string;
   private readonly now: () => Date;
   private readonly dialect = getSqlDialectForDriver('duckdb');
-  private instance: DuckDBInstance | null = null;
-  private connection: DuckDBConnection | null = null;
+  private opened: Promise<{ instance: DuckDBInstance; connection: DuckDBConnection }> | null = null;
 
   constructor(options: KtxDuckDbScanConnectorOptions) {
     this.connectionId = options.connectionId;
@@ -269,29 +274,48 @@ export class KtxDuckDbScanConnector implements KtxScanConnector {
   }
 
   async cleanup(): Promise<void> {
-    this.connection?.closeSync();
-    this.instance?.closeSync();
-    this.connection = null;
-    this.instance = null;
+    const pending = this.opened;
+    this.opened = null;
+    const opened = await pending;
+    opened?.connection.closeSync();
+    opened?.instance.closeSync();
   }
 
+  /** Queries run in parallel, so they share the pending connection. A failed attempt is retried by the next query. */
   private async db(): Promise<DuckDBConnection> {
-    if (!this.connection) {
-      // DuckDBInstance.create() creates the file if missing, so this pre-check
-      // enforces the never-create rule. Do not remove it.
-      if (!existsSync(this.dbPath) || !statSync(this.dbPath).isFile()) {
-        throw new Error(`File not found: ${this.dbPath}`);
-      }
-      this.instance = await DuckDBInstance.create(this.dbPath, { access_mode: 'read_only' });
-      this.connection = await this.instance.connect();
+    this.opened ??= this.open().catch((error: unknown) => {
+      this.opened = null;
+      throw error;
+    });
+    return (await this.opened).connection;
+  }
+
+  private async open(): Promise<{ instance: DuckDBInstance; connection: DuckDBConnection }> {
+    // DuckDBInstance.create() creates the file if missing, so this pre-check
+    // enforces the never-create rule. Do not remove it.
+    if (!existsSync(this.dbPath) || !statSync(this.dbPath).isFile()) {
+      throw new Error(`File not found: ${this.dbPath}`);
     }
-    return this.connection;
+    const instance = await DuckDBInstance.create(this.dbPath, { access_mode: 'read_only' });
+    try {
+      const connection = await instance.connect();
+      await lockDuckDbQuerySettings(connection);
+      return { instance, connection };
+    } catch (error) {
+      instance.closeSync();
+      throw error;
+    }
   }
 
   private async query(sql: string): Promise<Omit<KtxQueryResult, 'rowCount'>> {
     const connection = await this.db();
-    const reader = await connection.runAndReadAll(assertReadOnlySql(sql));
-    const rows = toJsonSafeRows(normalizeQueryRows(reader.getRows()));
+    const reader = await connection.runAndReadAll(assertReadOnlySql(sql)).catch((error: unknown) => {
+      if (error instanceof Error && isDuckDbRejectedQuery(error)) {
+        throw new KtxQueryError(error.message, { cause: error });
+      }
+      throw error;
+    });
+    const rows = jsonSafeRows(reader);
     return {
       headers: reader.columnNames(),
       rows,
@@ -367,15 +391,31 @@ export class KtxDuckDbScanConnector implements KtxScanConnector {
     // information_schema.constraint_column_usage in DuckDB returns the constrained
     // columns (source), not the referenced columns. Use duckdb_constraints() which
     // exposes constraint_column_names and referenced_column_names directly.
+    // It spells names as the FOREIGN KEY clause does, but DuckDB ignores case in
+    // names, so the joins look up the names the tables were created with.
     const result = await this.query(
-      `SELECT unnest(constraint_column_names) AS from_column,
-              referenced_table,
-              unnest(referenced_column_names) AS to_column,
-              constraint_name
-       FROM duckdb_constraints()
-       WHERE schema_name = '${MAIN_SCHEMA}'
-         AND table_name = '${tableName.replaceAll("'", "''")}'
-         AND constraint_type = 'FOREIGN KEY'`,
+      `SELECT from_columns.column_name, to_columns.table_name, to_columns.column_name, keys.constraint_name
+       FROM (
+         SELECT constraint_index,
+                constraint_name,
+                referenced_table,
+                unnest(constraint_column_names) AS from_column,
+                unnest(referenced_column_names) AS to_column,
+                generate_subscripts(constraint_column_names, 1) AS position
+         FROM duckdb_constraints()
+         WHERE schema_name = '${MAIN_SCHEMA}'
+           AND table_name = '${tableName.replaceAll("'", "''")}'
+           AND constraint_type = 'FOREIGN KEY'
+       ) keys
+       JOIN information_schema.columns from_columns
+         ON from_columns.table_schema = '${MAIN_SCHEMA}'
+         AND from_columns.table_name = '${tableName.replaceAll("'", "''")}'
+         AND lower(from_columns.column_name) = lower(keys.from_column)
+       JOIN information_schema.columns to_columns
+         ON to_columns.table_schema = '${MAIN_SCHEMA}'
+         AND lower(to_columns.table_name) = lower(keys.referenced_table)
+         AND lower(to_columns.column_name) = lower(keys.to_column)
+       ORDER BY keys.constraint_index, keys.position`,
     );
     return result.rows.map((row) => ({
       fromColumn: String(row[0]),

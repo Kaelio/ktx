@@ -1,12 +1,12 @@
 {
   "name": "ktx-workspace",
-  "version": "0.16.0",
+  "version": "0.21.0",
   "description": "Workspace root for ktx packages",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@11.4.0",
+  "packageManager": "pnpm@12.30.1",
   "engines": {
-    "node": ">=22.0.0",
+    "node": ">=22.22.0",
     "pnpm": ">=10.20.0"
   },
   "scripts": {
@@ -18,7 +18,7 @@
     "artifacts:verify-demo": "node scripts/package-artifacts.mjs verify-demo",
     "artifacts:verify-manifest": "node scripts/package-artifacts.mjs verify-manifest",
     "build": "pnpm --filter './packages/*' run build",
-    "check": "node scripts/check-boundaries.mjs && node --test scripts/*.test.mjs && pnpm --filter './packages/*' run build && pnpm --filter './packages/*' run test",
+    "check": "node scripts/check-boundaries.mjs && node --test scripts/*.test.mjs && pnpm --filter './packages/*' run build && pnpm run type-check && pnpm --filter './packages/*' run test",
     "dead-code": "pnpm run dead-code:biome && pnpm run dead-code:knip && pnpm run dead-code:knip:production",
     "dead-code:biome": "biome ci . --formatter-enabled=false --assist-enabled=false",
     "dead-code:fix": "biome check . --formatter-enabled=false --assist-enabled=false --write && knip --fix --format",
@@ -51,23 +51,24 @@
     "type-check": "pnpm --filter './packages/*' run type-check"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.4.15",
-    "@electric-sql/pglite": "^0.4.5",
-    "@electric-sql/pglite-socket": "^0.1.5",
+    "@biomejs/biome": "^2.6.11",
+    "@electric-sql/pglite": "^0.6.3",
+    "@electric-sql/pglite-pgvector": "^0.1.3",
+    "@electric-sql/pglite-socket": "^0.3.4",
     "@semantic-release/commit-analyzer": "^13.0.1",
     "@semantic-release/exec": "^7.1.0",
     "@semantic-release/git": "^10.0.1",
-    "@semantic-release/github": "^12.0.8",
-    "@semantic-release/npm": "^13.1.5",
+    "@semantic-release/github": "^12.0.11",
+    "@semantic-release/npm": "^13.2.0",
     "@semantic-release/release-notes-generator": "^14.1.1",
-    "@types/node": "^25.9.1",
-    "better-sqlite3": "^12.10.0",
+    "@types/node": "^24.19.5",
+    "better-sqlite3": "^13.2.0",
     "conventional-changelog-conventionalcommits": "^9.3.1",
-    "knip": "^6.14.1",
-    "pg": "^8.21.0",
-    "semantic-release": "^25.0.3",
-    "typescript": "^6.0.3",
-    "yaml": "^2.9.0"
+    "knip": "^6.57.0",
+    "pg": "^8.23.1",
+    "semantic-release": "^25.0.9",
+    "typescript": "^7.1.2",
+    "yaml": "^2.9.1"
   },
   "license": "Apache-2.0",
   "repository": {

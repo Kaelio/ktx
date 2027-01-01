@@ -409,6 +409,7 @@ describe('KtxDescriptionGenerator', () => {
       context: { runId: 'run-1' },
       dataSourceType: 'POSTGRESQL',
       supportsNestedAnalysis: false,
+      relatedTables: { related: [], others: [], keyTargets: new Map() },
       table: {
         catalog: null,
         db: 'public',
@@ -432,6 +433,70 @@ describe('KtxDescriptionGenerator', () => {
     expect(llmRuntime.generateText).not.toHaveBeenCalled();
   });
 
+  it('shows the model the table comment, distinct values and neighboring tables', async () => {
+    const llmRuntime = createLlmProvider('unused');
+    const generateObject = vi.fn(async () => ({
+      tableDescription: 'Hotel bill lines',
+      columns: ['st', 'note', 'tags'].map((name) => ({ name, description: name })),
+    }));
+    llmRuntime.generateObject = generateObject;
+    const connector: KtxScanConnector = {
+      ...createConnector(),
+      sampleTable: vi.fn(async () => ({
+        headers: ['st', 'note', 'tags'],
+        rows: [
+          ['OP', 'x'.repeat(300), { stays: 3n }],
+          ['OP', 'second note', { stays: 3n }],
+          ['CL', null, null],
+          ['', null, null],
+        ],
+        totalRows: 4,
+      })),
+    };
+    await new KtxDescriptionGenerator({
+      llmRuntime,
+      settings: { columnMaxWords: 12, tableMaxWords: 18, dataSourceMaxWords: 24 },
+    }).generateBatchedTableDescriptions({
+      connectionId: 'conn-1',
+      connector,
+      context: { runId: 'run-1' },
+      dataSourceType: 'POSTGRESQL',
+      supportsNestedAnalysis: false,
+      relatedTables: {
+        related: [{ name: 'rsv', columns: ['cnf', 'arr'] }],
+        others: ['rms', 'trc'],
+        keyTargets: new Map([['st', 'states.code']]),
+      },
+      table: {
+        catalog: null,
+        db: 'public',
+        name: 'fol',
+        rawDescriptions: { db: 'Folio lines' },
+        columns: [
+          { name: 'st', type: 'text', rawDescriptions: { db: 'State' } },
+          { name: 'note', type: 'text' },
+          { name: 'tags', type: 'jsonb' },
+        ],
+      },
+    });
+
+    expect(generateObject).toHaveBeenCalledWith(
+      expect.objectContaining({
+        prompt: [
+          'Table: fol - Folio lines',
+          'Data source type: POSTGRESQL',
+          'Columns with sample values:',
+          '- st (text), key to states.code - State: OP, CL',
+          `- note (text): ${'x'.repeat(240)}...`,
+          '- tags (jsonb): {"stays":"3"}',
+          'Related tables:',
+          '- rsv (cnf, arr)',
+          'Other tables: rms, trc',
+        ].join('\n'),
+      }),
+    );
+  });
+
   it('falls back to one column generateText call for each missing structured column', async () => {
     const llmRuntime = createLlmProvider('Fallback status');
     llmRuntime.generateObject = vi.fn(async () => ({
@@ -450,6 +515,7 @@ describe('KtxDescriptionGenerator', () => {
       context: { runId: 'run-1' },
       dataSourceType: 'POSTGRESQL',
       supportsNestedAnalysis: false,
+      relatedTables: { related: [], others: [], keyTargets: new Map() },
       table: {
         catalog: null,
         db: 'public',
@@ -488,6 +554,7 @@ describe('KtxDescriptionGenerator', () => {
       context: { runId: 'run-1' },
       dataSourceType: 'POSTGRESQL',
       supportsNestedAnalysis: false,
+      relatedTables: { related: [], others: [], keyTargets: new Map() },
       table: {
         catalog: null,
         db: 'public',
@@ -713,6 +780,7 @@ describe('KtxDescriptionGenerator resilience', () => {
         context: { runId: 'run-1', signal: controller.signal },
         dataSourceType: 'POSTGRESQL',
         supportsNestedAnalysis: false,
+      relatedTables: { related: [], others: [], keyTargets: new Map() },
         table: {
           catalog: null,
           db: 'public',
@@ -867,6 +935,7 @@ describe('KtxDescriptionGenerator subprocess kill boundary', () => {
       context: { runId: 'run-1' },
       dataSourceType: 'POSTGRESQL',
       supportsNestedAnalysis: false,
+      relatedTables: { related: [], others: [], keyTargets: new Map() },
       table: { catalog: null, db: 'public', name: 'orders', columns: [{ name: 'status', type: 'text' }] },
     });
 
@@ -902,6 +971,7 @@ describe('KtxDescriptionGenerator subprocess kill boundary', () => {
       context: { runId: 'run-1' },
       dataSourceType: 'POSTGRESQL',
       supportsNestedAnalysis: false,
+      relatedTables: { related: [], others: [], keyTargets: new Map() },
       table: { catalog: null, db: 'public', name: 'orders', columns: [{ name: 'status', type: 'text' }] },
     });
 

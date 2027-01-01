@@ -13,6 +13,7 @@ type MysqlTableNameRef = Pick<KtxTableRef, 'name'> & Partial<Pick<KtxTableRef, '
 /** @internal */
 export class KtxMysqlDialect implements KtxSqlDialect {
   readonly type = 'mysql' as const;
+  readonly unquotedNameCase = null;
 
   private readonly typeMappings: Record<string, KtxSchemaDimensionType> = {
     datetime: 'time',
@@ -74,7 +75,7 @@ export class KtxMysqlDialect implements KtxSqlDialect {
       return 'string';
     }
     const lower = nativeType.toLowerCase().trim();
-    if (lower.includes('tinyint(1)')) {
+    if (lower.startsWith('tinyint(1)')) {
       return 'boolean';
     }
     const normalized = lower.includes('(') ? lower.split('(')[0] : lower;
@@ -146,7 +147,7 @@ export class KtxMysqlDialect implements KtxSqlDialect {
   }
 
   getSampleValueAggregation(innerSql: string): string {
-    return `(SELECT GROUP_CONCAT(CAST(value AS CHAR) SEPARATOR CHAR(31)) FROM (${innerSql}) AS relationship_profile_values)`;
+    return `(SELECT GROUP_CONCAT(CAST(value AS CHAR) SEPARATOR 0x1F) FROM (${innerSql}) AS relationship_profile_values)`;
   }
 
   generateCardinalitySampleQuery(tableName: string, columnName: string, sampleSize: number): string {

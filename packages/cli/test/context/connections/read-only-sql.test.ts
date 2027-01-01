@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { KtxExpectedError, KtxQueryError } from '../../../src/errors.js';
 import {
+  assertNoMysqlExecutableComment,
   assertReadOnlySql,
   hoistLeadingCte,
   limitSqlForExecution,
@@ -80,6 +81,37 @@ describe('assertReadOnlySql', () => {
       'Only one SQL statement can be executed.',
     );
   });
+});
+
+describe('assertReadOnlySql with leading parentheses', () => {
+  it.each([
+    '(select 1 as a)',
+    '((select 1 as a))',
+    '(select 1 as a limit 1) union all (select 2 limit 1)',
+    '( -- first branch\n /* note */ ( select 1 ) )',
+    '(with paid as (select 1) select * from paid)',
+  ])('allows %s unchanged', (sql) => {
+    expect(assertReadOnlySql(sql)).toBe(sql);
+  });
+
+  it.each([
+    '(delete from orders)',
+    '((( delete from orders )))',
+    '( /* select */ -- select\n (insert into orders values (1)))',
+    '(drop table orders)',
+    '(values (1))',
+    '(selection)',
+    '((',
+  ])('rejects %s', (sql) => {
+    expect(() => assertReadOnlySql(sql)).toThrow('Only read-only SELECT/WITH queries can be executed locally');
+  });
+
+  it.each(['(select 1); drop table orders', '(select 1; drop table orders)', '((select 1; (delete from orders)))'])(
+    'rejects several statements in %s',
+    (sql) => {
+      expect(() => assertReadOnlySql(sql)).toThrow('Only one SQL statement can be executed.');
+    },
+  );
 });
 
 describe('hoistLeadingCte', () => {
@@ -165,6 +197,12 @@ describe('limitSqlForExecution', () => {
     );
   });
 
+  it('wraps parenthesized UNION branches with a row limit', () => {
+    expect(limitSqlForExecution('(select 1 as a limit 1) union all (select 2 limit 1);', 25)).toBe(
+      'select * from ((select 1 as a limit 1) union all (select 2 limit 1)) as ktx_query_result limit 25',
+    );
+  });
+
   it('drops a trailing semicolon followed by a comment so the subquery stays valid', () => {
     // The single-statement gate accepts `select 1; -- done`; without stripping
     // the terminator the wrapper would embed `select 1; -- done` and comment out
@@ -179,6 +217,36 @@ describe('limitSqlForExecution', () => {
 
   it('drops a trailing line comment with no semicolon before wrapping', () => {
     expect(limitSqlForExecution('select 1 -- done', 5)).toBe('select * from (select 1) as ktx_query_result limit 5');
+  });
+});
+
+describe('assertNoMysqlExecutableComment', () => {
+  // MySQL/MariaDB execute the opener `/*!` or `/*M!` wherever it appears, and
+  // quoting rules are sql_mode-dependent, so the guard refuses the sequence
+  // anywhere rather than trying to decide whether it is inside a string.
+  it('rejects the /*! and /*M! openers anywhere, including evasions', () => {
+    expect(() => assertNoMysqlExecutableComment('select * from (select id from t /*! for update */) q')).toThrow(
+      KtxQueryError,
+    );
+    expect(() => assertNoMysqlExecutableComment('select * from (select id from t /*M! for update */) q')).toThrow(
+      'MySQL conditional comments',
+    );
+    expect(() => assertNoMysqlExecutableComment('select id from t /*!50000 for update */')).toThrow(KtxQueryError);
+    expect(() => assertNoMysqlExecutableComment('select id from t /*m! lock in share mode */')).toThrow(KtxQueryError);
+    // `--` is a comment only when whitespace follows, and quote/backslash
+    // handling varies by sql_mode; refusing the raw sequence covers both.
+    expect(() => assertNoMysqlExecutableComment('select 5--/*!50000 1+*/ 1')).toThrow(KtxQueryError);
+    expect(() => assertNoMysqlExecutableComment("select 'a\\'' /*!50000 , 2*/")).toThrow(KtxQueryError);
+    // The opener is refused even where it genuinely sits inside a quote/comment.
+    expect(() => assertNoMysqlExecutableComment("select '/*! for update */' as s")).toThrow(KtxQueryError);
+    expect(() => assertNoMysqlExecutableComment('select id from t -- /*! for update */\n')).toThrow(KtxQueryError);
+  });
+
+  it('allows ordinary comments and optimizer hints', () => {
+    expect(() => assertNoMysqlExecutableComment('select id from t /* plain */')).not.toThrow();
+    expect(() => assertNoMysqlExecutableComment('select /*+ BKA(t) */ id from t')).not.toThrow();
+    expect(() => assertNoMysqlExecutableComment('select id from t -- a note\n')).not.toThrow();
+    expect(() => assertNoMysqlExecutableComment("select '/* nested */' as s")).not.toThrow();
   });
 });
 

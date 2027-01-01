@@ -405,6 +405,26 @@ describe('KtxSqlServerScanConnector', () => {
     await connector.cleanup();
   });
 
+  it('shares one pool between parallel queries, closes it, and retries a failed connection', async () => {
+    const close = vi.fn(async () => undefined);
+    const createPool = vi
+      .fn<KtxSqlServerPoolFactory['createPool']>()
+      .mockRejectedValueOnce(new Error('server is starting'))
+      .mockImplementation(async (config) => ({ ...(await fakePoolFactory().createPool(config)), close }));
+    const connector = new KtxSqlServerScanConnector({
+      connectionId: 'warehouse',
+      connection: { driver: 'sqlserver', host: 'db.example.test', database: 'analytics', username: 'reader' },
+      poolFactory: { createPool },
+    });
+
+    await expect(connector.listSchemas()).rejects.toThrow('server is starting');
+    await Promise.all([connector.listSchemas(), connector.listSchemas(), connector.listTables(['dbo'])]);
+    await connector.cleanup();
+
+    expect(createPool).toHaveBeenCalledTimes(2);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
   it('sets requestTimeout to the resolved deadline and maps an ETIMEOUT to KtxQueryError', async () => {
     expect(
       sqlServerConnectionPoolConfigFromConfig({
@@ -449,6 +469,30 @@ describe('KtxSqlServerScanConnector', () => {
     );
     await expect(execution).rejects.toBeInstanceOf(KtxQueryError);
     await expect(execution).rejects.toThrow('query exceeded 5s');
+  });
+
+  it.each([
+    { reason: 'key columns with different collations', fields: { code: 'EREQUEST', number: 468, class: 16 }, rejected: true },
+    { reason: 'a missing permission', fields: { code: 'EREQUEST', number: 229, class: 14 }, rejected: false },
+    { reason: 'a deadlock', fields: { code: 'EREQUEST', number: 1205, class: 13 }, rejected: false },
+    { reason: 'a lost connection', fields: { code: 'EREQUEST' }, rejected: false },
+  ])('reports $reason as KtxQueryError: $rejected', async ({ fields, rejected }) => {
+    const request = {
+      input: vi.fn(() => request),
+      query: vi.fn().mockRejectedValue(Object.assign(new Error('driver message'), fields)),
+    };
+    const connector = new KtxSqlServerScanConnector({
+      connectionId: 'warehouse',
+      connection: { driver: 'sqlserver', host: 'db.example.test', database: 'analytics', username: 'reader' },
+      poolFactory: { createPool: async () => ({ request: () => request, close: async () => undefined }) },
+    });
+
+    const error = await connector
+      .executeReadOnly({ connectionId: 'warehouse', sql: 'select 1 AS one' }, { runId: 'scan-run-1' })
+      .catch((caught: unknown) => caught);
+
+    expect(error instanceof KtxQueryError).toBe(rejected);
+    expect(error).toMatchObject({ message: 'driver message' });
   });
 
   it('hoists leading CTEs before applying the SQL Server TOP wrapper', async () => {

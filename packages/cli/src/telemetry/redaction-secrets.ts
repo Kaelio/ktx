@@ -69,7 +69,6 @@ function collectLlmSecrets(project: TelemetryRedactionProject, env: NodeJS.Proce
 
 function collectEmbeddingSecrets(project: TelemetryRedactionProject, env: NodeJS.ProcessEnv, values: string[]): void {
   collectFromRecord(project.config.ingest.embeddings, env, values);
-  collectFromRecord(project.config.scan.enrichment.embeddings, env, values);
 }
 
 function collectConnectionSecrets(

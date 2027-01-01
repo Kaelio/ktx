@@ -73,11 +73,12 @@ async function runSetupSmoke(projectDir) {
       '--skip-databases',
       '--skip-sources',
       '--skip-agents',
+      '--skip-embeddings',
     ],
     { timeoutMs: 600_000 },
   );
   requireSuccess('ktx setup codex backend', result);
-  if (!result.stdout.includes('LLM ready: yes (codex, gpt-5.5)')) {
+  if (!result.stdout.includes('LLM ready: yes (codex, gpt-6.2-sol)')) {
     throw new Error(`setup did not report Codex LLM readiness\nstdout:\n${result.stdout}`);
   }
 }
@@ -90,12 +91,12 @@ async function runRuntimeSmoke(projectDir) {
   const runtime = new CodexKtxLlmRuntime({
     projectDir,
     modelSlots: {
-      default: 'gpt-5.5',
-      triage: 'gpt-5.5',
-      candidateExtraction: 'gpt-5.5',
-      curator: 'gpt-5.5',
-      reconcile: 'gpt-5.5',
-      repair: 'gpt-5.5',
+      default: 'gpt-6.2-sol',
+      triage: 'gpt-6.2-sol',
+      candidateExtraction: 'gpt-6.2-sol',
+      curator: 'gpt-6.2-sol',
+      reconcile: 'gpt-6.2-sol',
+      repair: 'gpt-6.2-sol',
     },
   });
 

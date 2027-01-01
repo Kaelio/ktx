@@ -1,14 +1,14 @@
 [project]
 name = "ktx-sl"
-version = "0.16.0"
+version = "0.21.0"
 description = "Agent-first semantic layer engine with aggregate locality"
 readme = "README.md"
 requires-python = ">=3.13"
 license = "Apache-2.0"
 dependencies = [
-  "sqlglot>=30",
-  "pydantic>=2",
-  "pyyaml>=6",
+  "sqlglot>=30.41.0",
+  "pydantic>=2.14.4",
+  "pyyaml>=6.0.5",
 ]
 
 [project.urls]
@@ -18,13 +18,13 @@ Issues = "https://github.com/kaelio/ktx/issues"
 
 [project.optional-dependencies]
 dev = [
-  "pytest>=8",
+  "pytest>=9.2.0",
   "pytest-cov",
   "ruff",
   "pre-commit",
 ]
 tpch = [
-  "duckdb>=1.0",
+  "duckdb>=2.0.1",
 ]
 
 [tool.pytest.ini_options]
@@ -54,6 +54,6 @@ packages = ["semantic_layer"]
 
 [dependency-groups]
 dev = [
-  "pytest>=9.0.2",
+  "pytest>=9.2.0",
   "pytest-cov>=7.1.0",
 ]

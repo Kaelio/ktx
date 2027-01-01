@@ -1,9 +1,10 @@
-import { createClient } from '@clickhouse/client';
+import { ClickHouseError, createClient } from '@clickhouse/client';
 import { getSqlDialectForDriver } from '../../context/connections/dialects.js';
 import { resolveQueryDeadlineMs, queryDeadlineExceededError } from '../../context/connections/query-deadline.js';
 import { assertReadOnlySql, limitSqlForExecution } from '../../context/connections/read-only-sql.js';
 import { connectorTestFailure, createKtxConnectorCapabilities, type KtxConnectorTestResult, type KtxColumnSampleInput, type KtxColumnSampleResult, type KtxColumnStatsInput, type KtxColumnStatsResult, type KtxQueryResult, type KtxReadOnlyQueryInput, type KtxScanConnector, type KtxScanContext, type KtxScanInput, type KtxSchemaColumn, type KtxSchemaSnapshot, type KtxSchemaTable, type KtxTableRef, type KtxTableSampleInput, type KtxTableListEntry, type KtxTableSampleResult } from '../../context/scan/types.js';
 import { scopedTableNames } from '../../context/scan/table-ref.js';
+import { KtxQueryError } from '../../errors.js';
 import { resolveStringReference } from '../shared/string-reference.js';
 import { Agent as HttpsAgent } from 'node:https';
 
@@ -92,6 +93,7 @@ interface ClickHouseTableRow {
   name: string;
   engine: string;
   comment: string;
+  total_rows: string | number | null;
 }
 
 interface ClickHouseColumnRow {
@@ -100,14 +102,6 @@ interface ClickHouseColumnRow {
   name: string;
   type: string;
   comment: string;
-  is_in_primary_key: number;
-}
-
-interface ClickHouseRowCountRow {
-  database?: string;
-  table?: string;
-  row_count?: string | number;
-  count?: string | number;
 }
 
 interface ClickHouseDatabaseRow {
@@ -160,6 +154,12 @@ function isClickHouseTimeoutError(error: unknown): boolean {
   return typeof message === 'string' && (/\bCode:\s*159\b/.test(message) || message.includes('TIMEOUT_EXCEEDED'));
 }
 
+// Error code 164 also covers writes and attempts to change `readonly` itself,
+// which readonly = 2 refuses too.
+function isClickHouseSettingRefusedError(error: unknown): boolean {
+  return error instanceof Error && /Cannot modify '(?!readonly')\w+' setting in readonly mode/.test(error.message);
+}
+
 function parseClickHouseUrl(url: string): Partial<KtxClickHouseConnectionConfig> {
   const parsed = new URL(url);
   return {
@@ -171,6 +171,9 @@ function parseClickHouseUrl(url: string): Partial<KtxClickHouseConnectionConfig>
     ssl: parsed.protocol === 'https:' || parsed.searchParams.get('ssl') === 'true',
   };
 }
+
+// A materialized view without a TO table stores its rows in a hidden table, which repeats the view.
+const NOT_VIEW_STORAGE = "NOT startsWith(name, '.inner') AND NOT startsWith(name, '.tmp.inner')";
 
 function tableKind(engine: string): KtxSchemaTable['kind'] {
   return engine === 'View' || engine === 'MaterializedView' ? 'view' : 'table';
@@ -350,10 +353,11 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
     }
     const tables = await this.queryEachRow<ClickHouseTableRow>(
       `
-      SELECT database, name, engine, comment
+      SELECT database, name, engine, comment, total_rows
       FROM system.tables
       WHERE database IN {databases:Array(String)}
         AND engine NOT IN ('Dictionary')
+        AND ${NOT_VIEW_STORAGE}
         ${tableNameClause}
       ORDER BY database, name
       `,
@@ -361,22 +365,11 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
     );
     const columns = await this.queryEachRow<ClickHouseColumnRow>(
       `
-      SELECT database, table, name, type, comment, is_in_primary_key
+      SELECT database, table, name, type, comment
       FROM system.columns
       WHERE database IN {databases:Array(String)}
         ${columnTableNameClause}
       ORDER BY database, table, position
-      `,
-      queryParams,
-    );
-    const rowCounts = await this.queryEachRow<ClickHouseRowCountRow>(
-      `
-      SELECT database, table, sum(rows) AS row_count
-      FROM system.parts
-      WHERE database IN {databases:Array(String)}
-        AND active = 1
-        ${columnTableNameClause}
-      GROUP BY database, table
       `,
       queryParams,
     );
@@ -385,16 +378,10 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
       const key = clickHouseTableKey(column.database ?? this.clientConfig.database, column.table);
       columnsByTable.set(key, [...(columnsByTable.get(key) ?? []), column]);
     }
-    const rowCountByTable = new Map(
-      rowCounts.map((row) => [
-        clickHouseTableKey(row.database ?? this.clientConfig.database, String(row.table)),
-        Number(row.row_count ?? 0),
-      ]),
-    );
     const schemaTables = tables.map((table) => {
       const database = table.database ?? this.clientConfig.database;
       const key = clickHouseTableKey(database, table.name);
-      return this.toSchemaTable(database, table, columnsByTable.get(key) ?? [], rowCountByTable.get(key) ?? 0);
+      return this.toSchemaTable(database, table, columnsByTable.get(key) ?? []);
     });
 
     return {
@@ -490,11 +477,10 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
   async getTableRowCount(tableName: string): Promise<number> {
     const result = await this.query(
       `
-      SELECT sum(rows) AS count
-      FROM system.parts
+      SELECT total_rows AS count
+      FROM system.tables
       WHERE database = {database:String}
-        AND table = {table:String}
-        AND active = 1
+        AND name = {table:String}
       `,
       { database: this.clientConfig.database, table: tableName },
     );
@@ -529,6 +515,7 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
       SELECT database, name, engine
       FROM system.tables
       WHERE database IN ({schemas:Array(String)})
+        AND ${NOT_VIEW_STORAGE}
       ORDER BY database, name
       `,
       { schemas: filterSchemas },
@@ -556,7 +543,6 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
     database: string,
     table: ClickHouseTableRow,
     columns: ClickHouseColumnRow[],
-    estimatedRows: number,
   ): KtxSchemaTable {
     const kind = tableKind(table.engine);
     return {
@@ -565,7 +551,7 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
       name: table.name,
       kind,
       comment: table.comment || null,
-      estimatedRows: kind === 'view' ? null : estimatedRows,
+      estimatedRows: kind === 'view' || table.total_rows === null ? null : Number(table.total_rows),
       columns: columns.map((column) => this.toSchemaColumn(column)),
       foreignKeys: [],
     };
@@ -578,7 +564,8 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
       normalizedType: this.dialect.mapDataType(column.type),
       dimensionType: this.dialect.mapToDimensionType(column.type),
       nullable: isNullableClickHouseType(column.type),
-      primaryKey: column.is_in_primary_key === 1,
+      // ClickHouse sorts by its primary key and allows repeats, so it doesn't identify a row.
+      primaryKey: false,
       comment: column.comment || null,
     };
   }
@@ -624,34 +611,47 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
   }
 
   private async queryEachRow<T>(sql: string, params?: Record<string, unknown>): Promise<T[]> {
-    const client = await this.clientForQuery();
-    const resultSet = await client.query({
-      query: assertReadOnlySql(sql),
-      format: 'JSONEachRow',
-      ...(params ? { query_params: params } : {}),
-    });
-    return (await resultSet.json()) as T[];
+    return (await this.queryJson(sql, 'JSONEachRow', params)) as T[];
   }
 
   private async query(sql: string, params?: Record<string, unknown>): Promise<Omit<KtxQueryResult, 'rowCount'>> {
+    const response = (await this.queryJson(sql, 'JSONCompact', params)) as ClickHouseCompactResponse;
+    const meta = response.meta ?? [];
+    return {
+      headers: meta.map((field) => field.name),
+      headerTypes: meta.map((field) => field.type),
+      rows: response.data ?? [],
+      totalRows: response.rows ?? response.data?.length ?? 0,
+    };
+  }
+
+  private async queryJson(
+    sql: string,
+    format: 'JSONEachRow' | 'JSONCompact',
+    params?: Record<string, unknown>,
+  ): Promise<unknown> {
     const client = await this.clientForQuery();
     try {
       const resultSet = await client.query({
         query: assertReadOnlySql(sql),
-        format: 'JSONCompact',
+        format,
         ...(params ? { query_params: params } : {}),
       });
-      const response = (await resultSet.json()) as ClickHouseCompactResponse;
-      const meta = response.meta ?? [];
-      return {
-        headers: meta.map((field) => field.name),
-        headerTypes: meta.map((field) => field.type),
-        rows: response.data ?? [],
-        totalRows: response.rows ?? response.data?.length ?? 0,
-      };
+      return await resultSet.json();
     } catch (error) {
       if (isClickHouseTimeoutError(error)) {
         throw queryDeadlineExceededError(this.deadlineMs, { cause: error });
+      }
+      if (isClickHouseSettingRefusedError(error)) {
+        throw new KtxQueryError(
+          `ClickHouse user "${this.clientConfig.username}" has readonly = 1, which refuses the query settings ktx needs. ` +
+            'Set readonly = 2 for this user: it still blocks writes, but allows settings.',
+          { cause: error },
+        );
+      }
+      // The server returned this error; a dropped connection is a plain Error.
+      if (error instanceof ClickHouseError) {
+        throw new KtxQueryError(error.message, { cause: error });
       }
       throw error;
     }

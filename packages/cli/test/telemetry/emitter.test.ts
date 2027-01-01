@@ -19,6 +19,7 @@ vi.mock('posthog-node', () => ({
     return {
       capture: (event: unknown) => captures.push(event),
       shutdown,
+      on: vi.fn(),
     };
   }),
 }));

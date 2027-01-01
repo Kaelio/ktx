@@ -2,9 +2,8 @@ import type { KtxSqlQueryExecutorPort } from '../../context/connections/query-ex
 import { KtxExpectedError, KtxQueryError, isNativeProgrammingFault } from '../../errors.js';
 import { isDatabaseDriver, normalizeConnectionDriver } from '../../connection-drivers.js';
 import { sqlDialectNotes } from '../../context/sql-analysis/dialect-notes.js';
-import type { KtxProjectConnectionConfig } from '../../context/project/config.js';
 import { executeProjectRawSql } from '../../context/connections/project-sql-executor.js';
-import { federatedConnectionListing } from '../../context/connections/federation.js';
+import { FEDERATED_CONNECTION_ID, federatedConnectionListing } from '../../context/connections/federation.js';
 import { projectAllowsRawSql, restrictedFederatedMemberIds } from '../../context/connections/query-policy.js';
 import {
   type LocalConnectionInfo,
@@ -22,6 +21,7 @@ import { compileLocalSlQuery } from '../../context/sl/local-query.js';
 import { createKtxDictionarySearchService } from '../../context/sl/dictionary-search.js';
 import { readLocalSlSource } from '../../context/sl/local-sl.js';
 import { assertSafeConnectionId } from '../../context/sl/source-files.js';
+import { resolveConfiguredConnection } from '../../context/connections/resolve-connection.js';
 import { assertConfiguredConnectionId } from '../../context/connections/configured-connections.js';
 import { readLocalKnowledgePage, searchLocalKnowledgePages } from '../wiki/local-knowledge.js';
 import type { KtxMcpContextPorts, KtxMcpProgressCallback, KtxSqlExecutionResponse } from './types.js';
@@ -88,12 +88,22 @@ async function executeValidatedReadOnlySql(
 
 /** @internal Resolves a connection's dialect SQL notes; throws KtxExpectedError for an unknown or non-SQL-warehouse connection. */
 export function resolveDialectNotesForConnection(
-  connectionId: string,
-  connection: KtxProjectConnectionConfig | undefined,
+  project: Pick<KtxLocalProject, 'config' | 'projectDir'>,
+  requestedId: string,
 ): { connectionId: string; dialect: string; notes: string } {
-  if (!connection) {
-    throw new KtxExpectedError(`Connection "${connectionId}" is not configured in ktx.yaml`);
+  if (requestedId === FEDERATED_CONNECTION_ID) {
+    const federated = federatedConnectionListing(project.config.connections, project.projectDir);
+    if (!federated) {
+      throw new KtxExpectedError(
+        `Connection "${FEDERATED_CONNECTION_ID}" exists only when ktx.yaml has at least two databases that DuckDB can attach.`,
+      );
+    }
+    const dialect = sqlAnalysisDialectForDriver(federated.driver);
+    // Member databases are attached under their connection ids, so the generic duckdb table-name advice needs the hint.
+    return { connectionId: federated.id, dialect, notes: `${federated.hint}\n\n${sqlDialectNotes(dialect)}` };
   }
+  const connectionId = assertSafeConnectionId(requestedId);
+  const connection = resolveConfiguredConnection(project.config, connectionId);
   const driver = normalizeConnectionDriver(connection);
   if (!isDatabaseDriver(driver)) {
     throw new KtxExpectedError(
@@ -198,6 +208,7 @@ export function createLocalProjectMcpContextPorts(
             execute: Boolean(options.queryExecutor),
             maxRows: input.query.limit,
             queryExecutor: options.queryExecutor,
+            sqlAnalysis: options.sqlAnalysis,
             onProgress: executionOptions?.onProgress,
           });
         } catch (error) {
@@ -222,8 +233,7 @@ export function createLocalProjectMcpContextPorts(
     },
     dialectNotes: {
       async read(input) {
-        const connectionId = assertSafeConnectionId(input.connectionId);
-        return resolveDialectNotesForConnection(connectionId, project.config.connections[connectionId]);
+        return resolveDialectNotesForConnection(project, input.connectionId);
       },
     },
   };

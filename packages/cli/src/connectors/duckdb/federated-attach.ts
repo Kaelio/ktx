@@ -7,9 +7,16 @@ import {
 import { duckDbDatabasePathFromConfig, type KtxDuckDbConnectionConfig } from '../../connectors/duckdb/connector.js';
 import type { FederatedMember } from '../../context/connections/federation.js';
 
-function kvKeyword(value: string): string {
-  // libpq/DuckDB key-value values quote with single quotes and backslash-escape.
-  return /[\s'\\]/.test(value) ? `'${value.replaceAll('\\', '\\\\').replaceAll("'", "\\'")}'` : value;
+export interface FederatedAttachTarget {
+  path: string;
+  /** Connection details of a server member, passed as a temporary DuckDB secret. */
+  secret?: Record<string, string>;
+}
+
+function definedValues(values: Record<string, string | number | undefined>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(values).flatMap(([key, value]) => (value ? [[key, String(value)]] : [])),
+  );
 }
 
 function withRequiredSslMode(connectionString: string): string {
@@ -23,49 +30,40 @@ function withRequiredSslMode(connectionString: string): string {
   return url.toString();
 }
 
-function postgresAttachString(member: FederatedMember, env: NodeJS.ProcessEnv): string {
+function postgresAttachSecret(member: FederatedMember, env: NodeJS.ProcessEnv): Record<string, string> {
   const cfg = postgresPoolConfigFromConfig({
     connectionId: member.connectionId,
     connection: member.connection as KtxPostgresConnectionConfig,
     env,
   });
   if (cfg.connectionString) {
-    return cfg.ssl ? withRequiredSslMode(cfg.connectionString) : cfg.connectionString;
+    return { uri: cfg.ssl ? withRequiredSslMode(cfg.connectionString) : cfg.connectionString };
   }
-  const parts: string[] = [];
-  if (cfg.host) parts.push(`host=${kvKeyword(cfg.host)}`);
-  if (cfg.port) parts.push(`port=${cfg.port}`);
-  if (cfg.database) parts.push(`dbname=${kvKeyword(cfg.database)}`);
-  if (cfg.user) parts.push(`user=${kvKeyword(cfg.user)}`);
-  if (cfg.password) parts.push(`password=${kvKeyword(cfg.password)}`);
-  if (cfg.ssl) {
-    parts.push('sslmode=require');
-  }
-  if (cfg.options) {
-    parts.push(`options=${kvKeyword(cfg.options)}`);
-  }
-  return parts.join(' ');
+  return definedValues({
+    host: cfg.host,
+    port: cfg.port,
+    dbname: cfg.database,
+    user: cfg.user,
+    password: cfg.password,
+    sslmode: cfg.ssl ? 'require' : undefined,
+    options: cfg.options,
+  });
 }
 
-function mysqlAttachString(member: FederatedMember, env: NodeJS.ProcessEnv): string {
+function mysqlAttachSecret(member: FederatedMember, env: NodeJS.ProcessEnv): Record<string, string> {
   const cfg = mysqlConnectionPoolConfigFromConfig({
     connectionId: member.connectionId,
     connection: member.connection as KtxMysqlConnectionConfig,
     env,
   });
-  const parts: string[] = [
-    `host=${kvKeyword(cfg.host)}`,
-    `port=${cfg.port}`,
-    `database=${kvKeyword(cfg.database)}`,
-    `user=${kvKeyword(cfg.user)}`,
-  ];
-  if (cfg.password) {
-    parts.push(`password=${kvKeyword(cfg.password)}`);
-  }
-  if (cfg.ssl) {
-    parts.push('ssl_mode=REQUIRED');
-  }
-  return parts.join(' ');
+  return definedValues({
+    host: cfg.host,
+    port: cfg.port,
+    database: cfg.database,
+    user: cfg.user,
+    password: cfg.password,
+    ssl_mode: cfg.ssl ? 'REQUIRED' : undefined,
+  });
 }
 
 /**
@@ -73,24 +71,28 @@ function mysqlAttachString(member: FederatedMember, env: NodeJS.ProcessEnv): str
  * DuckDB's ATTACH wants for that driver, reusing each connector's canonical
  * resolver so federation and standalone scans agree on config interpretation.
  */
-export function federatedAttachTarget(member: FederatedMember, env: NodeJS.ProcessEnv): string {
+export function federatedAttachTarget(member: FederatedMember, env: NodeJS.ProcessEnv): FederatedAttachTarget {
   switch (member.driver.toLowerCase()) {
     case 'duckdb':
-      return duckDbDatabasePathFromConfig({
-        connectionId: member.connectionId,
-        projectDir: member.projectDir,
-        connection: member.connection as KtxDuckDbConnectionConfig,
-      });
+      return {
+        path: duckDbDatabasePathFromConfig({
+          connectionId: member.connectionId,
+          projectDir: member.projectDir,
+          connection: member.connection as KtxDuckDbConnectionConfig,
+        }),
+      };
     case 'sqlite':
-      return sqliteDatabasePathFromConfig({
-        connectionId: member.connectionId,
-        projectDir: member.projectDir,
-        connection: member.connection as KtxSqliteConnectionConfig,
-      });
+      return {
+        path: sqliteDatabasePathFromConfig({
+          connectionId: member.connectionId,
+          projectDir: member.projectDir,
+          connection: member.connection as KtxSqliteConnectionConfig,
+        }),
+      };
     case 'postgres':
-      return postgresAttachString(member, env);
+      return { path: '', secret: postgresAttachSecret(member, env) };
     case 'mysql':
-      return mysqlAttachString(member, env);
+      return { path: '', secret: mysqlAttachSecret(member, env) };
     default:
       throw new Error(`Driver "${member.driver}" cannot be attached by DuckDB federation.`);
   }

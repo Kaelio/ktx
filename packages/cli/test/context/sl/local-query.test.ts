@@ -68,6 +68,30 @@ grain: []
     await rm(tempDir, { recursive: true, force: true });
   });
 
+  it('leaves a table without columns out of the planner input', async () => {
+    await project.fileStore.writeFile(
+      'semantic-layer/warehouse/_schema/public.yaml',
+      `tables:
+  empty_table:
+    table: public.empty_table
+    columns: []
+`,
+      'ktx',
+      'ktx@example.com',
+      'Add manifest',
+    );
+
+    await compileLocalSlQuery(project, {
+      connectionId: 'warehouse',
+      query: { measures: ['orders.order_count'], dimensions: [] },
+      compute,
+    });
+
+    expect(compute.query).toHaveBeenCalledWith(
+      expect.objectContaining({ sources: [expect.objectContaining({ name: 'orders' })] }),
+    );
+  });
+
   it('injects predefined_measures_only when the connection query_policy is semantic-layer-only', async () => {
     project.config.connections.warehouse = { driver: 'postgres', query_policy: 'semantic-layer-only' };
 
@@ -325,6 +349,7 @@ grain: []
       execute: true,
       maxRows: 10,
       queryExecutor,
+      sqlAnalysis: { analyzeForFingerprint: vi.fn(), analyzeBatch: vi.fn(), validateReadOnly: vi.fn(async () => ({ ok: true })) },
     });
 
     expect(queryExecutor.execute).toHaveBeenCalledWith({
@@ -367,6 +392,7 @@ grain: []
       execute: true,
       maxRows: 10,
       queryExecutor,
+      sqlAnalysis: { analyzeForFingerprint: vi.fn(), analyzeBatch: vi.fn(), validateReadOnly: vi.fn(async () => ({ ok: true })) },
       onProgress: (event) => {
         progress.push({ progress: event.progress, message: event.message });
       },
@@ -390,6 +416,39 @@ grain: []
         execute: true,
       }),
     ).rejects.toThrow('Local semantic-layer execution requires a query executor.');
+  });
+
+  it('runs the read-only guard on compiled SQL and refuses a non-read-only result', async () => {
+    const queryExecutor = { execute: vi.fn() };
+    const validateReadOnly = vi.fn(async () => ({ ok: false, error: 'SQL takes a lock.' }));
+
+    await expect(
+      compileLocalSlQuery(project, {
+        connectionId: 'warehouse',
+        query: { measures: ['orders.order_count'], dimensions: ['orders.status'] },
+        compute,
+        execute: true,
+        queryExecutor,
+        sqlAnalysis: { analyzeForFingerprint: vi.fn(), analyzeBatch: vi.fn(), validateReadOnly },
+      }),
+    ).rejects.toThrow('SQL takes a lock.');
+    expect(validateReadOnly).toHaveBeenCalledWith(
+      'select status, count(*) as order_count from public.orders group by status',
+      'postgres',
+    );
+    expect(queryExecutor.execute).not.toHaveBeenCalled();
+  });
+
+  it('requires a SQL-analysis port for executed mode', async () => {
+    await expect(
+      compileLocalSlQuery(project, {
+        connectionId: 'warehouse',
+        query: { measures: ['orders.order_count'], dimensions: [] },
+        compute,
+        execute: true,
+        queryExecutor: { execute: vi.fn() },
+      }),
+    ).rejects.toThrow('requires a SQL-analysis port');
   });
 
   it('requires connectionId, listing the configured connections, when several exist', async () => {

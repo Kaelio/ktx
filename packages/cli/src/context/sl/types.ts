@@ -28,6 +28,8 @@ export interface SemanticLayerSource {
     relationship: string;
     alias?: string;
     source?: string;
+    /** Share of this source's rows that match no row in `to`, as of the last scan. */
+    unmatched_row_share?: number;
   }>;
   measures: Array<{
     name: string;
@@ -70,7 +72,7 @@ export type ResolvedSemanticLayerSource = Omit<
   table?: string;
   sql?: string;
   columns: Array<SemanticLayerColumn & { type: string }>;
-  joins: Array<Omit<SemanticLayerJoin, 'source'>>;
+  joins: Array<Omit<SemanticLayerJoin, 'source' | 'unmatched_row_share'>>;
 };
 
 export interface SemanticLayerQueryInput {

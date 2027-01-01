@@ -1,6 +1,8 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { parse as parseYaml } from 'yaml';
+import { dbtTableName } from '../../dbt-shared/refs.js';
+import { readMetricflowDefinitions } from './latest-spec.js';
 
 interface ParsedMetricFlowSemanticModel {
   /** Path relative to stagedDir, e.g. "models/orders.yml". */
@@ -54,7 +56,7 @@ async function collectYamlFiles(stagedDir: string): Promise<string[]> {
       continue;
     }
     const abs = join(entry.parentPath, entry.name);
-    paths.push(relative(stagedDir, abs));
+    paths.push(relative(stagedDir, abs).replace(/\\/g, '/'));
   }
   paths.sort();
   return paths;
@@ -68,19 +70,6 @@ function asStringArray(value: unknown): string[] {
     return [value];
   }
   return [];
-}
-
-/** Extract `ref('x')` / `source('s','t')` / literal from a MetricFlow `model:` field. */
-function extractModelRef(modelStr: string): string {
-  const refMatch = modelStr.match(/ref\s*\(\s*['"]([^'"]+)['"]\s*\)/);
-  if (refMatch) {
-    return refMatch[1];
-  }
-  const sourceMatch = modelStr.match(/source\s*\(\s*['"][^'"]+['"]\s*,\s*['"]([^'"]+)['"]\s*\)/);
-  if (sourceMatch) {
-    return sourceMatch[1];
-  }
-  return modelStr;
 }
 
 interface RawSemanticModel {
@@ -98,7 +87,7 @@ interface RawMetric {
   type?: unknown;
   type_params?: {
     measure?: unknown;
-    metrics?: Array<{ name?: unknown }>;
+    metrics?: unknown[];
     numerator?: unknown;
     denominator?: unknown;
     conversion_type_params?: {
@@ -127,8 +116,9 @@ function extractReferencedMetricNames(m: RawMetric): string[] {
   const tp = m.type_params ?? {};
   const names: string[] = [];
   for (const ref of tp.metrics ?? []) {
-    if (ref && typeof ref.name === 'string') {
-      names.push(ref.name);
+    const name = extractMeasureFromInput(ref);
+    if (name) {
+      names.push(name);
     }
   }
   const num = extractMeasureFromInput(tp.numerator);
@@ -167,7 +157,7 @@ function parseSemanticModel(sm: RawSemanticModel, path: string): ParsedMetricFlo
   )
     .map((d) => d.name)
     .sort();
-  const modelRef = typeof sm.model === 'string' ? extractModelRef(sm.model) : '';
+  const modelRef = typeof sm.model === 'string' ? (dbtTableName(sm.model) ?? sm.model) : '';
   const extendsFrom = asStringArray(sm.extends);
   const defaultTimeDimension =
     typeof sm.defaults?.agg_time_dimension === 'string' ? sm.defaults.agg_time_dimension : null;
@@ -211,22 +201,20 @@ export async function parseMetricFlowStagedDir(stagedDir: string): Promise<Parse
   for (const path of allPaths) {
     const body = await readFile(join(stagedDir, path), 'utf-8');
     files.push({ path, content: body });
-    let yaml: RawYaml | null;
+    let yaml: unknown;
     try {
-      yaml = parseYaml(body) as RawYaml | null;
+      yaml = parseYaml(body);
     } catch {
-      yaml = null;
-    }
-    if (!yaml || typeof yaml !== 'object') {
       continue;
     }
-    for (const sm of yaml.semantic_models ?? []) {
+    const definitions: RawYaml = readMetricflowDefinitions(yaml);
+    for (const sm of definitions.semantic_models ?? []) {
       const parsed = parseSemanticModel(sm, path);
       if (parsed) {
         semanticModels.push(parsed);
       }
     }
-    for (const m of yaml.metrics ?? []) {
+    for (const m of definitions.metrics ?? []) {
       const parsed = parseMetric(m, path);
       if (parsed) {
         metrics.push(parsed);

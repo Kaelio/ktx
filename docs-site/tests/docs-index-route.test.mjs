@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFile, writeFile } from "node:fs/promises";
+import { access, readFile, writeFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import { dirname, join } from "node:path";
@@ -12,6 +12,8 @@ import { fileURLToPath } from "node:url";
 
 const configuredDocsSiteUrl = process.env.DOCS_SITE_URL;
 const docsBasePath = "/ktx";
+// Spawned directly because a package-manager wrapper can exit without stopping the server.
+const nextBin = fileURLToPath(import.meta.resolve("next/dist/bin/next"));
 let docsSiteUrl = configuredDocsSiteUrl;
 let docsServer;
 let docsServerOutput = "";
@@ -74,8 +76,8 @@ before(async () => {
   const port = await getAvailablePort();
   docsSiteUrl = `http://127.0.0.1:${port}`;
   docsServer = spawn(
-    "pnpm",
-    ["exec", "next", "dev", "--hostname", "127.0.0.1", "--port", `${port}`],
+    process.execPath,
+    [nextBin, "dev", "--hostname", "127.0.0.1", "--port", `${port}`],
     {
       cwd: docsSiteDir,
       env: { ...process.env, NEXT_TELEMETRY_DISABLED: "1" },
@@ -220,6 +222,53 @@ test("/ktx/api/search returns docs search results", async () => {
     ),
     "search should return at least one docs result",
   );
+});
+
+test("docs pages link to their source and a prefilled docs issue", async () => {
+  const issueForm = await readFile(
+    new URL("../../.github/ISSUE_TEMPLATE/docs_feedback.yml", import.meta.url),
+    "utf8",
+  );
+
+  for (const slug of ["getting-started/introduction", "cli-reference/ktx"]) {
+    const url = `${docsBasePath}/docs/${slug}`;
+    const html = await (await fetch(`${docsSiteUrl}${url}`)).text();
+
+    const editPath = html.match(
+      /href="https:\/\/github\.com\/Kaelio\/ktx\/edit\/main\/([^"]+)"/,
+    )?.[1];
+    assert.ok(editPath, `${slug} should link to its source`);
+    await access(new URL(`../../${editPath}`, import.meta.url));
+
+    const issueHref = html
+      .match(/href="(https:\/\/github\.com\/Kaelio\/ktx\/issues\/new[^"]+)"/)?.[1]
+      ?.replaceAll("&amp;", "&");
+    assert.ok(issueHref, `${slug} should link to a new issue`);
+    const params = new URL(issueHref).searchParams;
+    assert.equal(params.get("template"), "docs_feedback.yml");
+    assert.match(params.get("title") ?? "", /^\[docs\] ./);
+    assert.equal(params.get("page"), `https://docs.kaelio.com${url}`);
+    assert.match(issueForm, /id: page\n/);
+  }
+});
+
+test("docs page actions link to Markdown that the site serves", async () => {
+  for (const slug of ["getting-started/introduction", "cli-reference/ktx"]) {
+    const html = await (
+      await fetch(`${docsSiteUrl}${docsBasePath}/docs/${slug}`)
+    ).text();
+
+    // The menu is closed on load, so its link is only in the component's props.
+    const markdownHref = html.match(
+      /\\"markdownHref\\":\\"([^"\\]+)\\"/,
+    )?.[1];
+    assert.ok(markdownHref, `${slug} should pass a Markdown link to its menu`);
+
+    const response = await fetch(new URL(markdownHref, docsSiteUrl));
+    assert.equal(response.status, 200, `${markdownHref} should be served`);
+    assert.match(response.headers.get("content-type") ?? "", /text\/markdown/);
+    assert.match(await response.text(), /^# /);
+  }
 });
 
 test("ktx.sh canonicalizes to a single /ktx basePath on the docs host", async () => {

@@ -13,14 +13,14 @@ Issues = "https://github.com/kaelio/ktx/issues"
 
 [dependency-groups]
 dev = [
-  "pre-commit>=4.6.0",
-  "pytest>=9.0.2",
+  "pre-commit>=4.7.0",
+  "pytest>=9.2.0",
   "pytest-cov>=7.1.0",
-  "ruff>=0.8.4",
+  "ruff>=0.17.8",
 ]
 
 [tool.uv]
-required-version = "0.11.11"
+required-version = "0.14.0"
 
 [[tool.uv.index]]
 name = "pytorch-cpu"
@@ -43,3 +43,6 @@ testpaths = [
   "python/ktx-sl/tests",
   "python/ktx-daemon/tests",
 ]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

@@ -170,13 +170,6 @@ async function persistEmbeddingConfig(projectDir: string, embeddings: KtxProject
       ...project.config.ingest,
       embeddings,
     },
-    scan: {
-      ...project.config.scan,
-      enrichment: {
-        ...project.config.scan.enrichment,
-        embeddings,
-      },
-    },
   };
   await writeFile(project.configPath, serializeKtxProjectConfig(config), 'utf-8');
   await markKtxSetupStateStepComplete(projectDir, 'embeddings');

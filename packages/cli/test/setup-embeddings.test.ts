@@ -55,6 +55,7 @@ function managedDaemon(
 ) {
   return {
     baseUrl,
+    pid: 1234,
     stdoutLog: logs.stdoutLog ?? '/tmp/ktx-daemon.stdout.log',
     stderrLog: logs.stderrLog ?? '/tmp/ktx-daemon.stderr.log',
   };
@@ -178,7 +179,6 @@ describe('setup embeddings step', () => {
       dimensions: 384,
     });
     expect(config.ingest.embeddings.sentenceTransformers).toBeUndefined();
-    expect(config.scan.enrichment.embeddings).toMatchObject(config.ingest.embeddings);
     expect(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8')).not.toContain('completed_steps:');
     expect((await readKtxSetupState(tempDir)).completed_steps).toContain('embeddings');
     expect(spinnerEvents).toContainEqual('start:Testing local embeddings (all-MiniLM-L6-v2)');
@@ -277,7 +277,6 @@ describe('setup embeddings step', () => {
       dimensions: 384,
     });
     expect(config.ingest.embeddings.sentenceTransformers).toBeUndefined();
-    expect(config.scan.enrichment.embeddings).toMatchObject(config.ingest.embeddings);
     expect(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8')).not.toContain('completed_steps:');
     expect((await readKtxSetupState(tempDir)).completed_steps).toContain('embeddings');
   });
@@ -388,7 +387,11 @@ describe('setup embeddings step', () => {
       {
         env: {},
         ensureLocalEmbeddings: vi.fn(async () => {
-          throw new ManagedPythonDaemonStartError('fetch failed: connect ECONNREFUSED 127.0.0.1:61234', stderrLog);
+          throw new ManagedPythonDaemonStartError(
+            'fetch failed: connect ECONNREFUSED 127.0.0.1:61234',
+            stderrLog,
+            'readiness-timeout',
+          );
         }),
       },
     );

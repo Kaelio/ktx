@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { KtxExpectedError } from '../../../src/errors.js';
 import { KTX_DATABASE_DRIVER_IDS } from '../../../src/connection-drivers.js';
-import type { KtxProjectConnectionConfig } from '../../../src/context/project/config.js';
+import { buildDefaultKtxProjectConfig, type KtxProjectConnectionConfig } from '../../../src/context/project/config.js';
 import { sqlAnalysisDialectForDriver } from '../../../src/context/sql-analysis/dialect.js';
 import { DIALECTS_WITH_NOTES, sqlDialectNotes } from '../../../src/context/sql-analysis/dialect-notes.js';
 import { resolveDialectNotesForConnection } from '../../../src/context/mcp/local-project-ports.js';
@@ -88,23 +88,43 @@ describe('per-dialect SQL notes', () => {
 });
 
 describe('resolveDialectNotesForConnection', () => {
+  function project(connections: Record<string, KtxProjectConnectionConfig>) {
+    return { projectDir: '/tmp/project', config: { ...buildDefaultKtxProjectConfig(), connections } };
+  }
+
   it('resolves a warehouse connection to its dialect notes', () => {
-    expect(resolveDialectNotesForConnection('wh', conn('sqlite'))).toMatchObject({
-      connectionId: 'wh',
+    const configured = project({ lite: conn('sqlite'), snow: conn('snowflake'), mssql: conn('sqlserver') });
+    expect(resolveDialectNotesForConnection(configured, 'lite')).toEqual({
+      connectionId: 'lite',
       dialect: 'sqlite',
+      notes: sqlDialectNotes('sqlite'),
     });
-    expect(resolveDialectNotesForConnection('wh', conn('snowflake')).dialect).toBe('snowflake');
+    expect(resolveDialectNotesForConnection(configured, 'snow').dialect).toBe('snowflake');
     // The sqlserver driver resolves to the tsql dialect (resolver codomain).
-    expect(resolveDialectNotesForConnection('wh', conn('sqlserver')).dialect).toBe('tsql');
+    expect(resolveDialectNotesForConnection(configured, 'mssql').dialect).toBe('tsql');
+  });
+
+  it('returns duckdb notes and the table naming rule for the federated connection', () => {
+    const result = resolveDialectNotesForConnection(project({ a: conn('postgres'), b: conn('sqlite') }), '_ktx_federated');
+    expect(result).toMatchObject({ connectionId: '_ktx_federated', dialect: 'duckdb' });
+    expect(result.notes).toContain('connectionId.schema.table');
+    expect(result.notes).toContain(sqlDialectNotes('duckdb'));
+  });
+
+  it('rejects the federated id when the project has no federated connection', () => {
+    expect(() => resolveDialectNotesForConnection(project({ a: conn('postgres') }), '_ktx_federated')).toThrow(
+      KtxExpectedError,
+    );
   });
 
   it('rejects a non-SQL context source with a clear expected error, not postgres notes', () => {
-    expect(() => resolveDialectNotesForConnection('mb', conn('metabase'))).toThrow(KtxExpectedError);
-    expect(() => resolveDialectNotesForConnection('mb', conn('metabase'))).toThrow(/not a SQL warehouse/);
+    const configured = project({ mb: conn('metabase') });
+    expect(() => resolveDialectNotesForConnection(configured, 'mb')).toThrow(KtxExpectedError);
+    expect(() => resolveDialectNotesForConnection(configured, 'mb')).toThrow(/not a SQL warehouse/);
   });
 
   it('rejects an unconfigured connection', () => {
-    expect(() => resolveDialectNotesForConnection('missing', undefined)).toThrow(KtxExpectedError);
-    expect(() => resolveDialectNotesForConnection('missing', undefined)).toThrow(/not configured/);
+    expect(() => resolveDialectNotesForConnection(project({}), 'missing')).toThrow(KtxExpectedError);
+    expect(() => resolveDialectNotesForConnection(project({}), 'missing')).toThrow(/not configured/);
   });
 });

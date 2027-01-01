@@ -1,12 +1,14 @@
 import { z } from 'zod';
+import { incompatibleBigQueryKeyTypes } from '../connections/bigquery-types.js';
 import type { KtxLlmRuntimePort } from '../../context/llm/runtime-port.js';
+import { buildTableRef } from '../ingest/adapters/live-database/manifest.js';
 import type { KtxEnrichedColumn, KtxEnrichedSchema, KtxEnrichedTable } from './enrichment-types.js';
 import {
   normalizeKtxRelationshipName,
   type KtxRelationshipDiscoveryCandidate,
 } from './relationship-candidates.js';
-import type { KtxRelationshipColumnProfile, KtxRelationshipProfileArtifact } from './relationship-profiling.js';
-import type { KtxScanEnrichmentSummary, KtxScanWarning, KtxTableRef } from './types.js';
+import { columnProfile, type KtxRelationshipProfileArtifact, profiledRowCount } from './relationship-profiling.js';
+import type { KtxConnectionDriver, KtxScanEnrichmentSummary, KtxScanWarning } from './types.js';
 
 const relationshipLlmProposalSchema = z.object({
   pkCandidates: z.array(
@@ -70,30 +72,24 @@ function clampConfidence(value: number): number {
   return Number(Math.max(0, Math.min(1, value)).toFixed(3));
 }
 
-function findTable(schema: KtxEnrichedSchema, name: string): KtxEnrichedTable | null {
-  const normalized = name.toLowerCase();
-  return schema.tables.find((table) => table.ref.name.toLowerCase() === normalized) ?? null;
+/** Names the model sees and answers with: the table's own, or the full ref when tables share it. */
+function tableLabels(schema: KtxEnrichedSchema): Map<KtxEnrichedTable, string> {
+  const counts = new Map<string, number>();
+  for (const { ref } of schema.tables) {
+    const name = ref.name.toLowerCase();
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  return new Map(
+    schema.tables.map((table) => {
+      const { catalog, db, name } = table.ref;
+      return [table, counts.get(name.toLowerCase()) === 1 ? name : buildTableRef(name, catalog, db)];
+    }),
+  );
 }
 
 function findColumn(table: KtxEnrichedTable, name: string): KtxEnrichedColumn | null {
   const normalized = name.toLowerCase();
   return table.columns.find((column) => column.name.toLowerCase() === normalized) ?? null;
-}
-
-function profileKey(table: KtxTableRef, column: KtxEnrichedColumn): string {
-  return `${table.name}.${column.name}`;
-}
-
-function profileForColumn(
-  profile: KtxRelationshipProfileArtifact,
-  table: KtxEnrichedTable,
-  column: KtxEnrichedColumn,
-): KtxRelationshipColumnProfile | null {
-  return profile.columns[profileKey(table.ref, column)] ?? null;
-}
-
-function rowCountForTable(profile: KtxRelationshipProfileArtifact, table: KtxEnrichedTable): number | null {
-  return profile.tables.find((item) => item.table.name.toLowerCase() === table.ref.name.toLowerCase())?.rowCount ?? null;
 }
 
 function resolvedDescription(descriptions: Partial<Record<string, string>>): string | null {
@@ -105,6 +101,7 @@ function buildEvidencePacket(
   profile: KtxRelationshipProfileArtifact,
   settings: KtxRelationshipLlmProposalSettings,
 ): Record<string, unknown> {
+  const labels = tableLabels(schema);
   return {
     connectionId: schema.connectionId,
     sqlAvailable: profile.sqlAvailable,
@@ -114,13 +111,13 @@ function buildEvidencePacket(
       .map((table) => {
         const tableDescription = resolvedDescription(table.descriptions);
         return {
-        name: table.ref.name,
+        name: labels.get(table),
         catalog: table.ref.catalog,
         db: table.ref.db,
-        rowCount: rowCountForTable(profile, table),
+        rowCount: profiledRowCount(profile, table.ref),
         ...(tableDescription ? { description: tableDescription } : {}),
         columns: table.columns.slice(0, settings.maxColumnsPerTable).map((column) => {
-          const columnProfile = profileForColumn(profile, table, column);
+          const profiled = columnProfile(profile, table.ref, column.name);
           const columnDescription = resolvedDescription(column.descriptions);
           return {
             name: column.name,
@@ -130,14 +127,14 @@ function buildEvidencePacket(
             nullable: column.nullable,
             declaredPrimaryKey: column.primaryKey,
             ...(columnDescription ? { description: columnDescription } : {}),
-            profile: columnProfile
+            profile: profiled
               ? {
-                  rowCount: columnProfile.rowCount,
-                  nullCount: columnProfile.nullCount,
-                  distinctCount: columnProfile.distinctCount,
-                  uniquenessRatio: columnProfile.uniquenessRatio,
-                  nullRate: columnProfile.nullRate,
-                  sampleValues: columnProfile.sampleValues.slice(0, settings.maxSampleValuesPerColumn),
+                  rowCount: profiled.rowCount,
+                  nullCount: profiled.nullCount,
+                  distinctCount: profiled.distinctCount,
+                  uniquenessRatio: profiled.uniquenessRatio,
+                  nullRate: profiled.nullRate,
+                  sampleValues: profiled.sampleValues.slice(0, settings.maxSampleValuesPerColumn),
                 }
               : null,
           };
@@ -175,19 +172,21 @@ function invalidReferenceWarning(message: string, metadata: Record<string, unkno
 
 function mapValidProposals(
   schema: KtxEnrichedSchema,
+  driver: KtxConnectionDriver,
   output: KtxRelationshipLlmProposalOutput,
   settings: KtxRelationshipLlmProposalSettings,
 ): { candidates: KtxRelationshipDiscoveryCandidate[]; warnings: KtxScanWarning[] } {
   const warnings: KtxScanWarning[] = [];
   const pkProposals = new Set(output.pkCandidates.map((item) => pkProposalKey(item.table, item.column)));
   const candidates: KtxRelationshipDiscoveryCandidate[] = [];
+  const tableByLabel = new Map([...tableLabels(schema)].map(([table, label]) => [label.toLowerCase(), table]));
 
   for (const item of output.fkCandidates) {
     if (item.confidence < settings.minConfidence) {
       continue;
     }
-    const fromTable = findTable(schema, item.fromTable);
-    const toTable = findTable(schema, item.toTable);
+    const fromTable = tableByLabel.get(item.fromTable.toLowerCase());
+    const toTable = tableByLabel.get(item.toTable.toLowerCase());
     const fromColumn = fromTable ? findColumn(fromTable, item.fromColumn) : null;
     const toColumn = toTable ? findColumn(toTable, item.toColumn) : null;
     if (!fromTable || !toTable || !fromColumn || !toColumn) {
@@ -199,7 +198,11 @@ function mapValidProposals(
       continue;
     }
 
-    const pkProposalExists = pkProposals.has(pkProposalKey(toTable.ref.name, toColumn.name));
+    if (incompatibleBigQueryKeyTypes(driver, fromColumn.nativeType, toColumn.nativeType)) {
+      continue;
+    }
+
+    const pkProposalExists = pkProposals.has(pkProposalKey(item.toTable, toColumn.name));
     candidates.push({
       id: relationshipId(fromTable, fromColumn, toTable, toColumn),
       from: endpoint(fromTable, fromColumn),
@@ -260,7 +263,7 @@ export async function proposeKtxRelationshipCandidatesWithLlm(
       schema: relationshipLlmProposalSchema,
     });
     const output = relationshipLlmProposalSchema.parse(generated);
-    const mapped = mapValidProposals(input.schema, output, settings);
+    const mapped = mapValidProposals(input.schema, input.profile.driver, output, settings);
     return {
       candidates: mapped.candidates,
       warnings: mapped.warnings,

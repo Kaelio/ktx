@@ -1,4 +1,5 @@
 import type { KtxLocalProject } from '../../context/project/project.js';
+import { loadTableDescriptions, type TableDescriptions } from '../sl/table-descriptions.js';
 import { getDialectForDriver, type KtxDialect } from '../connections/dialects.js';
 import { readLocalScanStructuralSnapshot } from './local-structural-artifacts.js';
 import type {
@@ -9,7 +10,7 @@ import type {
   KtxTableRef,
 } from './types.js';
 
-export type KtxEntityDetailsTableInput = string | KtxTableRef;
+type KtxEntityDetailsTableInput = string | KtxTableRef;
 
 export interface KtxEntityDetailsInput {
   connectionId: string;
@@ -33,6 +34,7 @@ interface KtxEntityDetailsColumn {
   nullable: boolean;
   primaryKey: boolean;
   comment: string | null;
+  description: string | null;
 }
 
 interface KtxEntityDetailsRecord {
@@ -42,6 +44,7 @@ interface KtxEntityDetailsRecord {
   display: string;
   kind: KtxSchemaTable['kind'];
   comment: string | null;
+  description: string | null;
   estimatedRows: number | null;
   columns: KtxEntityDetailsColumn[];
   foreignKeys: KtxSchemaTable['foreignKeys'];
@@ -69,6 +72,7 @@ export interface KtxEntityDetailsResponse {
 interface LatestScan {
   report: KtxScanReport;
   snapshot: KtxSchemaSnapshot;
+  descriptions: TableDescriptions;
 }
 
 interface ResolveResult {
@@ -158,7 +162,7 @@ function resolveTable(snapshot: KtxSchemaSnapshot, input: KtxEntityDetailsTableI
   };
 }
 
-function toColumn(column: KtxSchemaColumn): KtxEntityDetailsColumn {
+function toColumn(column: KtxSchemaColumn, description: string | null): KtxEntityDetailsColumn {
   return {
     name: column.name,
     nativeType: column.nativeType,
@@ -167,6 +171,7 @@ function toColumn(column: KtxSchemaColumn): KtxEntityDetailsColumn {
     nullable: column.nullable,
     primaryKey: column.primaryKey,
     comment: column.comment,
+    description,
   };
 }
 
@@ -203,7 +208,7 @@ async function latestScan(project: KtxLocalProject, connectionId: string): Promi
     rawSourcesDir,
     extractedAtFallback: report.createdAt,
   });
-  return { report, snapshot };
+  return { report, snapshot, descriptions: await loadTableDescriptions(project.fileStore, connectionId) };
 }
 
 export function createKtxEntityDetailsService(project: KtxLocalProject) {
@@ -261,6 +266,7 @@ export function createKtxEntityDetailsService(project: KtxLocalProject) {
           continue;
         }
 
+        const table = resolved.table;
         results.push({
           ok: true,
           connectionId: input.connectionId,
@@ -268,8 +274,9 @@ export function createKtxEntityDetailsService(project: KtxLocalProject) {
           display: dialect.formatDisplayRef(resolved.table),
           kind: resolved.table.kind,
           comment: resolved.table.comment,
+          description: scan.descriptions.table(table),
           estimatedRows: resolved.table.estimatedRows,
-          columns: columns.map(toColumn),
+          columns: columns.map((column) => toColumn(column, scan.descriptions.column(table, column.name))),
           foreignKeys: resolved.table.foreignKeys,
           snapshot: info,
         });

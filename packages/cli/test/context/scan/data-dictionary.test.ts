@@ -1,114 +1,65 @@
 import { describe, expect, it } from 'vitest';
-import {
-  defaultKtxDataDictionarySettings,
-  isKtxDataDictionaryCandidate,
-  shouldKtxSampleColumnForDictionary,
-} from '../../../src/context/scan/data-dictionary.js';
-
-const defaultPatterns = defaultKtxDataDictionarySettings.excludePatterns;
+import { isKtxDataDictionaryCandidate } from '../../../src/context/scan/data-dictionary.js';
 
 describe('ktx scan data dictionary policy', () => {
   it('includes text-like and boolean categorical types', () => {
-    expect(isKtxDataDictionaryCandidate('varchar(50)', 'status', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('VARCHAR', 'category', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('text', 'region', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('string', 'payment_method', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('nvarchar(100)', 'tier', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('enum', 'status', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('boolean', 'active', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('bool', 'verified', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('character varying(50)', 'region', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('character(1)', 'flag', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('ntext', 'category', defaultPatterns)).toBe(true);
+    expect(isKtxDataDictionaryCandidate('varchar(50)', 'status')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('VARCHAR', 'category')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('text', 'region')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('string', 'payment_method')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('nvarchar(100)', 'tier')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('enum', 'status')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('boolean', 'active')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('bool', 'verified')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('character varying(50)', 'region')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('character(1)', 'flag')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('ntext', 'category')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('mediumtext', 'category')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('Nullable(String)', 'status')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('LowCardinality(Nullable(String))', 'status')).toBe(true);
+    expect(isKtxDataDictionaryCandidate("Enum8('a' = 1)", 'status')).toBe(true);
   });
 
   it('excludes non-categorical primitive types', () => {
-    expect(isKtxDataDictionaryCandidate('integer', 'count', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('bigint', 'total', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('timestamp', 'created', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('date', 'birth', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('numeric', 'amount', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('decimal(10,2)', 'price', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('float', 'rate', defaultPatterns)).toBe(false);
+    expect(isKtxDataDictionaryCandidate('integer', 'count')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('bigint', 'total')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('timestamp', 'created')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('date', 'birth')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('numeric', 'amount')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('decimal(10,2)', 'price')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('float', 'rate')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('Nullable(Int32)', 'count')).toBe(false);
   });
 
-  it('excludes configured high-cardinality or sensitive name patterns', () => {
-    expect(isKtxDataDictionaryCandidate('varchar', 'user_id', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('varchar', 'session_uuid', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('varchar', 'api_key', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('varchar', 'password_hash', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('varchar', 'auth_token', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('varchar', 'id', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('varchar', 'created_at', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('varchar', 'birth_date', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('text', 'description', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('text', 'email_body', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('varchar', 'image_url', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('varchar', 'email', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('varchar', 'phone_number', defaultPatterns)).toBe(false);
-    expect(isKtxDataDictionaryCandidate('varchar', 'street_address', defaultPatterns)).toBe(false);
+  it('excludes high-cardinality or sensitive name patterns', () => {
+    expect(isKtxDataDictionaryCandidate('varchar', 'user_id')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('varchar', 'session_uuid')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('varchar', 'api_key')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('varchar', 'password_hash')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('varchar', 'auth_token')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('varchar', 'id')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('varchar', 'created_at')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('varchar', 'birth_date')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('text', 'description')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('text', 'email_body')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('varchar', 'image_url')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('varchar', 'email')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('varchar', 'phone_number')).toBe(false);
+    expect(isKtxDataDictionaryCandidate('varchar', 'street_address')).toBe(false);
   });
 
   it('keeps business categorical names eligible', () => {
-    expect(isKtxDataDictionaryCandidate('varchar', 'status', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('varchar', 'region', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('varchar', 'country', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('varchar', 'payment_method', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('varchar', 'currency', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('varchar', 'plan', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('varchar', 'category', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('varchar', 'tier', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('varchar', 'gender', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('varchar', 'language', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('varchar', 'order_type', defaultPatterns)).toBe(true);
-    expect(isKtxDataDictionaryCandidate('varchar', 'order_status', defaultPatterns)).toBe(true);
-  });
-
-  it('respects host-provided exclusion patterns and skips invalid regex patterns', () => {
-    expect(isKtxDataDictionaryCandidate('varchar', 'company_size', ['company'])).toBe(false);
-    expect(isKtxDataDictionaryCandidate('varchar', 'status', ['company'])).toBe(true);
-    expect(isKtxDataDictionaryCandidate('varchar', 'status', ['[invalid', '(unclosed'])).toBe(true);
-  });
-
-  it('skips columns that already have persisted dictionary state', () => {
-    expect(
-      shouldKtxSampleColumnForDictionary({
-        columnType: 'varchar',
-        columnName: 'status',
-        sampleValues: ['paid'],
-        cardinality: null,
-        settings: defaultKtxDataDictionarySettings,
-      }),
-    ).toEqual({ sample: false, reason: 'already_populated' });
-
-    expect(
-      shouldKtxSampleColumnForDictionary({
-        columnType: 'varchar',
-        columnName: 'empty_status',
-        sampleValues: null,
-        cardinality: 0,
-        settings: defaultKtxDataDictionarySettings,
-      }),
-    ).toEqual({ sample: false, reason: 'empty_column' });
-
-    expect(
-      shouldKtxSampleColumnForDictionary({
-        columnType: 'varchar',
-        columnName: 'customer_name',
-        sampleValues: null,
-        cardinality: 300,
-        settings: defaultKtxDataDictionarySettings,
-      }),
-    ).toEqual({ sample: false, reason: 'high_cardinality' });
-
-    expect(
-      shouldKtxSampleColumnForDictionary({
-        columnType: 'varchar',
-        columnName: 'status',
-        sampleValues: null,
-        cardinality: null,
-        settings: defaultKtxDataDictionarySettings,
-      }),
-    ).toEqual({ sample: true });
+    expect(isKtxDataDictionaryCandidate('varchar', 'status')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('varchar', 'region')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('varchar', 'country')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('varchar', 'payment_method')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('varchar', 'currency')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('varchar', 'plan')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('varchar', 'category')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('varchar', 'tier')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('varchar', 'gender')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('varchar', 'language')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('varchar', 'order_type')).toBe(true);
+    expect(isKtxDataDictionaryCandidate('varchar', 'order_status')).toBe(true);
   });
 });

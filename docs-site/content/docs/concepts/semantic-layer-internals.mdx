@@ -55,10 +55,21 @@ grain, the SQL shape, and the dialect.
 |-------|---------|
 | `measures` | Names of pre-defined measures, or inline expressions like `sum(orders.amount)` |
 | `dimensions` | Columns to group by, optionally with a `granularity` for time fields |
-| `filters` | Row-level predicates, classified into `WHERE` or `HAVING` at planning time |
+| `filters` | Predicates on columns or measures, classified into `WHERE` or `HAVING` at planning time. A pre-defined measure used only in a filter is added to the result. A column filter must apply to every measure in the query; otherwise the query is rejected |
 | `segments` | Named filter sets defined on a source, applied as additional predicates |
 | `order_by` | Sort fields with optional direction |
 | `limit` | Row cap on the result |
+
+When a time `dimension` carries a `granularity`, **ktx** truncates the
+timestamp to that grain. The `week` grain starts on Monday on every database,
+so weekly totals line up across warehouses. On BigQuery, the `week_sunday`
+grain gives weeks that start on Sunday instead.
+
+`median(x)` and `percentile(x, p)` measures are approximate on Athena,
+BigQuery, ClickHouse, and SQL Server, and exact on the other databases. On
+BigQuery, the result is always one of the values, so the median of 1, 2, 4, and
+10 is 2 or 4, not 3, and `p` can have at most 3 decimal places. MySQL has no
+percentile function, so **ktx** rejects these measures there.
 
 A typical agent call looks like this:
 
@@ -109,7 +120,8 @@ inverted, so the planner can traverse from any anchor.
 | `many_to_one` | Safe direction for adding dimensions |
 | `one_to_many` | Multiplies measures and triggers fanout handling |
 | `one_to_one` | Safe in either direction when keys match |
-| Equal-cost paths | Treated as ambiguous; aliases or explicit joins resolve them |
+| Two joins between the same sources | Rejected, since either key could be meant; give each join an `alias` |
+| Other equal-cost paths | One is picked; declare the join you want on the measure's source to choose it |
 
 <figure
   className="not-prose my-8 overflow-hidden rounded-lg border border-fd-border bg-fd-card p-4 shadow-sm"
@@ -167,8 +179,8 @@ inference. Each input contributes a different kind of authority.
 | Evidence | What it contributes |
 |----------|---------------------|
 | Declared primary keys | Initial row grain |
-| Declared foreign keys | Formal join candidates |
-| Inferred relationships | Edges when the warehouse lacks constraints |
+| Declared foreign keys | Formal join candidates, one per key, comparing all of its columns |
+| Inferred relationships | Edges when the warehouse lacks constraints, including keys whose formatting differs between tables |
 | dbt, MetricFlow, and LookML imports | Existing metrics, dimensions, explores, and joins |
 | Query history | Real join and filter patterns from analyst SQL |
 | Analyst review | Final authority before context is merged |
@@ -296,12 +308,16 @@ Measures duplicate, numbers go wrong, and the agent doesn't notice.
 **ktx**'s planner detects the shape by grouping measures by their owning
 source. If more than one source contributes raw measures, the generator
 switches to aggregate locality: each fact is pre-aggregated at its own
-grain inside a CTE, and the CTEs are joined back to the dimension at the
-end.
+grain inside a CTE, and the CTEs are merged on the shared dimension values at
+the end. Rows with no dimension value form one group across all facts.
+
+Groups add up to the total. When you group revenue by customer segment, orders
+without a customer, or with one that isn't in the customers table, are in a
+group with an empty segment. Filter on the segment to leave them out.
 
 | Naive SQL shape | Semantic-layer SQL shape |
 |-----------------|--------------------------|
-| Join facts and dimensions first, then aggregate | Aggregate each fact at its own grain, then join |
+| Join facts and dimensions first, then aggregate | Aggregate each fact at its own grain, then merge |
 | Put every filter in one outer `WHERE` clause | Keep measure filters with the measure source |
 | Trust the shortest textual join path | Prefer typed safe paths, reject disconnected sources |
 | Let dimension grain differ across facts | Raise when an asymmetric dimension would fan out another measure |

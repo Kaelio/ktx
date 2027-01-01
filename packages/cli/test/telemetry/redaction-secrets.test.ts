@@ -43,18 +43,6 @@ describe('collectTelemetryRedactionSecrets', () => {
             openai: { api_key: 'file:~/.ktx/secrets/openai-key' }, // pragma: allowlist secret
           },
         },
-        scan: {
-          ...config.scan,
-          enrichment: {
-            ...config.scan.enrichment,
-            embeddings: {
-              backend: 'openai',
-              model: 'text-embedding-3-small',
-              dimensions: 1536,
-              openai: { api_key: 'env:SCAN_OPENAI_API_KEY' }, // pragma: allowlist secret
-            },
-          },
-        },
         connections: {
           warehouse: {
             driver: 'postgres',
@@ -79,7 +67,6 @@ describe('collectTelemetryRedactionSecrets', () => {
     await writeFile(join(homeDir, '.ktx', 'secrets', 'db-password'), 'db-file-password\n', 'utf-8');
     vi.stubEnv('HOME', homeDir);
     vi.stubEnv('ANTHROPIC_API_KEY', 'anthropic-env-secret');
-    vi.stubEnv('SCAN_OPENAI_API_KEY', 'scan-openai-env-secret');
     vi.stubEnv('DATABASE_URL', 'postgres://svc:db-url-password@db.example.test/analytics'); // pragma: allowlist secret
     vi.stubEnv('NOTION_TOKEN', 'notion-env-secret');
     vi.stubEnv('UNDECLARED_SECRET', 'must-not-appear');
@@ -98,7 +85,6 @@ describe('collectTelemetryRedactionSecrets', () => {
       expect.arrayContaining([
         'anthropic-env-secret',
         'openai-file-secret',
-        'scan-openai-env-secret',
         'postgres://svc:db-url-password@db.example.test/analytics', // pragma: allowlist secret
         'db-url-password',
         'db-file-password',

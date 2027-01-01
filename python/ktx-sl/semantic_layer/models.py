@@ -3,7 +3,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 # ── Source Definition Models ──────────────────────────────────────────
@@ -159,6 +159,12 @@ class QueryDimension(BaseModel):
     field: str
     granularity: str | None = None
 
+    @field_validator("granularity")
+    @classmethod
+    def _lowercase_granularity(cls, value: str | None) -> str | None:
+        # "Month" and "month" must give the same column, not two.
+        return value.lower() if value else value
+
 
 class SemanticQuery(BaseModel):
     measures: list[str | dict[str, Any]]
@@ -202,6 +208,7 @@ class ResolvedMeasure(BaseModel):
     expr: str  # the aggregate expression, e.g. "sum(amount)"
     source_name: str
     original_name: str | None = None
+    original_expr: str | None = None  # as requested, if the planner changed `expr`
     qualified_ref: str | None = None
     filter: str | None = None
     provenance: Provenance = Provenance.COMPOSED
@@ -210,25 +217,35 @@ class ResolvedMeasure(BaseModel):
     description: str | None = None
 
 
+class ResolvedJoin(BaseModel):
+    from_source: str
+    to_source: str
+    on: str
+    relationship: str
+
+
 class MeasureGroup(BaseModel):
     """A group of measures from the same source, for aggregate locality."""
 
     source_name: str
     measures: list[ResolvedMeasure]
-    join_path_to_dims: list[str] = []
-
-
-class ResolvedJoin(BaseModel):
-    from_source: str
-    to_source: str
-    from_column: str
-    to_column: str
-    relationship: str
+    # the paths from this source to every other source of the query
+    joins: list[ResolvedJoin] = []
 
 
 class OrderByClause(BaseModel):
     field: str
     direction: str = "asc"
+
+    @field_validator("direction")
+    @classmethod
+    def _only_asc_or_desc(cls, value: str) -> str:
+        # direction is interpolated into ORDER BY, so only the two keywords are
+        # allowed; anything else (e.g. "desc, (SELECT ...)") is injection.
+        normalized = value.strip().lower()
+        if normalized not in {"asc", "desc"}:
+            raise ValueError("order_by direction must be 'asc' or 'desc'")
+        return normalized
 
 
 class ResolvedPlan(BaseModel):
@@ -240,11 +257,15 @@ class ResolvedPlan(BaseModel):
     fan_out_description: str
     has_fan_out: bool = False
     measure_groups: list[MeasureGroup] = []
+    # reads the dimension groups that have no rows to measure
+    empty_groups: MeasureGroup | None = None
     aggregate_locality: list[str]  # human-readable CTE descriptions
     where_filters: list[str]
     having_filters: list[str]
     columns: list[ResolvedColumn]
     measures: list[ResolvedMeasure] = []
+    # aggregates that only filters read, left out of the result
+    filter_measures: list[ResolvedMeasure] = []
     dimensions: list[QueryDimension] = []
     order_by: list[OrderByClause] = []
     limit: int | None = None

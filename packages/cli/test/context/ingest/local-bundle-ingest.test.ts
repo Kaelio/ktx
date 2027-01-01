@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FakeSourceAdapter } from '../../../src/context/ingest/adapters/fake/fake.adapter.js';
 import { projectHistoricSqlEvidence } from '../../../src/context/ingest/adapters/historic-sql/projection.js';
 import { LocalLookerRuntimeStore } from '../../../src/context/ingest/adapters/looker/local-runtime-store.js';
+import { NotionSourceAdapter } from '../../../src/context/ingest/adapters/notion/notion.adapter.js';
 import { createDefaultLocalIngestAdapters, localPullConfigForAdapter } from '../../../src/context/ingest/local-adapters.js';
 import { getLocalIngestStatus, runLocalIngest } from '../../../src/context/ingest/local-ingest.js';
 import type {
@@ -121,6 +122,83 @@ class WikiWritingWithRawPathAgentRunner implements AgentRunnerPort {
       if (!(result.structured as { success?: boolean } | undefined)?.success) {
         throw new Error(result.markdown);
       }
+    }
+    return { stopReason: 'natural' as const };
+  });
+}
+
+/** Writes one page per raw file, named after the file, and follows eviction_list during reconciliation. */
+class EvictingAgentRunner implements AgentRunnerPort {
+  evictionLists: string[] = [];
+  removesEvictions = true;
+  rawPathsOf = (params: RunLoopParams): string[] => params.userPrompt.match(/\b[a-z]+\/[a-z]+\.json\b/g) ?? [];
+
+  runLoop = vi.fn(async (params: RunLoopParams) => {
+    const call = async (name: string, input: Record<string, unknown>) => {
+      const result = await params.toolSet[name]?.execute?.(input);
+      if (!result || (result.structured as { success?: boolean } | undefined)?.success === false) {
+        throw new Error(result?.markdown ?? `${name} was not available`);
+      }
+      return result.markdown;
+    };
+    await call('record_verification_ledger', { summary: 'Fixture.', verifiedIdentifiers: [], unverifiedIdentifiers: [] });
+    if (params.telemetryTags?.operationName === 'ingest-bundle-wu') {
+      for (const rawPath of this.rawPathsOf(params)) {
+        const key = rawPath.replace(/\.json$|\/page\.md$/, '').replace(/^.*\//, '');
+        await call('wiki_write', { key, summary: key, content: `About ${key}.`, tags: [], rawPaths: [rawPath] });
+      }
+      return { stopReason: 'natural' as const };
+    }
+    const list = await call('eviction_list', {});
+    this.evictionLists.push(list);
+    if (!this.removesEvictions) {
+      return { stopReason: 'error' as const, error: new Error('model unavailable') };
+    }
+    let rawPath = '';
+    for (const line of list.split('\n')) {
+      rawPath = /^- raw_path: (.+)$/.exec(line)?.[1] ?? rawPath;
+      const key = /kind: wiki key: (\S+)/.exec(line)?.[1];
+      if (key) {
+        await call('wiki_remove', { key, rawPaths: [rawPath] });
+      }
+    }
+    return { stopReason: 'natural' as const };
+  });
+}
+
+/** Writes the given semantic-layer source and wiki page of the ingested connection. */
+class ConnectionContextAgentRunner implements AgentRunnerPort {
+  constructor(
+    private readonly context: { connectionId: string; source: string; slRefs: string[]; content: string },
+  ) {}
+
+  runLoop = vi.fn(async (params: RunLoopParams) => {
+    const call = async (name: string, input: Record<string, unknown>) => {
+      const result = await params.toolSet[name]?.execute?.(input);
+      if (!result || (result.structured as { success?: boolean } | undefined)?.success === false) {
+        throw new Error(result?.markdown ?? `${name} was not available`);
+      }
+    };
+    if (params.telemetryTags?.operationName === 'ingest-bundle-wu') {
+      const { connectionId, source, slRefs, content } = this.context;
+      const table = `public.${source}`;
+      await call('record_verification_ledger', {
+        summary: 'Fixture.',
+        verifiedIdentifiers: [table],
+        unverifiedIdentifiers: [],
+      });
+      await call('sl_write_source', {
+        connectionId,
+        sourceName: source,
+        source: {
+          name: source,
+          table,
+          grain: ['id'],
+          columns: [{ name: 'id', type: 'number' }],
+          measures: [{ name: 'row_count', expr: 'count(*)' }],
+        },
+      });
+      await call('wiki_write', { key: source, summary: source, content, sl_refs: slRefs });
     }
     return { stopReason: 'natural' as const };
   });
@@ -321,6 +399,70 @@ describe('canonical local ingest', () => {
     await rm(tempDir, { recursive: true, force: true });
   });
 
+  it('keeps the wiki pages of Notion pages that could not be loaded, and of the pages below them', async () => {
+    const childrenOf: Record<string, string[]> = {
+      handbook: ['refunds', 'shipping'],
+      refunds: ['chargebacks'],
+      chargebacks: [],
+      shipping: [],
+    };
+    let refunds: 'available' | 'unreachable' | 'gone' = 'available';
+    vi.stubGlobal('fetch', async (url: URL | string) => {
+      const [, kind, id] = /\/v1\/(pages|blocks)\/([a-z]+)/.exec(String(url)) ?? [];
+      if (id === 'refunds' && refunds === 'unreachable') {
+        throw new Error('fetch failed');
+      }
+      if (id === 'refunds' && refunds === 'gone') {
+        return Response.json({ object: 'error', status: 404, code: 'object_not_found', message: 'Gone' }, { status: 404 });
+      }
+      if (kind === 'pages') {
+        const title = { type: 'title', title: [{ plain_text: id }] };
+        return Response.json({ id, url: `https://notion.test/${id}`, properties: { Name: title } });
+      }
+      const results = childrenOf[id].map((child) => ({ id: child, type: 'child_page', child_page: { title: child } }));
+      return Response.json({ results, has_more: false, next_cursor: null });
+    });
+    vi.stubEnv('NOTION_TEST_TOKEN', 'secret');
+    const notionYaml = [
+      'connections:',
+      '  docs:',
+      '    driver: notion',
+      '    auth_token_ref: env:NOTION_TEST_TOKEN',
+      '    crawl_mode: selected_roots',
+      '    root_page_ids: [handbook]',
+      'ingest:',
+      '  adapters: [notion]',
+      '  embeddings:',
+      '    backend: none',
+    ].join('\n');
+    await writeFile(join(project.projectDir, 'ktx.yaml'), `${notionYaml}\n`, 'utf-8');
+    project = await loadKtxProject({ projectDir: project.projectDir });
+    const agentRunner = new EvictingAgentRunner();
+    agentRunner.rawPathsOf = ({ telemetryTags }) => [
+      `pages/${telemetryTags?.unitKey?.replace('notion-page-', '')}/page.md`,
+    ];
+    const syncedPages = async (jobId: string) => {
+      const adapters = [new NotionSourceAdapter({ projectDir: project.projectDir })];
+      await runLocalIngest({ project, adapters, adapter: 'notion', connectionId: 'docs', jobId, agentRunner });
+      const files = await readdir(join(project.projectDir, 'wiki/global'));
+      return files.filter((file) => file.endsWith('.md')).sort();
+    };
+
+    try {
+      await expect(syncedPages('1')).resolves.toEqual(['chargebacks.md', 'handbook.md', 'refunds.md', 'shipping.md']);
+      refunds = 'unreachable';
+      await expect(syncedPages('2')).resolves.toEqual(['chargebacks.md', 'handbook.md', 'refunds.md', 'shipping.md']);
+      // A page that keeps failing doesn't hide that another one was deleted.
+      childrenOf.handbook = ['refunds'];
+      await expect(syncedPages('3')).resolves.toEqual(['chargebacks.md', 'handbook.md', 'refunds.md']);
+      refunds = 'gone';
+      await expect(syncedPages('4')).resolves.toEqual(['handbook.md']);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('runs the full IngestBundleRunner through local ports and stores a bundle report', async () => {
     const sourceDir = join(tempDir, 'source');
     await mkdir(join(sourceDir, 'orders'), { recursive: true });
@@ -392,6 +534,169 @@ describe('canonical local ingest', () => {
     await expect(getLocalIngestStatus(project, 'full-local-1')).resolves.toMatchObject({
       id: result.report.id,
       jobId: 'full-local-1',
+    });
+  });
+
+  describe('wiki references to several connections', () => {
+    const customersPage = {
+      slRefs: ['customers', 'customers.row_count', 'crm/customers', 'crm/customers.row_count', 'crm/customers.id'],
+      content: 'Trial accounts do not count.',
+    };
+
+    beforeEach(async () => {
+      const configPath = join(project.projectDir, 'ktx.yaml');
+      const config = await readFile(configPath, 'utf-8');
+      await writeFile(configPath, config.replace('connections:\n', 'connections:\n  crm:\n    driver: postgres\n'), 'utf-8');
+      project = await loadKtxProject({ projectDir: project.projectDir });
+      await ingest('crm', 'customers', customersPage.slRefs, customersPage.content);
+      await expect(readPage('customers')).resolves.toEqual(customersPage);
+    });
+
+    async function ingest(connectionId: string, source: string, slRefs: string[], content: string) {
+      const sourceDir = join(tempDir, source);
+      await mkdir(join(sourceDir, source), { recursive: true });
+      await writeFile(join(sourceDir, source, `${source}.json`), JSON.stringify({ name: source }), 'utf-8');
+      const { result } = await runLocalIngest({
+        project,
+        adapters: [new FakeSourceAdapter()],
+        adapter: 'fake',
+        connectionId,
+        sourceDir,
+        jobId: `${connectionId}-${source}`,
+        agentRunner: new ConnectionContextAgentRunner({ connectionId, source, slRefs, content }),
+      });
+      expect(result.failedWorkUnits).toEqual([]);
+    }
+
+    async function readPage(key: string) {
+      const [, frontmatter, content] = (
+        await readFile(join(project.projectDir, `wiki/global/${key}.md`), 'utf-8')
+      ).split('---\n');
+      return { slRefs: YAML.parse(frontmatter).sl_refs, content: content.trim() };
+    }
+
+    it('keeps the references to one connection when another is ingested', async () => {
+      await ingest(
+        'warehouse',
+        'orders',
+        ['orders', 'customers.row_count', 'refunds'],
+        'Joined to `source:customers` by email.',
+      );
+      await expect(readPage('customers')).resolves.toEqual(customersPage);
+      await expect(readPage('orders')).resolves.toEqual({
+        slRefs: ['orders', 'customers.row_count'],
+        content: 'Joined to `source:customers` by email.',
+      });
+    });
+
+    it('keeps the references to a source while its file has invalid YAML', async () => {
+      const sourcePath = 'semantic-layer/crm/customers.yaml';
+      const { content: source } = await project.fileStore.readFile(sourcePath);
+      const writeSource = (content: string) =>
+        project.fileStore.writeFile(sourcePath, content, 'Example', 'example@example.test', 'Edit customers');
+      const content = 'Joined to `source:customers` by email.';
+
+      await writeSource(`${source}segments: [\n`);
+      await ingest('warehouse', 'orders', ['orders', 'crm/customers.row_count', 'crm/refunds'], content);
+      await expect(readPage('customers')).resolves.toEqual(customersPage);
+      await expect(readPage('orders')).resolves.toEqual({ slRefs: ['orders', 'crm/customers.row_count'], content });
+
+      await writeSource(source.replace('row_count', 'customer_count'));
+      await ingest('warehouse', 'payments', ['payments'], 'Paid by card.');
+      await expect(readPage('customers')).resolves.toEqual({
+        ...customersPage,
+        slRefs: ['customers', 'crm/customers', 'crm/customers.id'],
+      });
+      await expect(readPage('orders')).resolves.toEqual({ slRefs: ['orders'], content });
+    });
+  });
+
+  describe('syncs of a changing source', () => {
+    let agentRunner: EvictingAgentRunner;
+    let syncCount = 0;
+
+    beforeEach(() => {
+      agentRunner = new EvictingAgentRunner();
+    });
+
+    async function sync(files: string[]) {
+      syncCount += 1;
+      const sourceDir = join(tempDir, `source-${syncCount}`);
+      for (const file of files) {
+        await mkdir(join(sourceDir, file, '..'), { recursive: true });
+        await writeFile(join(sourceDir, file), JSON.stringify({ name: file.replace(/^.*\//, '') }), 'utf-8');
+      }
+      const callsBefore = agentRunner.runLoop.mock.calls.length;
+      const { report } = await runLocalIngest({
+        project,
+        adapters: [new FakeSourceAdapter()],
+        adapter: 'fake',
+        connectionId: 'warehouse',
+        sourceDir,
+        jobId: `sync-${syncCount}`,
+        agentRunner,
+      });
+      const { added, modified, deleted, unchanged } = report.body.diffSummary;
+      return { added, modified, deleted, unchanged, agentCalls: agentRunner.runLoop.mock.calls.length - callsBefore };
+    }
+
+    async function pages(): Promise<string[]> {
+      return (await readdir(join(project.projectDir, 'wiki/global')))
+        .filter((file) => file.endsWith('.md'))
+        .sort();
+    }
+
+    it('processes a file once while it stays the same, and its deletion once', async () => {
+      const files = ['shop/orders.json', 'shop/refunds.json'];
+      await expect(sync(files)).resolves.toMatchObject({ added: 2, deleted: 0, unchanged: 0 });
+      await expect(sync(files)).resolves.toMatchObject({ added: 0, unchanged: 2, agentCalls: 0 });
+      await expect(sync(files)).resolves.toMatchObject({ added: 0, unchanged: 2, agentCalls: 0 });
+
+      agentRunner.evictionLists = [];
+      await expect(sync(['shop/refunds.json'])).resolves.toMatchObject({ deleted: 1, unchanged: 1, agentCalls: 1 });
+      expect(agentRunner.evictionLists).toEqual([
+        '- raw_path: shop/orders.json\n  artifacts:\n  - kind: wiki key: orders (last action: wiki_written)',
+      ]);
+      await expect(pages()).resolves.toEqual(['refunds.md']);
+
+      await expect(sync(['shop/refunds.json'])).resolves.toMatchObject({ deleted: 0, unchanged: 1, agentCalls: 0 });
+      await expect(sync(files)).resolves.toMatchObject({ added: 1, modified: 0, deleted: 0 });
+      await expect(pages()).resolves.toEqual(['orders.md', 'refunds.md']);
+    });
+
+    it('lists a deletion again when reconciliation left its page behind', async () => {
+      await sync(['shop/orders.json', 'shop/refunds.json']);
+      agentRunner.evictionLists = [];
+      agentRunner.removesEvictions = false;
+      await expect(sync(['shop/refunds.json'])).resolves.toMatchObject({ deleted: 1 });
+      await expect(pages()).resolves.toEqual(['orders.md', 'refunds.md']);
+
+      agentRunner.removesEvictions = true;
+      await expect(sync(['shop/refunds.json'])).resolves.toMatchObject({ deleted: 1 });
+      expect(agentRunner.evictionLists[1]).toBe(agentRunner.evictionLists[0]);
+      expect(agentRunner.evictionLists[1]).toContain('key: orders');
+      await expect(pages()).resolves.toEqual(['refunds.md']);
+      await expect(sync(['shop/refunds.json'])).resolves.toMatchObject({ deleted: 0, agentCalls: 0 });
+    });
+
+    it('keeps the page of a file that moved', async () => {
+      await sync(['shop/orders.json']);
+      agentRunner.evictionLists = [];
+      await expect(sync(['sales/orders.json'])).resolves.toMatchObject({ added: 1, deleted: 1 });
+      expect(agentRunner.evictionLists).toEqual(['- raw_path: shop/orders.json\n  artifacts: (none)']);
+      await expect(pages()).resolves.toEqual(['orders.md']);
+      await expect(sync(['sales/orders.json'])).resolves.toMatchObject({ deleted: 0, unchanged: 1, agentCalls: 0 });
+    });
+
+    it('keeps a page until the last file that produces it is deleted', async () => {
+      await sync(['shop/orders.json', 'sales/orders.json', 'shop/refunds.json']);
+      agentRunner.evictionLists = [];
+      await expect(sync(['sales/orders.json', 'shop/refunds.json'])).resolves.toMatchObject({ deleted: 1 });
+      expect(agentRunner.evictionLists).toEqual(['- raw_path: shop/orders.json\n  artifacts: (none)']);
+      await expect(pages()).resolves.toEqual(['orders.md', 'refunds.md']);
+
+      await expect(sync(['shop/refunds.json'])).resolves.toMatchObject({ deleted: 1 });
+      await expect(pages()).resolves.toEqual(['refunds.md']);
     });
   });
 

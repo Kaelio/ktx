@@ -13,6 +13,9 @@ describe('KtxSqliteDialect', () => {
   it('maps native SQLite types to ktx dimension types', () => {
     expect(dialect.mapToDimensionType('INTEGER')).toBe('number');
     expect(dialect.mapToDimensionType('numeric(10,2)')).toBe('number');
+    expect(dialect.mapToDimensionType('DECIMAL')).toBe('number');
+    expect(dialect.mapToDimensionType('decimal(10,2)')).toBe('number');
+    expect(dialect.mapToDimensionType('DEC(10,2)')).toBe('number');
     expect(dialect.mapToDimensionType('timestamp')).toBe('time');
     expect(dialect.mapToDimensionType('VARCHAR(255)')).toBe('string');
     expect(dialect.mapToDimensionType('bool')).toBe('boolean');

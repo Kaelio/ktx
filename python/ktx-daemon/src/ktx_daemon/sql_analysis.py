@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from typing import Literal
@@ -10,6 +11,7 @@ from pydantic import BaseModel, Field
 from sqlglot import exp
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify_tables import qualify_tables
+from sqlglot.optimizer.scope import traverse_scope
 
 SqlAnalysisClause = Literal["select", "where", "join", "groupBy", "having", "orderBy"]
 
@@ -60,7 +62,7 @@ class ValidateReadOnlySqlResponse(BaseModel):
     error: str | None = None
 
 
-_READ_ONLY_ROOT_TYPES = (exp.Select, exp.Union)
+_READ_ONLY_ROOT_TYPES = (exp.Select, exp.SetOperation)
 _READ_WRITE_NODE_TYPES = (
     exp.Alter,
     exp.Analyze,
@@ -75,6 +77,8 @@ _READ_WRITE_NODE_TYPES = (
     exp.Execute,
     exp.Grant,
     exp.Insert,
+    exp.Into,
+    exp.Lock,
     exp.Merge,
     exp.Pragma,
     exp.Refresh,
@@ -87,6 +91,18 @@ _READ_WRITE_NODE_TYPES = (
     exp.Uncache,
     exp.Update,
     exp.Use,
+)
+# T-SQL table hints that take stronger or longer locks than a plain read.
+_LOCKING_TABLE_HINTS = frozenset(
+    {
+        "HOLDLOCK",
+        "REPEATABLEREAD",
+        "SERIALIZABLE",
+        "TABLOCK",
+        "TABLOCKX",
+        "UPDLOCK",
+        "XLOCK",
+    }
 )
 
 
@@ -228,11 +244,21 @@ def _table_refs(
 ) -> list[SqlAnalysisTableRef]:
     normalized_tree = normalize_identifiers(tree, dialect=dialect)
     qualified_tree = qualify_tables(normalized_tree, dialect=dialect)
-    cte_names = {cte.alias_or_name.lower() for cte in qualified_tree.find_all(exp.CTE)}
+    cte_table_ids: set[int] = set()
+    if qualified_tree.find(exp.CTE) is not None:
+        for scope in traverse_scope(qualified_tree):
+            visible_ctes = {name.lower() for name in scope.cte_sources}
+            for table in scope.tables:
+                if (
+                    not table.args.get("db")
+                    and not table.args.get("catalog")
+                    and table.name.lower() in visible_ctes
+                ):
+                    cte_table_ids.add(id(table))
     refs: list[SqlAnalysisTableRef] = []
     seen: set[tuple[str | None, str | None, str]] = set()
     for table in qualified_tree.find_all(exp.Table):
-        if table.name.lower() in cte_names:
+        if id(table) in cte_table_ids:
             continue
         raw = _raw_table_ref(table, dialect)
         if raw is None:
@@ -267,9 +293,27 @@ def _analyze_payload(
     return _analyze_one(item_id, sql, dialect, catalog)
 
 
+_MYSQL_CONDITIONAL_COMMENT = re.compile(r"/\*[Mm]?!")
+
+
+def _has_mysql_conditional_comment(sql: str) -> bool:
+    """True when the SQL contains a /*! or /*M! opener, which MySQL/MariaDB run.
+
+    Quote parsing is sql_mode-dependent, so the opener is refused wherever it
+    appears rather than lexed out of strings and comments.
+    """
+    return bool(_MYSQL_CONDITIONAL_COMMENT.search(sql))
+
+
 def validate_read_only_sql_response(
     request: ValidateReadOnlySqlRequest,
 ) -> ValidateReadOnlySqlResponse:
+    if request.dialect == "mysql" and _has_mysql_conditional_comment(request.sql):
+        return ValidateReadOnlySqlResponse(
+            ok=False,
+            error="SQL contains a MySQL conditional comment (/*! ... */), whose contents run on the server.",
+        )
+
     try:
         statements = sqlglot.parse(request.sql, read=request.dialect)
     except sqlglot.errors.SqlglotError as exc:
@@ -287,10 +331,13 @@ def validate_read_only_sql_response(
             ok=False,
             error="SQL did not parse to a statement.",
         )
-    if not isinstance(tree, _READ_ONLY_ROOT_TYPES):
+    # Only the root check looks inside parentheses. The walk covers the whole tree,
+    # because `(select ...) for update` keeps its lock on the outer Subquery.
+    root = tree.unnest() if isinstance(tree, exp.Subquery) else tree
+    if not isinstance(root, _READ_ONLY_ROOT_TYPES):
         return ValidateReadOnlySqlResponse(
             ok=False,
-            error=f"SQL contains read/write operation: {type(tree).__name__}",
+            error=f"SQL contains read/write operation: {type(root).__name__}",
         )
 
     for node in tree.walk():
@@ -299,6 +346,13 @@ def validate_read_only_sql_response(
                 ok=False,
                 error=f"SQL contains read/write operation: {type(node).__name__}",
             )
+        if isinstance(node, exp.WithTableHint):
+            for hint in node.expressions:
+                if hint.name.upper() in _LOCKING_TABLE_HINTS:
+                    return ValidateReadOnlySqlResponse(
+                        ok=False,
+                        error=f"SQL contains locking table hint: {hint.name.upper()}",
+                    )
 
     return ValidateReadOnlySqlResponse(ok=True, error=None)
 

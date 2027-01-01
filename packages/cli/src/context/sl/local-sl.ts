@@ -8,14 +8,23 @@ import { HybridSearchCore } from '../../context/search/hybrid-search-core.js';
 import type { SearchCandidateGenerator } from '../../context/search/types.js';
 import { DEFAULT_PRIORITY, resolveDescription } from './descriptions.js';
 import { normalizeSemanticLayerDescriptions } from './description-normalization.js';
+import {
+  applyDisabledJoins,
+  disabledJoinsOf,
+  formatUnmatchedDisabledJoin,
+  type DisabledJoin,
+} from './join-suppression.js';
 import { sourceDefinitionSchema, sourceOverlaySchema } from './schemas.js';
+import { localConnectionInfoFromConfig } from '../connections/local-warehouse-descriptor.js';
 import {
   composeOverlay,
+  manifestIdentifierQuoterForConnectionType,
   type ManifestTableEntry,
   projectManifestEntry,
   SemanticLayerService,
   toResolvedWire,
 } from './semantic-layer.service.js';
+import { parseStoredYaml } from './parsed-yaml.js';
 import type { PgliteSlSearchPrototypeOwnerOptions } from './pglite-sl-search-prototype.js';
 import { loadLatestSlDictionaryEntries } from './sl-dictionary-profile.js';
 import {
@@ -62,8 +71,10 @@ export interface LocalSlSource extends LocalSlSourceSummary {
   yaml: string;
 }
 
-export interface LocalSlSourceRecord extends LocalSlSource {
+export interface LocalSlSourceRecord extends LocalSlSourceSummary {
   source: SemanticLayerSource;
+  /** The file as written, for a source that a single file defines. */
+  raw?: string;
 }
 
 export interface LocalSlValidationResult {
@@ -80,8 +91,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function parseYamlRecord(raw: string): Record<string, unknown> {
-  const parsed = YAML.parse(raw) as unknown;
+function yamlRecord(parsed: unknown): Record<string, unknown> {
   if (!isRecord(parsed)) {
     throw new Error('Semantic-layer source YAML must contain an object');
   }
@@ -114,8 +124,12 @@ function validationErrors(error: unknown): string[] {
   return [error instanceof Error ? error.message : String(error)];
 }
 
-function summarizeSource(args: { connectionId: string; path: string; raw: string }): LocalSlSourceSummary {
-  const parsed = parseYamlRecord(args.raw);
+function summarizeSource(args: {
+  connectionId: string;
+  path: string;
+  parsed: Record<string, unknown>;
+}): LocalSlSourceSummary {
+  const { parsed } = args;
   const name = typeof parsed.name === 'string' && parsed.name.length > 0 ? parsed.name : sourceNameFromPath(args.path);
   const description = resolveDescription(descriptionMap(parsed), { priority: DEFAULT_PRIORITY }) ?? undefined;
   return {
@@ -177,7 +191,7 @@ export async function loadLocalSlSourceRecords(
     }
     const perMember = await Promise.all(
       descriptor.members.map(async (member) => {
-        const records = await loadSingleConnectionSourceRecords(project, member.connectionId);
+        const { records } = await loadSingleConnectionSources(project, member.connectionId);
         return records.map((record) => {
           // The federated view is one virtual connection: rows carry its id and a
           // member-prefixed name, so a listing/search row round-trips to
@@ -194,25 +208,28 @@ export async function loadLocalSlSourceRecords(
     );
     return perMember.flat();
   }
-  return loadSingleConnectionSourceRecords(project, input.connectionId);
+  return (await loadSingleConnectionSources(project, input.connectionId)).records;
 }
 
-async function loadSingleConnectionSourceRecords(
+async function loadSingleConnectionSources(
   project: KtxLocalProject,
   rawConnectionId: string,
-): Promise<LocalSlSourceRecord[]> {
+): Promise<{ records: LocalSlSourceRecord[]; disabledJoinErrors: Map<string, string[]> }> {
   const connectionId = assertSafeConnectionId(rawConnectionId);
   const dir = `semantic-layer/${connectionId}`;
   const schemaDir = `${dir}/_schema`;
   const listed = await project.fileStore.listFiles(dir);
   const paths = listed.files.filter(isSlYamlPath).sort();
-  const sources = new Map<string, LocalSlSourceRecord>();
+  const manifest = new Map<string, { path: string; source: SemanticLayerSource }>();
+  const quoteIdentifier = manifestIdentifierQuoterForConnectionType(
+    localConnectionInfoFromConfig(connectionId, project.config.connections[connectionId])?.connectionType,
+  );
 
   for (const path of paths.filter((file) => file.startsWith(`${schemaDir}/`))) {
     const raw = await project.fileStore.readFile(path);
     let tables: Record<string, ManifestTableEntry> | null;
     try {
-      tables = manifestTables(parseYamlRecord(raw.content));
+      tables = manifestTables(yamlRecord(parseStoredYaml(project.fileStore, path, raw.content)));
     } catch (error) {
       throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -220,29 +237,68 @@ async function loadSingleConnectionSourceRecords(
       continue;
     }
     for (const [name, entry] of Object.entries(tables)) {
-      const source = projectManifestEntry(name, entry);
-      const projectedPath = `${path}#${name}`;
-      sources.set(name, {
-        ...summarizeSemanticSource({ connectionId, path: projectedPath, source }),
-        yaml: sourceToYaml(source),
-        source,
-      });
+      manifest.set(name, { path: `${path}#${name}`, source: projectManifestEntry(name, entry, quoteIdentifier) });
     }
   }
 
+  const files: Array<{ path: string; raw: string; parsed: Record<string, unknown> | null }> = [];
   for (const path of paths.filter((file) => !file.startsWith(`${schemaDir}/`))) {
     const raw = await project.fileStore.readFile(path);
-    let parsed: Record<string, unknown>;
+    let parsed: Record<string, unknown> | null;
     try {
-      parsed = parseYamlRecord(raw.content);
+      parsed = yamlRecord(parseStoredYaml(project.fileStore, path, raw.content));
     } catch {
+      parsed = null;
+    }
+    files.push({ path, raw: raw.content, parsed });
+  }
+  const sourceNameOf = (file: { path: string; parsed: Record<string, unknown> }): string =>
+    typeof file.parsed.name === 'string' && file.parsed.name.length > 0
+      ? file.parsed.name
+      : sourceNameFromPath(file.path);
+
+  // Disabled joins leave the manifest before overlays compose, so a join an
+  // overlay declares itself (including a corrected replacement) is never suppressed.
+  const disabledJoins: DisabledJoin[] = [];
+  for (const file of files) {
+    if (file.parsed && !file.parsed.table && !file.parsed.sql) {
+      const name = sourceNameOf({ path: file.path, parsed: file.parsed });
+      if (manifest.has(name)) {
+        disabledJoins.push(...disabledJoinsOf(name, file.parsed));
+      }
+    }
+  }
+  const manifestEntries = [...manifest.values()];
+  const suppressed = applyDisabledJoins(
+    manifestEntries.map((entry) => entry.source),
+    disabledJoins,
+  );
+  const disabledJoinErrors = new Map<string, string[]>();
+  for (const entry of suppressed.unmatched) {
+    const errors = disabledJoinErrors.get(entry.source) ?? [];
+    errors.push(formatUnmatchedDisabledJoin(entry, manifest.get(entry.source)?.source.joins ?? []));
+    disabledJoinErrors.set(entry.source, errors);
+  }
+
+  const sources = new Map<string, LocalSlSourceRecord>();
+  suppressed.sources.forEach((source, index) => {
+    const path = manifestEntries[index]?.path ?? '';
+    sources.set(source.name, {
+      ...summarizeSemanticSource({ connectionId, path, source }),
+      source,
+    });
+  });
+
+  for (const file of files) {
+    const { path, raw } = file;
+    if (!file.parsed) {
       // A source mid-edit (e.g. an agent saved half-written YAML) must not take
       // down reads, listings, or search for its siblings. Key it by the same
       // name the writer side uses (the intact top-level `name:`, recovered even
       // when the YAML is broken below it; filename only as a last resort) so a
       // broken uppercase/hashed/human-renamed source stays reachable under its
       // real name, and surface the raw content for repair.
-      const brokenName = slSourceNameForFile(path, raw.content);
+      const brokenName = slSourceNameForFile(path, raw);
       sources.set(brokenName, {
         connectionId,
         name: brokenName,
@@ -250,15 +306,16 @@ async function loadSingleConnectionSourceRecords(
         columnCount: 0,
         measureCount: 0,
         joinCount: 0,
-        yaml: raw.content,
+        raw,
         source: { name: brokenName, grain: [], columns: [], joins: [], measures: [] },
       });
       continue;
     }
-    const name = typeof parsed.name === 'string' && parsed.name.length > 0 ? parsed.name : sourceNameFromPath(path);
+    const parsed = file.parsed;
+    const name = sourceNameOf({ path, parsed });
     if (parsed.table || parsed.sql) {
       const source = parsedStandaloneSource(parsed, name);
-      sources.set(name, { ...summarizeSource({ connectionId, path, raw: raw.content }), yaml: raw.content, source });
+      sources.set(name, { ...summarizeSource({ connectionId, path, parsed }), raw, source });
       continue;
     }
 
@@ -274,12 +331,12 @@ async function loadSingleConnectionSourceRecords(
     }
     sources.set(name, {
       ...summarizeSemanticSource({ connectionId, path, source }),
-      yaml: sourceToYaml(source),
       source,
     });
   }
 
-  return [...sources.values()].sort((left, right) => left.name.localeCompare(right.name));
+  const records = [...sources.values()].sort((left, right) => left.name.localeCompare(right.name));
+  return { records, disabledJoinErrors };
 }
 
 export async function validateLocalSlSource(
@@ -287,13 +344,15 @@ export async function validateLocalSlSource(
   options?: { project?: KtxLocalProject; connectionId?: string; sourceName?: string },
 ): Promise<LocalSlValidationResult> {
   try {
-    const parsed = parseYamlRecord(rawYaml);
+    const parsed = yamlRecord(YAML.parse(rawYaml));
     const schema = parsed.table || parsed.sql ? sourceDefinitionSchema : sourceOverlaySchema;
     const result = schema.parse(parsed);
     const errors: string[] = [];
 
     if (options?.project && options.connectionId && 'table' in result && result.table) {
-      const service = new SemanticLayerService(options.project.fileStore, {} as never, {} as never);
+      const { connections } = options.project.config;
+      const catalog = { getConnectionById: async (id: string) => localConnectionInfoFromConfig(id, connections[id]) };
+      const service = new SemanticLayerService(options.project.fileStore, catalog as never, {} as never);
       errors.push(
         ...(await service.validatePhysicalTableReferences(options.connectionId, [result as SemanticLayerSource])),
       );
@@ -301,6 +360,11 @@ export async function validateLocalSlSource(
 
     if ('table' in result || 'sql' in result) {
       toResolvedWire(result as SemanticLayerSource);
+    }
+
+    if (options?.project && options.connectionId && options.sourceName && options.connectionId !== FEDERATED_CONNECTION_ID) {
+      const { disabledJoinErrors } = await loadSingleConnectionSources(options.project, options.connectionId);
+      errors.push(...(disabledJoinErrors.get(options.sourceName) ?? []));
     }
 
     return { valid: errors.length === 0, errors };
@@ -323,7 +387,11 @@ export async function readLocalSlSource(
     connectionId: input.connectionId,
   });
   const record = records.find((source) => source.name === input.sourceName);
-  return record ? { ...record } : null;
+  if (!record) {
+    return null;
+  }
+  const { source, raw, ...summary } = record;
+  return { ...summary, yaml: raw ?? sourceToYaml(source) };
 }
 
 export async function resolveLocalSlSource(
@@ -367,7 +435,7 @@ export async function listLocalSlSources(
 ): Promise<LocalSlSourceSummary[]> {
   if (input.connectionId) {
     return (await loadLocalSlSourceRecords(project, { connectionId: input.connectionId })).map(
-      ({ source: _source, yaml: _yaml, ...summary }) => summary,
+      ({ source: _source, raw: _raw, ...summary }) => summary,
     );
   }
   const listed = await project.fileStore.listFiles('semantic-layer');
@@ -375,7 +443,7 @@ export async function listLocalSlSources(
   const summaries: LocalSlSourceSummary[] = [];
   for (const connectionId of connectionIds) {
     const records = await loadLocalSlSourceRecords(project, { connectionId });
-    summaries.push(...records.map(({ source: _source, yaml: _yaml, ...summary }) => summary));
+    summaries.push(...records.map(({ source: _source, raw: _raw, ...summary }) => summary));
   }
   return summaries.sort(
     (left, right) => left.connectionId.localeCompare(right.connectionId) || left.name.localeCompare(right.name),
@@ -392,24 +460,28 @@ function sqliteSlDbPath(project: KtxLocalProject): string {
   return join(project.projectDir, '.ktx', 'db.sqlite');
 }
 
+function searchCandidate(record: LocalSlSourceRecord): LocalSlSearchCandidate {
+  return {
+    summary: {
+      connectionId: record.connectionId,
+      name: record.name,
+      path: record.path,
+      ...(record.description ? { description: record.description } : {}),
+      columnCount: record.columnCount,
+      measureCount: record.measureCount,
+      joinCount: record.joinCount,
+    },
+    source: record.source,
+    searchText: buildSemanticLayerSourceSearchText(record.source),
+  };
+}
+
 async function loadLocalSlSearchCandidates(
   project: KtxLocalProject,
   input: { connectionId?: string } = {},
 ): Promise<LocalSlSearchCandidate[]> {
   if (input.connectionId) {
-    return (await loadLocalSlSourceRecords(project, { connectionId: input.connectionId })).map((record) => ({
-      summary: {
-        connectionId: record.connectionId,
-        name: record.name,
-        path: record.path,
-        ...(record.description ? { description: record.description } : {}),
-        columnCount: record.columnCount,
-        measureCount: record.measureCount,
-        joinCount: record.joinCount,
-      },
-      source: record.source,
-      searchText: buildSemanticLayerSourceSearchText(record.source),
-    }));
+    return (await loadLocalSlSourceRecords(project, { connectionId: input.connectionId })).map(searchCandidate);
   }
 
   const listed = await project.fileStore.listFiles('semantic-layer');
@@ -455,9 +527,8 @@ function tokenLaneCandidates(candidates: LocalSlSearchCandidate[], terms: readon
     );
 }
 
-async function refreshHybridSlIndexes(input: {
+async function refreshSourcesIndex(input: {
   index: SqliteSlSourcesIndex;
-  project: KtxLocalProject;
   candidates: LocalSlSearchCandidate[];
   embeddingService?: KtxEmbeddingPort | null;
 }): Promise<void> {
@@ -491,14 +562,46 @@ async function refreshHybridSlIndexes(input: {
       );
     }
   }
+}
 
-  const dictionaryEntries = await loadLatestSlDictionaryEntries(input.project, [...candidatesByConnection.keys()]);
-  for (const connectionId of candidatesByConnection.keys()) {
-    await input.index.replaceDictionaryEntries(
+async function refreshDictionaryIndex(
+  index: SqliteSlSourcesIndex,
+  project: KtxLocalProject,
+  candidates: readonly LocalSlSearchCandidate[],
+): Promise<void> {
+  const connectionIds = [...new Set(candidates.map((candidate) => candidate.summary.connectionId))];
+  const dictionaryEntries = await loadLatestSlDictionaryEntries(project, connectionIds);
+  for (const connectionId of connectionIds) {
+    await index.replaceDictionaryEntries(
       connectionId,
       dictionaryEntries.filter((entry) => entry.connectionId === connectionId),
     );
   }
+}
+
+/** Cosine similarity of each source to the query, for the sources that have an embedding. */
+export async function localSlSourceSimilarities(
+  project: KtxLocalProject,
+  input: { queryEmbedding: number[]; records: readonly LocalSlSourceRecord[]; embeddingService: KtxEmbeddingPort },
+): Promise<Map<LocalSlSourceRecord, number>> {
+  if (project.config.storage.search !== 'sqlite-fts5' || input.records.length === 0) {
+    return new Map();
+  }
+  const index = new SqliteSlSourcesIndex({ dbPath: sqliteSlDbPath(project) });
+  const candidates = input.records.map(searchCandidate);
+  await refreshSourcesIndex({ index, candidates, embeddingService: input.embeddingService });
+  const rows = await index.searchSemanticCandidates({
+    connectionIds: input.records.map((record) => record.connectionId),
+    queryEmbedding: input.queryEmbedding,
+    limit: input.records.length,
+  });
+  const byKey = new Map(rows.map((row) => [row.id, row.rawScore]));
+  return new Map(
+    input.records.flatMap((record) => {
+      const similarity = byKey.get(candidateKey(record));
+      return similarity === undefined ? [] : [[record, similarity] as const];
+    }),
+  );
 }
 
 export async function searchLocalSlSources(
@@ -560,7 +663,8 @@ export async function searchLocalSlSources(
   }
 
   const index = new SqliteSlSourcesIndex({ dbPath: sqliteSlDbPath(project) });
-  await refreshHybridSlIndexes({ index, project, candidates, embeddingService: input.embeddingService ?? null });
+  await refreshSourcesIndex({ index, candidates, embeddingService: input.embeddingService ?? null });
+  await refreshDictionaryIndex(index, project, candidates);
 
   const candidateById = new Map(candidates.map((candidate) => [candidateKey(candidate.summary), candidate]));
   const connectionIds = input.connectionId ? [input.connectionId] : undefined;

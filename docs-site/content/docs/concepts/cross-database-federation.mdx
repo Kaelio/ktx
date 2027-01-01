@@ -83,6 +83,12 @@ directly](#querying-the-federated-connection-directly)). A source file's own
 `table:` field is not prefixed this way — see [Source files keep member-native
 table refs](#source-files-keep-member-native-table-refs) below.
 
+## Text comparison
+
+Federated queries compare text case-sensitively on every member. This includes
+MySQL tables whose own collation ignores case, so `'abc'` and `'ABC'` are
+different values in filters, joins, and groups.
+
 ## Source names in the federated view
 
 When you list or search semantic-layer sources under the federated connection,
@@ -149,6 +155,10 @@ touch any member's tables, so one restricted member restricts the federation.
 DuckDB attaches every member database with read-only access. Federated queries
 are `SELECT`/`WITH` only. No writes, no DDL, and no mutations reach any member
 database through the federation engine.
+
+A federated query can only read the attached databases. Reading other files or
+URLs, for example with `read_csv`, `read_parquet`, or a view over a Parquet
+file, is refused.
 
 ## Current limitations
 

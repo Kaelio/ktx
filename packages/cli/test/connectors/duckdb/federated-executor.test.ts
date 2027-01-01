@@ -30,9 +30,11 @@ describe('buildAttachStatements', () => {
       { PG_URL: 'postgresql://localhost/books' },
     );
     expect(stmts).toEqual([
+      'SET allow_persistent_secrets = false;',
       'INSTALL postgres; LOAD postgres;',
       'INSTALL sqlite; LOAD sqlite;',
-      'ATTACH \'postgresql://localhost/books\' AS "pg_books" (TYPE postgres, READ_ONLY);',
+      `CREATE TEMPORARY SECRET "pg_books" (TYPE postgres, uri 'postgresql://localhost/books');`,
+      `ATTACH '' AS "pg_books" (TYPE postgres, READ_ONLY, SECRET "pg_books");`,
       'ATTACH \'/data/reviews.db\' AS "sqlite_reviews" (TYPE sqlite, READ_ONLY);',
     ]);
   });
@@ -46,9 +48,32 @@ describe('buildAttachStatements', () => {
       {},
     );
     expect(stmts).toEqual([
+      'SET allow_persistent_secrets = false;',
       'INSTALL postgres; LOAD postgres;',
-      'ATTACH \'postgresql://h/a\' AS "pg_a" (TYPE postgres, READ_ONLY);',
-      'ATTACH \'postgresql://h/b\' AS "pg_b" (TYPE postgres, READ_ONLY);',
+      `CREATE TEMPORARY SECRET "pg_a" (TYPE postgres, uri 'postgresql://h/a');`,
+      `ATTACH '' AS "pg_a" (TYPE postgres, READ_ONLY, SECRET "pg_a");`,
+      `CREATE TEMPORARY SECRET "pg_b" (TYPE postgres, uri 'postgresql://h/b');`,
+      `ATTACH '' AS "pg_b" (TYPE postgres, READ_ONLY, SECRET "pg_b");`,
+    ]);
+  });
+
+  it('keeps grouping in DuckDB for mysql members before attaching them', () => {
+    const stmts = buildAttachStatements(
+      [
+        member('my', 'mysql', { driver: 'mysql', url: 'mysql://u@h/db' }),
+        member('pg', 'postgres', { driver: 'postgres', url: 'postgresql://h/db' }),
+      ],
+      {},
+    );
+    expect(stmts.map((s) => s.split(' ').slice(0, 2).join(' '))).toEqual([
+      'SET allow_persistent_secrets',
+      'INSTALL mysql;',
+      'INSTALL postgres;',
+      'SET mysql_enable_remote_pushdown',
+      'CREATE TEMPORARY',
+      "ATTACH ''",
+      'CREATE TEMPORARY',
+      "ATTACH ''",
     ]);
   });
 
@@ -57,15 +82,15 @@ describe('buildAttachStatements', () => {
       [member('postgres-warehouse', 'postgres', { driver: 'postgres', url: 'postgresql://h/db' })],
       {},
     );
-    expect(stmts.at(-1)).toBe(`ATTACH 'postgresql://h/db' AS "postgres-warehouse" (TYPE postgres, READ_ONLY);`);
+    expect(stmts.at(-1)).toBe(`ATTACH '' AS "postgres-warehouse" (TYPE postgres, READ_ONLY, SECRET "postgres-warehouse");`);
   });
 
-  it('escapes single quotes in a resolved attach target', () => {
+  it('escapes single quotes in a secret value', () => {
     const stmts = buildAttachStatements(
       [member('pg', 'postgres', { driver: 'postgres', url: "postgresql://u:it's@h/db" })],
       {},
     );
-    expect(stmts.at(-1)).toBe('ATTACH \'postgresql://u:it\'\'s@h/db\' AS "pg" (TYPE postgres, READ_ONLY);');
+    expect(stmts.at(-2)).toBe(`CREATE TEMPORARY SECRET "pg" (TYPE postgres, uri 'postgresql://u:it''s@h/db');`);
   });
 
   it('attaches a native duckdb member with no TYPE and no INSTALL/LOAD', () => {

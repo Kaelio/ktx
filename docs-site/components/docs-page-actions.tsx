@@ -4,11 +4,20 @@ import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 
 type Props = {
   title: string;
+  /** Path to the page's Markdown, including the site's base path. */
   markdownHref: string;
 };
 
+type CopyState = "idle" | "copied" | "error";
+
+const copyLabels: Record<CopyState, string> = {
+  idle: "Copy page",
+  copied: "Copied",
+  error: "Copy failed",
+};
+
 export function DocsPageActions({ title, markdownHref }: Props) {
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<CopyState>("idle");
   const [open, setOpen] = useState(false);
   const panelId = useId();
   const rootRef = useRef<HTMLDivElement>(null);
@@ -35,6 +44,16 @@ export function DocsPageActions({ title, markdownHref }: Props) {
     };
   }, [open]);
 
+  useEffect(() => {
+    if (copyState === "idle") return;
+
+    const timer = setTimeout(
+      () => setCopyState("idle"),
+      copyState === "error" ? 4000 : 1500,
+    );
+    return () => clearTimeout(timer);
+  }, [copyState]);
+
   const onCopy = async () => {
     try {
       const response = await fetch(markdownHref, {
@@ -45,15 +64,14 @@ export function DocsPageActions({ title, markdownHref }: Props) {
       }
 
       await navigator.clipboard.writeText(await response.text());
-      setCopied(true);
+      setCopyState("copied");
       setOpen(false);
-      setTimeout(() => setCopied(false), 1500);
     } catch {
-      // Clipboard denied or Markdown unavailable - fail silently.
+      setCopyState("error");
     }
   };
 
-  const publicMarkdownUrl = `https://docs.kaelio.com/ktx${markdownHref}`;
+  const publicMarkdownUrl = `https://docs.kaelio.com${markdownHref}`;
   const assistantPrompt =
     `Use this documentation page to answer questions about ${title}: ${publicMarkdownUrl}`;
   const chatGptHref =
@@ -68,11 +86,11 @@ export function DocsPageActions({ title, markdownHref }: Props) {
         onClick={() => setOpen((current) => !current)}
         aria-expanded={open}
         aria-controls={panelId}
-        className="inline-flex h-9 items-center gap-2 rounded-lg border border-fd-border bg-fd-background px-3 font-medium text-fd-foreground shadow-sm transition-colors hover:border-fd-primary/40"
-        data-state={copied ? "copied" : "idle"}
+        className="inline-flex h-9 items-center gap-2 rounded-lg border border-fd-border bg-fd-background px-3 font-medium text-fd-foreground shadow-sm transition-colors hover:border-fd-primary/40 data-[state=error]:border-red-500/40 data-[state=error]:text-red-600 dark:data-[state=error]:text-red-400"
+        data-state={copyState}
       >
-        {copied ? <CheckIcon /> : <CopyIcon />}
-        <span>{copied ? "Copied" : "Copy page"}</span>
+        {copyState === "copied" ? <CheckIcon /> : <CopyIcon />}
+        <span role="status">{copyLabels[copyState]}</span>
         <ChevronIcon open={open} />
       </button>
       {open && (

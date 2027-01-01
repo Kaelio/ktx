@@ -13,6 +13,7 @@ type ClickHouseTableNameRef = Pick<KtxTableRef, 'name'> & Partial<Pick<KtxTableR
 /** @internal */
 export class KtxClickHouseDialect implements KtxSqlDialect {
   readonly type = 'clickhouse' as const;
+  readonly unquotedNameCase = null;
 
   private readonly typeMappings: Record<string, KtxSchemaDimensionType> = {
     date: 'time',

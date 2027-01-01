@@ -40,7 +40,15 @@ export interface KtxScanDeps {
   resolveEmbeddingProvider?: typeof resolveProjectEmbeddingProvider;
   progress?: KtxProgressPort;
   runtimeIo?: KtxCliIo;
+  /** Receives each warning that names a command for the user to run. */
+  onNotice?: (message: string) => void;
 }
+
+const NOTICE_WARNING_CODES: ReadonlySet<KtxScanWarning['code']> = new Set([
+  'enrichment_stage_skipped',
+  'enrichment_stage_stale',
+  'descriptions_outdated',
+]);
 
 function shouldUseStyledOutput(io: KtxCliIo): boolean {
   return io.stdout.isTTY === true && !process.env.NO_COLOR && process.env.TERM !== 'dumb' && !process.env.CI;
@@ -192,6 +200,8 @@ function describeWarningGroup(code: string, count: number): string {
       return `${count} requested ${plural(count, 'enrichment stage')} could not run (prerequisite missing).`;
     case 'enrichment_stage_stale':
       return `${count} enrichment ${plural(count, 'stage')} are stale after a selective run; re-run them to refresh.`;
+    case 'descriptions_outdated':
+      return 'Stored descriptions were written by an older ktx version.';
     case 'credential_redacted':
       return `${count} ${plural(count, 'credential')} were redacted from scan output.`;
     case 'object_introspection_failed':
@@ -280,6 +290,12 @@ function writeRunSummary(report: KtxScanReport, projectDir: string, io: KtxCliIo
   io.stdout.write('\nNext:\n');
   const statusCommand = styled ? dim('ktx status') : 'ktx status';
   io.stdout.write(`  ${statusCommand} --project-dir ${projectDirArg}\n`);
+}
+
+/** A failed stage fails the whole enrichment; a single undescribed table is only a warning that names its table. */
+function enrichmentFailureMessage(report: KtxScanReport): string | null {
+  const failure = report.warnings.find((warning) => warning.code === 'enrichment_failed' && !warning.table);
+  return failure?.message ?? null;
 }
 
 interface KtxCliScanProgressState {
@@ -375,6 +391,10 @@ export async function runKtxScan(args: KtxScanArgs, io: KtxCliIo = process, deps
         ...(progress ? { progress } : {}),
       });
       cliProgress?.flush();
+      const enrichmentFailure = enrichmentFailureMessage(result.report);
+      if (enrichmentFailure) {
+        throw new Error(enrichmentFailure);
+      }
       await emitTelemetryEvent({
         name: 'scan_completed',
         projectDir: args.projectDir,
@@ -389,6 +409,11 @@ export async function runKtxScan(args: KtxScanArgs, io: KtxCliIo = process, deps
           outcome: 'ok',
         },
       });
+      for (const warning of result.report.warnings) {
+        if (NOTICE_WARNING_CODES.has(warning.code)) {
+          deps.onNotice?.(warning.message);
+        }
+      }
       writeRunSummary(result.report, args.projectDir, io);
     } finally {
       cliProgress?.flush();

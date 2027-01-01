@@ -568,7 +568,7 @@ describe('setup databases step', () => {
       },
       {
         driver: 'bigquery',
-        selectValues: ['no'],
+        selectValues: ['key', 'no'],
         textValues: ['', '/path/to/service-account.json', ''],
         expectedTextPrompts: [
           {
@@ -2028,7 +2028,7 @@ describe('setup databases step', () => {
   it('does not prompt for a bootstrap BigQuery dataset before scope discovery', async () => {
     const prompts = makePromptAdapter({
       multiselectValues: [['bigquery']],
-      selectValues: ['no', 'continue'],
+      selectValues: ['key', 'no', 'continue'],
       textValues: ['bigquery-warehouse', '/tmp/service-account.json', 'US'],
     });
     const listSchemas = vi.fn(async () => ['analytics']);
@@ -2047,6 +2047,53 @@ describe('setup databases step', () => {
 
     const textMessages = vi.mocked(prompts.text).mock.calls.map(([options]) => options.message);
     expect(textMessages).not.toContain(textInputPrompt('BigQuery dataset\nFor example analytics.'));
+  });
+
+  it.each([
+    {
+      auth: 'adc',
+      answer: 'my-gcp-project',
+      expected: { driver: 'bigquery', project_id: 'my-gcp-project', location: 'EU' },
+    },
+    {
+      auth: 'key',
+      answer: '/tmp/service-account.json',
+      expected: { driver: 'bigquery', credentials_json: 'file:/tmp/service-account.json', location: 'EU' },
+    },
+  ])('writes only the chosen BigQuery sign-in ($auth)', async ({ auth, answer, expected }) => {
+    const prompts = makePromptAdapter({
+      multiselectValues: [['bigquery']],
+      selectValues: [auth, 'no', 'continue'],
+      textValues: ['bigquery-warehouse', answer, 'EU'],
+    });
+
+    const result = await runKtxSetupDatabasesStep(
+      { projectDir: tempDir, inputMode: 'auto', skipDatabases: false, databaseSchemas: [] },
+      makeIo().io,
+      {
+        prompts,
+        testConnection: vi.fn(async () => 0),
+        scanConnection: vi.fn(async () => 0),
+        listSchemas: vi.fn(async () => ['analytics']),
+        listTables: vi.fn(async () => [
+          { catalog: 'project-1', schema: 'analytics', name: 'orders', kind: 'table' as const },
+        ]),
+        pickDatabaseScope: vi.fn(async () => ({
+          kind: 'selected' as const,
+          activeSchemas: ['analytics'],
+          enabledTables: ['analytics.orders'],
+        })),
+      },
+    );
+
+    expect(result.status).toBe('ready');
+    const project = await loadKtxProject({ projectDir: tempDir });
+    expect(project.config.connections['bigquery-warehouse']).toEqual({
+      ...expected,
+      dataset_ids: ['analytics'],
+      enabled_tables: ['analytics.orders'],
+      context: { queryHistory: { enabled: false } },
+    });
   });
 
   it('prompts for discovered Postgres schemas before the first scan', async () => {
@@ -2705,6 +2752,137 @@ describe('setup databases step', () => {
     expect(config.connections.snowflake.password).toBeUndefined();
   });
 
+  it('configures Snowflake with OAuth token auth via setup wizard', async () => {
+    const io = makeIo();
+    const result = await runKtxSetupDatabasesStep(
+      {
+        projectDir: tempDir,
+        inputMode: 'disabled',
+        databaseDrivers: ['snowflake'],
+        databaseConnectionId: 'snowflake',
+        databaseSchemas: ['PUBLIC'],
+        skipDatabases: false,
+      },
+      io.io,
+      {
+        testConnection: vi.fn(async () => 0),
+        scanConnection: vi.fn(async () => 0),
+        prompts: makePromptAdapter({
+          selectValues: ['oauth'],
+          textValues: ['env:SNOWFLAKE_ACCOUNT', 'WH', 'ANALYTICS', 'svc_account', ''],
+          passwordValues: ['env:SNOWFLAKE_OAUTH_TOKEN'],
+        }),
+      },
+    );
+
+    expect(result.status).toBe('ready');
+    const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
+    expect(config.connections.snowflake).toMatchObject({
+      driver: 'snowflake',
+      authMethod: 'oauth',
+      account: 'env:SNOWFLAKE_ACCOUNT',
+      warehouse: 'WH',
+      database: 'ANALYTICS',
+      username: 'svc_account',
+      token: 'env:SNOWFLAKE_OAUTH_TOKEN', // pragma: allowlist secret
+    });
+    expect(config.connections.snowflake.password).toBeUndefined();
+  });
+
+  it('configures Snowflake with browser SSO auth via setup wizard, without prompting for credentials', async () => {
+    const io = makeIo();
+    const result = await runKtxSetupDatabasesStep(
+      {
+        projectDir: tempDir,
+        inputMode: 'disabled',
+        databaseDrivers: ['snowflake'],
+        databaseConnectionId: 'snowflake',
+        databaseSchemas: ['PUBLIC'],
+        skipDatabases: false,
+      },
+      io.io,
+      {
+        testConnection: vi.fn(async () => 0),
+        scanConnection: vi.fn(async () => 0),
+        prompts: makePromptAdapter({
+          selectValues: ['externalbrowser'],
+          textValues: ['env:SNOWFLAKE_ACCOUNT', 'WH', 'ANALYTICS', '', ''],
+        }),
+      },
+    );
+
+    expect(result.status).toBe('ready');
+    const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
+    expect(config.connections.snowflake).toMatchObject({
+      driver: 'snowflake',
+      authMethod: 'externalbrowser',
+      account: 'env:SNOWFLAKE_ACCOUNT',
+      warehouse: 'WH',
+      database: 'ANALYTICS',
+    });
+    expect(config.connections.snowflake.username).toBeUndefined();
+    expect(config.connections.snowflake.password).toBeUndefined();
+    expect(config.connections.snowflake.token).toBeUndefined();
+  });
+
+  it('round-trips an existing OAuth Snowflake connection when re-editing via setup wizard', async () => {
+    await writeFile(
+      join(tempDir, 'ktx.yaml'),
+      [
+        'connections:',
+        '  warehouse:',
+        '    driver: snowflake',
+        '    authMethod: oauth',
+        '    account: env:SNOWFLAKE_ACCOUNT',
+        '    warehouse: WH',
+        '    database: ANALYTICS',
+        '    username: svc_account',
+        '    token: env:SNOWFLAKE_OAUTH_TOKEN',
+        'setup:',
+        '  database_connection_ids:',
+        '    - warehouse',
+        '',
+      ].join('\n'),
+      'utf-8',
+    );
+    await writeKtxSetupState(tempDir, { completed_steps: ['databases'] });
+    const prompts = makePromptAdapter({ textValues: [], passwordValues: [] });
+    let primaryMenuCount = 0;
+    vi.mocked(prompts.select).mockImplementation(async (options) => {
+      if (options.message === 'Databases configured: warehouse\nWhat would you like to do?') {
+        primaryMenuCount += 1;
+        return primaryMenuCount === 1 ? 'edit' : 'continue';
+      }
+      if (options.message === 'Database to edit') return 'warehouse';
+      if (options.message === 'Snowflake authentication method') return 'oauth';
+      if (options.message.startsWith('Enable query-history ingest')) return 'no';
+      return 'back';
+    });
+    const testConnection = vi.fn(async () => 0);
+    const scanConnection = vi.fn(async () => 0);
+    const listSchemas = vi.fn(async () => ['PUBLIC']);
+    const listTables = vi.fn(async () => [{ catalog: 'ANALYTICS', schema: 'PUBLIC', name: 'ORDERS', kind: 'table' as const }]);
+    const pickers = makePickerStubs({ scopes: [{ schemas: ['PUBLIC'], tables: [] }] });
+
+    const result = await runKtxSetupDatabasesStep(
+      { projectDir: tempDir, inputMode: 'auto', skipDatabases: false, databaseSchemas: [] },
+      makeIo().io,
+      { prompts, testConnection, scanConnection, listSchemas, listTables, pickDatabaseScope: pickers.pickDatabaseScope },
+    );
+
+    expect(result).toEqual({ status: 'ready', projectDir: tempDir, connectionIds: ['warehouse'] });
+    const config = parseKtxProjectConfig(await readFile(join(tempDir, 'ktx.yaml'), 'utf-8'));
+    expect(config.connections.warehouse).toMatchObject({
+      driver: 'snowflake',
+      authMethod: 'oauth',
+      account: 'env:SNOWFLAKE_ACCOUNT',
+      warehouse: 'WH',
+      database: 'ANALYTICS',
+      username: 'svc_account',
+      token: 'env:SNOWFLAKE_OAUTH_TOKEN', // pragma: allowlist secret
+    });
+  });
+
   it('writes Postgres query history config with minExecutions and ignores window/redaction output', async () => {
     const io = makeIo();
     const result = await runKtxSetupDatabasesStep(
@@ -3235,6 +3413,7 @@ describe('setup databases step', () => {
       textValues: ['/tmp/service-account.json', 'US'],
     });
     vi.mocked(prompts.select).mockImplementation(async ({ message, options }) => {
+      if (message === 'How should ktx sign in to BigQuery?') return 'key';
       if (message.startsWith('Enable query-history ingest')) return 'yes';
       if (message.includes('How much database context should ktx build?')) return 'fast';
       if (message.startsWith('Connection setup failed for analytics')) {

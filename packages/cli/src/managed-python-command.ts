@@ -1,6 +1,6 @@
 import { createPythonSemanticLayerComputePort, type KtxSemanticLayerComputePort } from './context/daemon/semantic-layer-compute.js';
 import type { KtxCliIo } from './cli-runtime.js';
-import { createClackPromptAdapter, createCliSpinner, type KtxCliSpinner } from './clack.js';
+import { createClackPromptAdapter, createStaticCliSpinner, type KtxCliSpinner } from './clack.js';
 import {
   installManagedPythonRuntime,
   readManagedPythonRuntimeStatus,
@@ -105,7 +105,9 @@ export async function ensureManagedPythonCommandRuntime(
     }
   }
 
-  const progress = (options.spinner ?? (() => createCliSpinner(options.io)))();
+  // Static, stderr-only spinner on purpose: the animated clack spinner leaves the
+  // tty in raw mode, so Ctrl-C would stop generating SIGINT for the rest of the run.
+  const progress = (options.spinner ?? (() => createStaticCliSpinner(options.io)))();
   progress.start(`Installing ktx Python runtime (${feature}) with uv...`);
   try {
     const installed = await installRuntime({

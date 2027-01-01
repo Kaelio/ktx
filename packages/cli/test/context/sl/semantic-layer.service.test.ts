@@ -11,6 +11,7 @@ import {
   ConflictingExcludeAndOverrideError,
   enrichColumnsFromManifest,
   findDanglingSegmentRefs,
+  manifestIdentifierQuoterForConnectionType,
   projectManifestEntry,
   SemanticLayerService,
   toResolvedWire,
@@ -565,7 +566,15 @@ describe('toResolvedWire', () => {
       inherits_columns_from: 'orders',
       grain: ['id'],
       columns: [{ name: 'id', type: 'string' }],
-      joins: [{ to: 'customers', on: 'orders.customer_id = customers.id', relationship: 'many_to_one', source: 'formal' }],
+      joins: [
+        {
+          to: 'customers',
+          on: 'orders.customer_id = customers.id',
+          relationship: 'many_to_one',
+          source: 'formal',
+          unmatched_row_share: 0.15,
+        },
+      ],
       measures: [],
       usage: {
         narrative: 'Frequently queried orders.',
@@ -588,20 +597,53 @@ describe('toResolvedWire', () => {
 });
 
 describe('projectManifestEntry', () => {
-  it('projects manifest usage onto the semantic-layer source', () => {
-    const source = projectManifestEntry('orders', {
-      table: 'public.orders',
-      usage: {
-        narrative: 'Orders are frequently filtered by status.',
-        frequencyTier: 'high',
-        commonFilters: ['status'],
-        commonJoins: [{ table: 'public.customers', on: ['customer_id'] }],
+  it('shows the unmatched row share of a join', () => {
+    const source = projectManifestEntry(
+      'orders',
+      {
+        table: 'public.orders',
+        columns: [{ name: 'customer_id', type: 'number' }],
+        joins: [
+          {
+            to: 'customers',
+            on: 'orders.customer_id = customers.id',
+            relationship: 'many_to_one',
+            source: 'formal',
+            unmatched_row_share: 0,
+          },
+        ],
       },
-      columns: [
-        { name: 'id', type: 'string', pk: true },
-        { name: 'status', type: 'string' },
-      ],
-    });
+      null,
+    );
+
+    expect(source.joins).toEqual([
+      {
+        to: 'customers',
+        on: 'orders.customer_id = customers.id',
+        relationship: 'many_to_one',
+        unmatched_row_share: 0,
+      },
+    ]);
+  });
+
+  it('projects manifest usage onto the semantic-layer source', () => {
+    const source = projectManifestEntry(
+      'orders',
+      {
+        table: 'public.orders',
+        usage: {
+          narrative: 'Orders are frequently filtered by status.',
+          frequencyTier: 'high',
+          commonFilters: ['status'],
+          commonJoins: [{ table: 'public.customers', on: ['customer_id'] }],
+        },
+        columns: [
+          { name: 'id', type: 'string', pk: true },
+          { name: 'status', type: 'string' },
+        ],
+      },
+      null,
+    );
 
     expect(source.usage).toEqual({
       narrative: 'Orders are frequently filtered by status.',
@@ -609,6 +651,152 @@ describe('projectManifestEntry', () => {
       commonFilters: ['status'],
       commonJoins: [{ table: 'public.customers', on: ['customer_id'] }],
     });
+  });
+
+  // Regression for #337: physical column names may contain '.' (quoted
+  // warehouse identifiers, MongoDB fields). Projection must emit
+  // contract-valid output names or the source hard-fails on every query.
+  it('aliases dotted physical columns and threads the quoted physical reference through expr', () => {
+    const quoteIdentifier = manifestIdentifierQuoterForConnectionType('SNOWFLAKE');
+    if (!quoteIdentifier) {
+      throw new Error('Expected a quoter for SNOWFLAKE');
+    }
+    const source = projectManifestEntry(
+      'sales',
+      {
+        table: 'analytics.sales',
+        columns: [
+          { name: 'ID', type: 'string', pk: true },
+          { name: '注文.金額', type: 'number' },
+          { name: 'net.amount', type: 'number' },
+        ],
+      },
+      quoteIdentifier,
+    );
+
+    expect(source.columns.map((c) => c.name)).toEqual(['ID', '注文_金額', 'net_amount']);
+    expect(source.columns[1]?.expr).toBe('"注文.金額"');
+    expect(source.columns[2]?.expr).toBe('"net.amount"');
+    expect(source.columns[0]?.expr).toBeUndefined();
+    expect(source.grain).toEqual(['ID']);
+    // The projected source must satisfy the very contract that #337 tripped.
+    expect(() => toResolvedWire(source)).not.toThrow();
+  });
+
+  it('quotes the physical reference with the connection dialect identifier character', () => {
+    const mysqlQuoter = manifestIdentifierQuoterForConnectionType('MYSQL');
+    expect(mysqlQuoter?.quote('net.amount')).toBe('`net.amount`');
+    const postgresQuoter = manifestIdentifierQuoterForConnectionType('POSTGRESQL');
+    expect(postgresQuoter?.quote('net.amount')).toBe('"net.amount"');
+    // Driver-form input (local project config) resolves the same quoter.
+    expect(manifestIdentifierQuoterForConnectionType('postgres')?.quote('net.amount')).toBe('"net.amount"');
+    // BigQuery has no dotted column names; the dots are STRUCT field access.
+    const bigQueryQuoter = manifestIdentifierQuoterForConnectionType('BIGQUERY');
+    expect(bigQueryQuoter?.quote('address.city')).toBe('`address`.`city`');
+    expect(bigQueryQuoter?.quote('hits.page.path')).toBe('`hits`.`page`.`path`');
+    // Non-SQL connections have no dialect to quote for.
+    expect(manifestIdentifierQuoterForConnectionType('mongodb')).toBeNull();
+    expect(manifestIdentifierQuoterForConnectionType(undefined)).toBeNull();
+  });
+
+  it('keeps aliases deterministic and collision-free, and aliases dotted grain columns', () => {
+    const source = projectManifestEntry(
+      'events',
+      {
+        table: 'main.events',
+        columns: [
+          { name: 'A_B', type: 'string' },
+          { name: 'a.b', type: 'string', pk: true },
+        ],
+      },
+      manifestIdentifierQuoterForConnectionType('POSTGRESQL'),
+    );
+
+    expect(source.columns.map((c) => c.name)).toEqual(['A_B', 'a_b_2']);
+    expect(source.grain).toEqual(['a_b_2']);
+    expect(() => toResolvedWire(source)).not.toThrow();
+  });
+
+  it.each([
+    {
+      connectionType: 'POSTGRESQL',
+      table: 'Shop.orders',
+      expectedTable: '"Shop"."orders"',
+      expectedExprs: ['"Id"', undefined, '"NOTE"'],
+    },
+    {
+      connectionType: 'SNOWFLAKE',
+      table: 'DB.Shop.orders',
+      expectedTable: '"DB"."Shop"."orders"',
+      expectedExprs: ['"Id"', '"total"', undefined],
+    },
+    {
+      connectionType: 'MYSQL',
+      table: 'Shop.orders',
+      expectedTable: 'Shop.orders',
+      expectedExprs: [undefined, undefined, undefined],
+    },
+  ])(
+    'quotes scanned names that $connectionType would change without quotes',
+    ({ connectionType, table, expectedTable, expectedExprs }) => {
+      const source = projectManifestEntry(
+        'orders',
+        { table, columns: ['Id', 'total', 'NOTE'].map((name) => ({ name, type: 'string' })) },
+        manifestIdentifierQuoterForConnectionType(connectionType),
+      );
+
+      expect(source.table).toBe(expectedTable);
+      expect(source.columns.map((column) => column.name)).toEqual(['Id', 'total', 'NOTE']);
+      expect(source.columns.map((column) => column.expr)).toEqual(expectedExprs);
+    },
+  );
+
+  it('quotes a dotted table name as one name, and keeps a table that already has quotes', () => {
+    const quoter = manifestIdentifierQuoterForConnectionType('POSTGRESQL');
+    const tableOf = (name: string, table: string) => projectManifestEntry(name, { table, columns: [] }, quoter).table;
+
+    expect(tableOf('Orders.2024', 'shop.Orders.2024')).toBe('"shop"."Orders.2024"');
+    expect(tableOf('Orders', 'shop."Orders"')).toBe('shop."Orders"');
+    expect(tableOf('orders', 'shop.orders')).toBe('shop.orders');
+  });
+
+  it('leaves out joins on a dotted column of either table', () => {
+    const joins = [
+      { to: 'accounts', on: 'orders.account_id = accounts.id' },
+      { to: 'accounts', on: 'orders.account.id = accounts.id' },
+      { to: 'accounts', on: 'orders.region = accounts.region AND orders.account_id = accounts.legacy.id' },
+      { to: 'eu.accounts', on: 'orders.account_id = eu.accounts.id' },
+      { to: 'orders', on: 'orders.parent.id = orders.id' },
+    ].map((join) => ({ ...join, relationship: 'many_to_one' as const, source: 'inferred' as const }));
+
+    const source = projectManifestEntry(
+      'orders',
+      { table: 'main.orders', columns: [{ name: 'account_id', type: 'string' }], joins },
+      manifestIdentifierQuoterForConnectionType('POSTGRESQL'),
+    );
+
+    expect(source.joins.map((join) => join.on)).toEqual([
+      'orders.account_id = accounts.id',
+      'orders.account_id = eu.accounts.id',
+    ]);
+  });
+
+  it('aliases dotted columns without expr for non-SQL connections', () => {
+    const source = projectManifestEntry(
+      'people',
+      {
+        table: 'crm.people',
+        columns: [
+          { name: '_id', type: 'string', pk: true },
+          { name: 'address.city', type: 'string' },
+        ],
+      },
+      manifestIdentifierQuoterForConnectionType('mongodb'),
+    );
+
+    expect(source.columns.map((c) => c.name)).toEqual(['_id', 'address_city']);
+    expect(source.columns[1]?.expr).toBeUndefined();
+    expect(() => toResolvedWire(source)).not.toThrow();
   });
 });
 
@@ -654,6 +842,11 @@ describe('findManifestEntryByTableRef', () => {
 
   it('matches case-insensitively on table path', async () => {
     const entry = await service.findManifestEntryByTableRef('conn-1', 'analytics.marts.consignments');
+    expect(entry?.name).toBe('CONSIGNMENTS');
+  });
+
+  it('matches a table path written with quotes', async () => {
+    const entry = await service.findManifestEntryByTableRef('conn-1', '"ANALYTICS"."MARTS"."CONSIGNMENTS"');
     expect(entry?.name).toBe('CONSIGNMENTS');
   });
 
@@ -897,11 +1090,35 @@ describe('loadAllSources — standalone enrichment via inherits_columns_from', (
       });
     });
 
-    const { loadErrors } = await service.loadAllSources('conn-1');
+    const { loadErrors, unloadedSources } = await service.loadAllSources('conn-1');
 
+    expect(unloadedSources).toEqual(['orders']);
     expect(loadErrors.join('\n')).toContain(overlayPath);
     expect(loadErrors.join('\n')).toContain("column 'id' in columns already exists on manifest source 'orders'");
     expect(loadErrors.join('\n')).not.toContain('column_overrides');
+  });
+
+  it('names the sources whose file did not load, and null where the name is lost', async () => {
+    const contents: Record<string, string | Error> = {
+      'semantic-layer/conn-1/_schema/public.yaml': 'tables: [',
+      'semantic-layer/conn-1/customers.yaml': 'name: customers\ntable: customers\ngrain: [id]\ncolumns: [{ name: id, type: number }]\n',
+      'semantic-layer/conn-1/payments.yaml': new Error('permission denied'),
+      'semantic-layer/conn-1/renamed.yaml': 'name: ORDERS\nmeasures: [\n',
+    };
+    configService.listFiles.mockResolvedValue({ files: Object.keys(contents) });
+    configService.readFile.mockImplementation(async (path: string) => {
+      const content = contents[path];
+      if (content instanceof Error) {
+        throw content;
+      }
+      return { content };
+    });
+
+    const { sources, loadErrors, unloadedSources } = await service.loadAllSources('conn-1');
+
+    expect(sources.map((source) => source.name)).toEqual(['customers']);
+    expect(loadErrors).toHaveLength(3);
+    expect(unloadedSources).toEqual([null, null, 'ORDERS']);
   });
 
   it('reports and logs directory listing failures instead of treating them as empty sources', async () => {
@@ -909,15 +1126,74 @@ describe('loadAllSources — standalone enrichment via inherits_columns_from', (
     configService.listFiles.mockRejectedValue(new Error('permission denied'));
     service = new SemanticLayerService(configService as never, connectionCatalog(), pythonPort, logger as never);
 
-    const { sources, loadErrors } = await service.loadAllSources('conn-1');
+    const { sources, loadErrors, unloadedSources } = await service.loadAllSources('conn-1');
 
     expect(sources).toEqual([]);
+    expect(unloadedSources).toEqual([null]);
     expect(loadErrors).toEqual([
       'Failed to list semantic-layer files under semantic-layer/conn-1: permission denied',
     ]);
     expect(logger.warn).toHaveBeenCalledWith(
       'Failed to list semantic-layer files under semantic-layer/conn-1: permission denied',
     );
+  });
+});
+
+describe('a manifest table without columns', () => {
+  const schemaPath = 'semantic-layer/conn-1/_schema/public.yaml';
+  const orders = { name: 'orders', table: 'public.orders', grain: ['id'], columns: [{ name: 'id', type: 'number' }] };
+  let catalog: ReturnType<typeof connectionCatalog>;
+  let service: SemanticLayerService;
+
+  beforeEach(() => {
+    pythonPort.validateSources.mockReset().mockResolvedValue({ data: { errors: [], warnings: [] } });
+    pythonPort.query.mockReset().mockResolvedValue({ data: { sql: 'select 1' } });
+    catalog = connectionCatalog('POSTGRESQL');
+    catalog.executeQuery.mockResolvedValue({ headers: [], rows: [] });
+    const configService = {
+      listFiles: vi.fn().mockResolvedValue({ files: [schemaPath] }),
+      readFile: vi.fn().mockResolvedValue({
+        content: [
+          'tables:',
+          '  orders:',
+          '    table: public.orders',
+          '    columns:',
+          '      - { name: id, type: number }',
+          '  empty_table:',
+          '    table: public.empty_table',
+          '    columns: []',
+        ].join('\n'),
+      }),
+    };
+    service = new SemanticLayerService(configService as never, catalog, pythonPort);
+  });
+
+  it('is loaded next to the other tables without a load error', async () => {
+    const { sources, loadErrors } = await service.loadAllSources('conn-1');
+
+    expect(loadErrors).toEqual([]);
+    expect(sources.map((source) => source.name)).toEqual(['orders', 'empty_table']);
+  });
+
+  it('is not sent to the planner', async () => {
+    await expect(service.validateSourcesForConnection('conn-1')).resolves.toEqual({ errors: [], warnings: [] });
+    await service.executeQuery('conn-1', { measures: ['count(orders.id)'], dimensions: [] });
+
+    const sentSources = [expect.objectContaining(orders)];
+    expect(pythonPort.validateSources).toHaveBeenCalledWith(expect.objectContaining({ sources: sentSources }));
+    expect(pythonPort.query).toHaveBeenCalledWith(expect.objectContaining({ sources: sentSources }));
+  });
+
+  it('does not block another proposed source, but an overlay on it is rejected', async () => {
+    const proposed = { grain: ['id'], columns: [{ name: 'id', type: 'number' }], joins: [], measures: [] };
+    const other = await service.validateWithProposedSource('conn-1', { ...proposed, name: 'paid', table: 'public.orders' });
+    const overlay = await service.validateWithProposedSource('conn-1', {
+      name: 'empty_table',
+      measures: [{ name: 'row_count', expr: 'count(*)' }],
+    } as never);
+
+    expect(other.errors).toEqual([]);
+    expect(overlay.errors.join('\n')).toContain("resolved source 'empty_table' violates the TS/Python contract");
   });
 });
 
@@ -1156,6 +1432,168 @@ describe('validateWithProposedSource', () => {
     });
 
     expect(result.errors).toEqual([]);
+  });
+
+  it('accepts mixed-case physical columns without an expr', async () => {
+    const schemaPath = 'semantic-layer/conn-1/_schema/shop.yaml';
+    configService.listFiles.mockImplementation((dir: string) =>
+      Promise.resolve({ files: 'semantic-layer/conn-1/_schema'.startsWith(dir) ? [schemaPath] : [] }),
+    );
+    configService.readFile.mockResolvedValue({
+      content: [
+        'tables:',
+        '  Orders:',
+        '    table: Shop.Orders',
+        '    columns:',
+        '      - { name: Id, type: number, pk: true }',
+        '      - { name: Amount, type: number }',
+      ].join('\n'),
+    });
+    pythonPort.validateSources.mockResolvedValue({ data: { errors: [], warnings: [] } });
+
+    const result = await service.validateWithProposedSource('conn-1', {
+      name: 'orders_checked',
+      table: '"Shop"."Orders"',
+      grain: ['Id'],
+      columns: [
+        { name: 'Id', type: 'number' },
+        { name: 'doubled', type: 'number', expr: '"Amount" * 2' },
+      ],
+      joins: [],
+      measures: [],
+    });
+
+    expect(result.errors).toEqual([]);
+  });
+
+  describe.each([
+    { connectionType: 'POSTGRESQL', expr: '"net.amount"', alsoRead: [], notRead: ['net.amount'] },
+    {
+      connectionType: 'BIGQUERY',
+      expr: '`net`.`amount`',
+      alsoRead: ['net.amount', 'net.`amount`'],
+      notRead: ['`net.amount`'],
+    },
+    {
+      connectionType: 'CLICKHOUSE',
+      expr: '`net.amount`',
+      alsoRead: ['net.amount', '"net.amount"', '`net`.`amount`'],
+      notRead: [],
+    },
+  ])('with a dotted physical column on $connectionType', ({ connectionType, expr, alsoRead, notRead }) => {
+    const quoted = (first: string, second: string) => expr.replace('net', first).replace('amount', second);
+    const sale = (columns: SemanticLayerSource['columns'], measures: SemanticLayerSource['measures'] = []) => ({
+      name: 'sales_checked',
+      table: 'main.sales',
+      grain: ['id'],
+      columns: [{ name: 'id', type: 'number' }, ...columns],
+      joins: [],
+      measures,
+    });
+
+    beforeEach(() => {
+      service = new SemanticLayerService(configService as never, connectionCatalog(connectionType), pythonPort);
+      const schemaPath = 'semantic-layer/conn-1/_schema/main.yaml';
+      configService.listFiles.mockImplementation((dir: string) =>
+        Promise.resolve({ files: 'semantic-layer/conn-1/_schema'.startsWith(dir) ? [schemaPath] : [] }),
+      );
+      configService.readFile.mockResolvedValue({
+        content: [
+          'tables:',
+          '  sales:',
+          '    table: main.sales',
+          '    columns:',
+          '      - { name: id, type: number, pk: true }',
+          '      - { name: net.amount, type: number }',
+          '      - { name: 金额.元, type: number }',
+          '      - { name: "rate.[%]", type: number }',
+        ].join('\n'),
+      });
+      pythonPort.validateSources.mockResolvedValue({ data: { errors: [], warnings: [] } });
+    });
+
+    it('accepts the manifest source and expressions on the physical column', async () => {
+      const result = await service.validateWithProposedSource(
+        'conn-1',
+        sale(
+          [
+            { name: 'net_amount', type: 'number', expr },
+            { name: 'doubled', type: 'number', expr: `${expr} * 2` },
+            { name: '金额_元', type: 'number', expr: quoted('金额', '元') },
+            { name: 'share', type: 'number', expr: quoted('rate', '[%]') },
+          ],
+          [{ name: 'total', expr: 'sum(net_amount) + sum(金额_元)', filter: `sales_checked.${expr} > 0` }],
+        ),
+      );
+
+      expect(result.errors).toEqual([]);
+    });
+
+    it('accepts only the spellings that the warehouse reads as the column', async () => {
+      const errorsFor = async (spelling: string) => {
+        const halved = { name: 'halved', type: 'number', expr: `${spelling} / 2` };
+        return (await service.validateWithProposedSource('conn-1', sale([halved]))).errors;
+      };
+
+      for (const spelling of [`${expr}[1]`, ...alsoRead]) {
+        expect(await errorsFor(spelling), spelling).toEqual([]);
+      }
+      for (const spelling of notRead) {
+        expect(await errorsFor(spelling), spelling).toEqual([
+          'sales_checked: computed column "halved" references unknown column(s): amount',
+        ]);
+      }
+    });
+
+    it('lets measures and segments use the physical column only when the source declares it', async () => {
+      const errorsFor = async (columns: SemanticLayerSource['columns']) => {
+        const source = sale(columns, [{ name: 'total', expr: `sum(${expr})` }]);
+        const segments = [{ name: 'paid', expr: `${expr} > 0` }];
+        return (await service.validateWithProposedSource('conn-1', { ...source, segments })).errors;
+      };
+
+      expect(await errorsFor([{ name: 'net_amount', type: 'number', expr }])).toEqual([]);
+      expect(await errorsFor([])).toEqual([
+        'sales_checked: segment "paid" references unknown column(s): amount',
+        'sales_checked: measure "total" references unknown column(s): amount',
+      ]);
+    });
+
+    it('rejects a longer path that starts with the physical column', async () => {
+      const result = await service.validateWithProposedSource(
+        'conn-1',
+        sale(
+          [
+            { name: 'net_amount', type: 'number', expr },
+            { name: 'tax', type: 'number', expr: 'id * 2' },
+          ],
+          [{ name: 'taxes', expr: 'sum(net.amount.tax)' }],
+        ),
+      );
+
+      expect(result.errors).toEqual(['sales_checked: measure "taxes" references unknown column(s): amount']);
+    });
+
+    it('rejects an expression on the alias when the source does not declare it', async () => {
+      const result = await service.validateWithProposedSource(
+        'conn-1',
+        sale([{ name: 'doubled', type: 'number', expr: 'net_amount * 2' }]),
+      );
+
+      expect(result.errors).toEqual([
+        'sales_checked: computed column "doubled" references unknown column(s): net_amount',
+      ]);
+    });
+
+    it('rejects the alias of the physical column without its expression', async () => {
+      const result = await service.validateWithProposedSource('conn-1', sale([{ name: 'net_amount', type: 'number' }]));
+
+      expect(result.errors).toEqual([
+        'sales_checked: table "main.sales" matched manifest sales, but declared column(s) absent from physical table: ' +
+          `net_amount. Available columns: id, net_amount (expr: ${expr}), 金额_元 (expr: ${quoted('金额', '元')}), ` +
+          `rate_[%] (expr: ${quoted('rate', '[%]')})`,
+      ]);
+    });
   });
 
   it('allows SQL syntax tokens and cast types in physical expression validation', async () => {

@@ -61,18 +61,18 @@ const toolDescriptions = {
   connection_list:
     'List configured read-only data connections available to this ktx project. Use this before connection-scoped tools when the project may have multiple warehouses. A "_ktx_federated" entry (when present) queries all its member databases together; use its id for cross-database joins.',
   discover_data:
-    'Search across ktx wiki pages, semantic-layer sources, measures, dimensions, raw tables, and columns. Example: discover_data({ query: "monthly orders by customer", connectionId: "warehouse", kinds: ["sl_source", "table"] }).',
+    'Start here for any question about the data: one search across ktx wiki pages, semantic-layer sources, measures, dimensions, raw tables, and columns. Example: discover_data({ query: "monthly orders by customer", connectionId: "warehouse", kinds: ["sl_source", "table"] }).',
   wiki_search:
-    'Search ktx wiki pages for reusable business context. Pass connectionId to scope results to one warehouse (unscoped pages plus pages tagged with that connection) when a concept name collides across databases. Example: wiki_search({ query: "revenue recognition", connectionId: "warehouse", limit: 5 }).',
+    'Search only the wiki pages of a ktx project for reusable business context. Many projects have few or no wiki pages; tables, columns, and semantic-layer sources are found with discover_data, which also covers the wiki. Pass connectionId to scope results to one warehouse (unscoped pages plus pages tagged with that connection) when a concept name collides across databases. Example: wiki_search({ query: "revenue recognition", connectionId: "warehouse", limit: 5 }).',
   wiki_read: 'Read a ktx wiki page by key returned from wiki_search. Example: wiki_read({ key: "global/revenue" }).',
   entity_details:
-    'Read table and column metadata from the latest live-database scan snapshot. Example: entity_details({ connectionId: "warehouse", entities: [{ table: { catalog: null, db: "public", name: "orders" }, columns: ["id"] }] }).',
+    'Read table and column metadata from the latest live-database scan snapshot: types, keys, the database\'s own comment, and the ktx description. Example: entity_details({ connectionId: "warehouse", entities: [{ table: { catalog: null, db: "public", name: "orders" }, columns: ["id"] }] }).',
   dictionary_search:
-    'Search profile-sampled warehouse values to locate likely source columns for business values. Example: dictionary_search({ values: ["Acme Corp"], connectionId: "warehouse" }).',
+    'Search warehouse column values to find which columns hold a business value. Covers text columns with up to 200 distinct values as of the last scan; ID, date, contact, and free-text columns are left out. When fullyListedColumns equals profiledColumns, a miss means that none of the covered columns holds the value. Example: dictionary_search({ values: ["Acme Corp"], connectionId: "warehouse" }).',
   sl_read_source:
-    'Read a semantic-layer YAML source by connection id and source name. Example: sl_read_source({ connectionId: "warehouse", sourceName: "orders" }).',
+    'Read a semantic-layer YAML source by connection id and source name. On a join, unmatched_row_share is the share of this source\'s rows that match no row in `to` as of the last scan: an inner join drops them. Example: sl_read_source({ connectionId: "warehouse", sourceName: "orders" }).',
   sl_query:
-    'Execute a semantic-layer query and return headers, rows, and total row count, plus correctness notes (e.g. compile-only or fan-out) when relevant. The generated SQL and full query plan are omitted by default; request them with include: ["sql"] and/or include: ["plan"]. Example: sl_query({ connectionId: "warehouse", measures: ["orders.order_count"], dimensions: [{ field: "orders.created_at", granularity: "month" }], include: ["sql"] }).',
+    'Execute a semantic-layer query and return headers, rows, and total row count, plus notes on how the totals were computed when relevant. Take the names of measures and columns from sl_read_source. The generated SQL and full query plan are omitted by default; request them with include: ["sql"] and/or include: ["plan"]. Example: sl_query({ connectionId: "warehouse", measures: ["your_source.your_measure"], dimensions: [{ field: "your_source.your_time_column", granularity: "month" }], include: ["sql"] }).',
   sql_execution:
     'Execute one parser-validated read-only SQL query against a configured ktx connection. Example: sql_execution({ connectionId: "warehouse", sql: "select count(*) from public.orders", maxRows: 100 }).',
   sql_dialect_notes:
@@ -82,6 +82,9 @@ const toolDescriptions = {
   memory_ingest_status:
     'Read the current or final status for a memory ingest run. Example: memory_ingest_status({ runId: "memory-run-1" }).',
 } satisfies Record<string, string>;
+
+const EMPTY_WIKI_SEARCH_HINT =
+  'No wiki page matched. This says nothing about the rest of the project context: call discover_data with the same query to search table and column descriptions and semantic-layer sources.';
 
 const connectionListSchema = z.object({});
 
@@ -105,15 +108,15 @@ const slReadSourceSchema = z.object({
 });
 
 const slQueryMeasureSchema = z.union([
-  z.string().describe('Semantic-layer measure key, e.g. "orders.order_count".'),
+  z.string().describe('Semantic-layer measure key, as "your_source.your_measure".'),
   z.object({
-    expr: z.string().min(1).describe('Ad hoc aggregate expression, e.g. "sum(orders.amount)".'),
+    expr: z.string().min(1).describe('Ad hoc aggregate expression, e.g. "sum(your_source.your_column)".'),
     name: z.string().min(1).describe('Alias for the ad hoc measure, e.g. "gross_revenue".'),
   }),
 ]);
 
 const slQueryDimensionSchema = z.object({
-    field: z.string().min(1).describe('Dimension to group by, e.g. "orders.created_at" or "orders.status".'),
+    field: z.string().min(1).describe('Dimension to group by, as "your_source.your_column".'),
     granularity: z
       .string()
       .min(1)
@@ -126,7 +129,7 @@ const slQueryOrderBySchema = z.object({
       .string()
       .min(1)
       .describe(
-        'Field/measure/dimension id to order by, e.g. "orders.created_at", a dimension key like "mart_nrr_quarterly.quarter_label", or a measure alias.',
+        'Field/measure/dimension id to order by, as "your_source.your_column", "your_source.your_measure", or a measure alias.',
       ),
     direction: z.enum(['asc', 'desc']).default('asc').describe('Sort direction for this field.'),
   });
@@ -141,7 +144,7 @@ const slQuerySchema = z.object({
     .default([])
     .describe('Dimensions to group by. Use {field, granularity?} entries.'),
   filters: z
-    .array(z.string().describe('Semantic-layer filter expression, e.g. "orders.status = paid".'))
+    .array(z.string().describe('Semantic-layer filter expression, e.g. "your_source.your_column = \'paid\'". Quote text and date values.'))
     .default([])
     .describe('Semantic-layer filter expressions to apply.'),
   segments: z
@@ -202,7 +205,9 @@ const discoverDataSchema = z.object({
   query: z.string().min(1).describe('Natural-language discovery query, e.g. "monthly orders by customer".'),
   connectionId: connectionIdSchema
     .optional()
-    .describe('Optional connection id. Pass it when user intent pins a specific warehouse.'),
+    .describe(
+      'Optional connection id. Pass it when user intent pins a specific warehouse. Wiki pages tagged only with other connections are left out.',
+    ),
   kinds: z.array(discoverDataKindSchema.describe('Reference kind to include.')).optional().describe('Optional kind filter.'),
   limit: z.number().int().min(1).max(50).default(10).optional().describe('Maximum refs to return.'),
 });
@@ -273,6 +278,7 @@ const wikiSearchOutputSchema = z.object({
     }),
   ),
   totalFound: z.number(),
+  hint: z.string().optional(),
 });
 
 const wikiReadOutputSchema = z.object({
@@ -318,6 +324,7 @@ const entityDetailsColumnOutputSchema = z.object({
   nullable: z.boolean(),
   primaryKey: z.boolean(),
   comment: z.string().nullable(),
+  description: z.string().nullable(),
 });
 
 const entityDetailsForeignKeyOutputSchema = z.object({
@@ -339,6 +346,7 @@ const entityDetailsOutputSchema = z.object({
         display: z.string(),
         kind: z.enum(['table', 'view', 'external', 'event_stream']),
         comment: z.string().nullable(),
+        description: z.string().nullable(),
         estimatedRows: z.number().nullable(),
         columns: z.array(entityDetailsColumnOutputSchema),
         foreignKeys: z.array(entityDetailsForeignKeyOutputSchema),
@@ -366,9 +374,8 @@ const dictionarySearchOutputSchema = z.object({
     z.object({
       connectionId: z.string(),
       coverage: z.object({
-        sampledRows: z.number().nullable(),
-        valuesPerColumn: z.number().nullable(),
         profiledColumns: z.number(),
+        fullyListedColumns: z.number(),
         syncId: z.string().nullable(),
         profiledAt: z.string().nullable(),
       }),
@@ -387,10 +394,11 @@ const dictionarySearchOutputSchema = z.object({
           cardinality: z.number().nullable(),
         }),
       ),
+      matchCount: z.number(),
       misses: z.array(
         z.object({
           connectionId: z.string(),
-          reason: z.enum(['no_profile_artifact', 'no_candidate_columns', 'value_not_in_sample']),
+          reason: z.enum(['no_profile_artifact', 'no_candidate_columns', 'value_not_found']),
         }),
       ),
     }),
@@ -405,7 +413,7 @@ const discoverDataOutputSchema = z.object({
       score: z.number(),
       summary: z.string().nullable(),
       snippet: z.string().nullable(),
-      matchedOn: z.enum(['name', 'display', 'description', 'comment', 'expr', 'sample_value', 'body']),
+      matchedOn: z.enum(['name', 'display', 'description', 'comment', 'expr', 'body']),
       connectionId: z.string().optional(),
       tableRef: tableRefSchema.optional(),
       columnName: z.string().optional(),
@@ -475,9 +483,8 @@ function slQueryNotes(plan: Record<string, unknown> | undefined): string[] {
     const reason = (execution as Record<string, unknown>).reason;
     notes.push(typeof reason === 'string' ? reason : 'Compiled SQL only; no rows were executed.');
   }
-  if (plan.has_fan_out === true) {
-    const description = typeof plan.fan_out_description === 'string' ? plan.fan_out_description.trim() : '';
-    notes.push(description.length > 0 ? description : 'Fan-out detected: measure totals may be inflated by joins.');
+  if (plan.has_fan_out === true && typeof plan.fan_out_description === 'string') {
+    notes.push(plan.fan_out_description);
   }
   return notes;
 }
@@ -800,15 +807,18 @@ export function registerKtxContextTools(deps: RegisterKtxContextToolsDeps): void
         annotations: toolAnnotations.wiki_search,
       },
       knowledgeSearchSchema,
-      async (input) =>
-        jsonToolResult(
-          await knowledge.search({
-            userId: userContext.userId,
-            query: input.query,
-            limit: input.limit,
-            ...(input.connectionId !== undefined ? { connectionId: input.connectionId } : {}),
-          }),
-        ),
+      async (input) => {
+        const response = await knowledge.search({
+          userId: userContext.userId,
+          query: input.query,
+          limit: input.limit,
+          ...(input.connectionId !== undefined ? { connectionId: input.connectionId } : {}),
+        });
+        return jsonToolResult({
+          ...response,
+          ...(response.results.length === 0 && ports.discover ? { hint: EMPTY_WIKI_SEARCH_HINT } : {}),
+        });
+      },
       toolTelemetry,
     );
 

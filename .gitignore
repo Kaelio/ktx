@@ -34,7 +34,6 @@ htmlcov/
 # Node
 node_modules/
 .next/
-.source/
 .npm/
 .pnpm-store/
 *.tsbuildinfo

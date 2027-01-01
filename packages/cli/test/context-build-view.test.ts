@@ -718,6 +718,23 @@ describe('runContextBuild', () => {
     expect(io.stdout()).toContain('1,234 ★');
   });
 
+  it('shows the notices of a finished target', async () => {
+    const io = makeIo({ isTTY: true, columns: 120 });
+    const project = projectWithConnections({ warehouse: { driver: 'postgres' } });
+    const executeTarget = vi.fn(async () => ({
+      ...successResult('warehouse', 'postgres', 'database-ingest'),
+      notices: ['Better descriptions are available.'],
+    }));
+
+    await runContextBuild(project, { projectDir: '/tmp/project', inputMode: 'disabled' }, io.io, {
+      executeTarget,
+      starPromptEnv: { CI: '1' },
+      starPromptHomeDir,
+    });
+
+    expect(io.stdout()).toContain('- Better descriptions are available.');
+  });
+
   it('refreshes a stale cached count while the interactive build is active', async () => {
     await writeStarCountCache(
       { count: 1234, fetchedAt: '2026-06-06T10:00:00.000Z' },
@@ -1100,15 +1117,18 @@ describe('runContextBuild', () => {
           provider: { backend: 'gateway', gateway: { api_key: 'env:KTX_GATEWAY_API_KEY' } }, // pragma: allowlist secret
           models: { default: 'gpt-test' },
         },
+        ingest: {
+          ...projectWithConnections({ warehouse: { driver: 'postgres' } }).config.ingest,
+          embeddings: {
+            backend: 'openai',
+            model: 'text-embedding-3-small',
+            dimensions: 1536,
+          },
+        },
         scan: {
           ...projectWithConnections({ warehouse: { driver: 'postgres' } }).config.scan,
           enrichment: {
             mode: 'llm',
-            embeddings: {
-              backend: 'openai',
-              model: 'text-embedding-3-small',
-              dimensions: 1536,
-            },
           },
         },
       },

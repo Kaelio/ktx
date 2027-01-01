@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import type { ChildProcess } from 'node:child_process';
+import { ChildProcess } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -110,6 +110,28 @@ describe('KtxSqliteScanConnector', () => {
     }
   });
 
+  it('expands ~/ in a file: path reference to the home directory', () => {
+    const originalHome = process.env.HOME;
+    process.env.HOME = tempDir;
+    writeFileSync(join(tempDir, 'sqlite-path.txt'), dbPath, 'utf-8');
+
+    try {
+      expect(
+        sqliteDatabasePathFromConfig({
+          connectionId: 'warehouse',
+          projectDir: tempDir,
+          connection: { driver: 'sqlite', path: 'file:~/sqlite-path.txt' },
+        }),
+      ).toBe(dbPath);
+    } finally {
+      if (originalHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = originalHome;
+      }
+    }
+  });
+
   it('introspects schema, primary keys, row counts, views, and foreign keys', async () => {
     const connector = new KtxSqliteScanConnector({
       connectionId: 'warehouse',
@@ -154,6 +176,71 @@ describe('KtxSqliteScanConnector', () => {
         toColumn: 'id',
         constraintName: null,
       },
+    ]);
+  });
+
+  it('names multi-column foreign keys and resolves keys declared without parent columns', async () => {
+    const keysDbPath = join(tempDir, 'keys.db');
+    const keysDb = new Database(keysDbPath);
+    keysDb.exec(`
+      CREATE TABLE lines (line_no INTEGER, shipment_id INTEGER, PRIMARY KEY (shipment_id, line_no));
+      CREATE TABLE scans (
+        id INTEGER PRIMARY KEY,
+        s INTEGER,
+        l INTEGER,
+        previous INTEGER REFERENCES scans,
+        missing INTEGER REFERENCES nowhere,
+        FOREIGN KEY (s, l) REFERENCES lines
+      );
+    `);
+    keysDb.close();
+    const connector = new KtxSqliteScanConnector({
+      connectionId: 'warehouse',
+      connection: { driver: 'sqlite', path: keysDbPath },
+    });
+
+    const snapshot = await connector.introspect({ connectionId: 'warehouse', driver: 'sqlite' }, { runId: 'scan-run-1' });
+
+    const foreignKeys = snapshot.tables.find((table) => table.name === 'scans')?.foreignKeys ?? [];
+    const key = (fromColumn: string, toTable: string, toColumn: string, constraintName: string | null) => ({
+      fromColumn,
+      toCatalog: null,
+      toDb: null,
+      toTable,
+      toColumn,
+      constraintName,
+    });
+    expect(foreignKeys).toEqual([
+      key('s', 'lines', 'shipment_id', 'foreign_key_0'),
+      key('l', 'lines', 'line_no', 'foreign_key_0'),
+      key('previous', 'scans', 'id', null),
+    ]);
+  });
+
+  it('reads foreign keys with the names of the referenced table and columns as they were created', async () => {
+    const casingDbPath = join(tempDir, 'casing.db');
+    const casingDb = new Database(casingDbPath);
+    casingDb.exec(`
+      CREATE TABLE Customers (Id INTEGER PRIMARY KEY);
+      CREATE TABLE orders (
+        id INTEGER PRIMARY KEY,
+        Buyer INTEGER,
+        payer INTEGER REFERENCES CUSTOMERS,
+        FOREIGN KEY (buyer) REFERENCES customers(ID)
+      );
+    `);
+    casingDb.close();
+    const connector = new KtxSqliteScanConnector({
+      connectionId: 'warehouse',
+      connection: { driver: 'sqlite', path: casingDbPath },
+    });
+
+    const snapshot = await connector.introspect({ connectionId: 'warehouse', driver: 'sqlite' }, { runId: 'scan-run-1' });
+
+    const foreignKeys = snapshot.tables.find((table) => table.name === 'orders')?.foreignKeys ?? [];
+    expect(foreignKeys.map((key) => [key.fromColumn, key.toTable, key.toColumn])).toEqual([
+      ['Buyer', 'Customers', 'Id'],
+      ['payer', 'Customers', 'Id'],
     ]);
   });
 
@@ -206,6 +293,38 @@ describe('KtxSqliteScanConnector', () => {
     expect(snapshot.tables).toEqual([]);
     expect(snapshot.warnings).toHaveLength(1);
     expect(snapshot.warnings?.[0]?.code).toBe('object_introspection_failed');
+  });
+
+  it('reads generated columns, but not the hidden columns of a virtual table', async () => {
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE lines (
+        price REAL,
+        quantity INTEGER,
+        total REAL GENERATED ALWAYS AS (price * quantity) STORED,
+        is_bulk INTEGER GENERATED ALWAYS AS (quantity > 10) VIRTUAL
+      );
+      CREATE VIRTUAL TABLE notes USING fts5(body);
+    `);
+    db.close();
+    const connector = new KtxSqliteScanConnector({
+      connectionId: 'warehouse',
+      connection: { driver: 'sqlite', path: dbPath },
+    });
+
+    const snapshot = await connector.introspect({ connectionId: 'warehouse', driver: 'sqlite' }, { runId: 'generated' });
+    const columns = (name: string) =>
+      snapshot.tables
+        .find((table) => table.name === name)
+        ?.columns.map((column) => [column.name, column.nativeType, column.dimensionType]);
+
+    expect(columns('lines')).toEqual([
+      ['price', 'REAL', 'number'],
+      ['quantity', 'INTEGER', 'number'],
+      ['total', 'REAL', 'number'],
+      ['is_bulk', 'INTEGER', 'number'],
+    ]);
+    expect(columns('notes')?.map(([name]) => name)).toEqual(['body']);
   });
 
   it('restricts introspection to enabled_tables, accepting both "main.<name>" and bare "<name>"', async () => {
@@ -324,6 +443,62 @@ describe('KtxSqliteScanConnector', () => {
           child.kill('SIGKILL');
         }
       }
+    });
+
+    function startRead(signal?: AbortSignal) {
+      const child = Object.assign(new ChildProcess(), { send: vi.fn(() => true), kill: vi.fn(() => true) });
+      const connector = new KtxSqliteScanConnector({
+        connectionId: 'warehouse',
+        connection: { driver: 'sqlite', path: dbPath },
+        spawnReadQueryChild: () => child,
+      });
+      const result = connector.executeReadOnly(
+        { connectionId: 'warehouse', sql: 'select 6 as n' },
+        { runId: 'ipc-order', signal },
+      );
+      return { child, result };
+    }
+
+    it('accepts a result delivered between normal exit and close', async () => {
+      const { child, result } = startRead();
+      child.emit('exit', 0, null);
+      child.emit('message', { ok: true, headers: ['n'], rows: [{ n: 6 }], totalRows: 1 });
+      child.emit('close', 0, null);
+      await expect(result).resolves.toEqual({ headers: ['n'], rows: [[6]], totalRows: 1, rowCount: 1 });
+      expect(child.send).toHaveBeenCalledTimes(1);
+    });
+
+    it('preserves a SQL error delivered between normal exit and close', async () => {
+      const { child, result } = startRead();
+      child.emit('exit', 0, null);
+      child.emit('message', { ok: false, message: 'no such table: missing' });
+      child.emit('close', 0, null);
+      await expect(result).rejects.toThrow('no such table: missing');
+    });
+
+    it('rejects a normal exit with no message when the channel closes', async () => {
+      const { child, result } = startRead();
+      child.emit('exit', 0, null);
+      child.emit('close', 0, null);
+      await expect(result).rejects.toThrow('exited before returning a result (code 0, signal null)');
+    });
+
+    it('honors cancellation while waiting for the last message', async () => {
+      const controller = new AbortController();
+      const { child, result } = startRead(controller.signal);
+      child.emit('exit', 0, null);
+      controller.abort();
+      child.emit('message', { ok: true, headers: [], rows: [], totalRows: 0 });
+      child.emit('close', 0, null);
+      await expect(result).rejects.toThrow('query exceeded');
+    });
+
+    it('keeps an abnormal exit terminal even if a message follows', async () => {
+      const { child, result } = startRead();
+      child.emit('exit', 1, null);
+      child.emit('message', { ok: true, headers: [], rows: [], totalRows: 0 });
+      child.emit('close', 1, null);
+      await expect(result).rejects.toThrow('exited before returning a result (code 1, signal null)');
     });
 
     it('terminates a pathological query at the deadline, keeps the event loop free, and reaps the child', async () => {

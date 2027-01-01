@@ -130,31 +130,31 @@ class TestSnowflakeBasic:
         assert "total_cost" in sql
 
     def test_include_empty_false(self, sf_engine):
-        result_left = sf_engine.query(
+        result_all = sf_engine.query(
             {
                 "measures": ["sum(orders.amount)"],
                 "dimensions": ["customers.segment"],
                 "include_empty": True,
             }
         )
-        result_inner = sf_engine.query(
+        result_measured = sf_engine.query(
             {
                 "measures": ["sum(orders.amount)"],
                 "dimensions": ["customers.segment"],
                 "include_empty": False,
             }
         )
-        assert_valid_snowflake_sql(result_left.sql)
-        assert_valid_snowflake_sql(result_inner.sql)
-        assert "LEFT JOIN" in result_left.sql.upper()
-        assert "LEFT JOIN" not in result_inner.sql.upper()
+        assert_valid_snowflake_sql(result_all.sql)
+        assert_valid_snowflake_sql(result_measured.sql)
+        assert "all_groups" in result_all.sql
+        assert "all_groups" not in result_measured.sql
 
 
 # ── Time granularity ─────────────────────────────────────────────────
 
 
 class TestSnowflakeTimeGranularity:
-    @pytest.mark.parametrize("granularity", ["day", "week", "month", "quarter", "year"])
+    @pytest.mark.parametrize("granularity", ["day", "month", "quarter", "year"])
     def test_date_trunc_uppercase(self, sf_engine, granularity):
         result = sf_engine.query(
             {
@@ -168,6 +168,18 @@ class TestSnowflakeTimeGranularity:
         assert_valid_snowflake_sql(sql)
         # Snowflake DATE_TRUNC uses uppercase granularity
         assert f"DATE_TRUNC('{granularity.upper()}'" in sql
+
+    def test_week_ignores_week_start(self, sf_engine):
+        result = sf_engine.query(
+            {
+                "measures": ["sum(orders.amount)"],
+                "dimensions": [{"field": "orders.created_at", "granularity": "week"}],
+            }
+        )
+        assert_valid_snowflake_sql(result.sql)
+        # DATE_TRUNC('WEEK', ...) follows the WEEK_START of the account or session
+        assert "DATE_TRUNC('WEEK'" not in result.sql
+        assert "DAYOFWEEKISO(" in result.sql
 
 
 # ── Filters ──────────────────────────────────────────────────────────
@@ -252,7 +264,7 @@ class TestSnowflakeCTE:
         assert "AGE" not in result.sql.upper()
 
     def test_sql_source_with_datediff_in_ctes(self):
-        """DATEDIFF inside inner CTEs must survive CTE promotion."""
+        """DATEDIFF inside inner CTEs must stay as written."""
         sources = {
             "retention": SourceDefinition(
                 name="retention",
@@ -277,8 +289,6 @@ class TestSnowflakeCTE:
         )
         assert_valid_snowflake_sql(result.sql)
         assert "DATEDIFF" in result.sql.upper()
-        # Inner CTE should be promoted with prefix
-        assert "retention__spine" in result.sql
 
 
 # ── Aggregate functions ──────────────────────────────────────────────
@@ -325,7 +335,7 @@ class TestSnowflakeAggregateFunctions:
 
 
 class TestSnowflakeAggregateLocality:
-    def test_chasm_trap_full_join(self, chasm_engine):
+    def test_chasm_trap_merges_facts(self, chasm_engine):
         result = chasm_engine.query(
             {
                 "measures": ["sum(fact_a.val)", "sum(fact_b.val)"],
@@ -334,8 +344,7 @@ class TestSnowflakeAggregateLocality:
         )
         sql = result.sql
         assert_valid_snowflake_sql(sql)
-        assert "FULL JOIN" in sql.upper()
-        assert "COALESCE" in sql.upper()
+        assert "UNION ALL" in sql.upper()
         assert "fact_a_agg" in sql
         assert "fact_b_agg" in sql
 

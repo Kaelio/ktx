@@ -67,7 +67,7 @@
   {
     "name": "wiki_search",
     "title": "Wiki Search",
-    "description": "Search ktx wiki pages for reusable business context. Pass connectionId to scope results to one warehouse (unscoped pages plus pages tagged with that connection) when a concept name collides across databases. Example: wiki_search({ query: \"revenue recognition\", connectionId: \"warehouse\", limit: 5 }).",
+    "description": "Search only the wiki pages of a ktx project for reusable business context. Many projects have few or no wiki pages; tables, columns, and semantic-layer sources are found with discover_data, which also covers the wiki. Pass connectionId to scope results to one warehouse (unscoped pages plus pages tagged with that connection) when a concept name collides across databases. Example: wiki_search({ query: \"revenue recognition\", connectionId: \"warehouse\", limit: 5 }).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -178,6 +178,9 @@
         },
         "totalFound": {
           "type": "number"
+        },
+        "hint": {
+          "type": "string"
         }
       },
       "required": [
@@ -274,7 +277,7 @@
   {
     "name": "sl_read_source",
     "title": "Semantic Layer Read Source",
-    "description": "Read a semantic-layer YAML source by connection id and source name. Example: sl_read_source({ connectionId: \"warehouse\", sourceName: \"orders\" }).",
+    "description": "Read a semantic-layer YAML source by connection id and source name. On a join, unmatched_row_share is the share of this source's rows that match no row in `to` as of the last scan: an inner join drops them. Example: sl_read_source({ connectionId: \"warehouse\", sourceName: \"orders\" }).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -325,7 +328,7 @@
   {
     "name": "sl_query",
     "title": "Semantic Layer Query",
-    "description": "Execute a semantic-layer query and return headers, rows, and total row count, plus correctness notes (e.g. compile-only or fan-out) when relevant. The generated SQL and full query plan are omitted by default; request them with include: [\"sql\"] and/or include: [\"plan\"]. Example: sl_query({ connectionId: \"warehouse\", measures: [\"orders.order_count\"], dimensions: [{ field: \"orders.created_at\", granularity: \"month\" }], include: [\"sql\"] }).",
+    "description": "Execute a semantic-layer query and return headers, rows, and total row count, plus notes on how the totals were computed when relevant. Take the names of measures and columns from sl_read_source. The generated SQL and full query plan are omitted by default; request them with include: [\"sql\"] and/or include: [\"plan\"]. Example: sl_query({ connectionId: \"warehouse\", measures: [\"your_source.your_measure\"], dimensions: [{ field: \"your_source.your_time_column\", granularity: \"month\" }], include: [\"sql\"] }).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -341,7 +344,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "description": "Semantic-layer measure key, e.g. \"orders.order_count\"."
+                "description": "Semantic-layer measure key, as \"your_source.your_measure\"."
               },
               {
                 "type": "object",
@@ -349,7 +352,7 @@
                   "expr": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Ad hoc aggregate expression, e.g. \"sum(orders.amount)\"."
+                    "description": "Ad hoc aggregate expression, e.g. \"sum(your_source.your_column)\"."
                   },
                   "name": {
                     "type": "string",
@@ -376,7 +379,7 @@
               "field": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Dimension to group by, e.g. \"orders.created_at\" or \"orders.status\"."
+                "description": "Dimension to group by, as \"your_source.your_column\"."
               },
               "granularity": {
                 "description": "Time grain for time dimensions: day, week, month, quarter, or year.",
@@ -395,7 +398,7 @@
           "type": "array",
           "items": {
             "type": "string",
-            "description": "Semantic-layer filter expression, e.g. \"orders.status = paid\"."
+            "description": "Semantic-layer filter expression, e.g. \"your_source.your_column = 'paid'\". Quote text and date values."
           }
         },
         "segments": {
@@ -417,7 +420,7 @@
               "field": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Field/measure/dimension id to order by, e.g. \"orders.created_at\", a dimension key like \"mart_nrr_quarterly.quarter_label\", or a measure alias."
+                "description": "Field/measure/dimension id to order by, as \"your_source.your_column\", \"your_source.your_measure\", or a measure alias."
               },
               "direction": {
                 "default": "asc",
@@ -526,7 +529,7 @@
   {
     "name": "entity_details",
     "title": "Entity Details",
-    "description": "Read table and column metadata from the latest live-database scan snapshot. Example: entity_details({ connectionId: \"warehouse\", entities: [{ table: { catalog: null, db: \"public\", name: \"orders\" }, columns: [\"id\"] }] }).",
+    "description": "Read table and column metadata from the latest live-database scan snapshot: types, keys, the database's own comment, and the ktx description. Example: entity_details({ connectionId: \"warehouse\", entities: [{ table: { catalog: null, db: \"public\", name: \"orders\" }, columns: [\"id\"] }] }).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -552,26 +555,18 @@
                     "type": "object",
                     "properties": {
                       "catalog": {
-                        "anyOf": [
-                          {
-                            "type": "string"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ],
-                        "description": "Catalog/project/database. Use null when not applicable."
+                        "description": "Catalog/project/database. Use null when not applicable.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       },
                       "db": {
-                        "anyOf": [
-                          {
-                            "type": "string"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ],
-                        "description": "Schema/database/dataset. Use null when not applicable."
+                        "description": "Schema/database/dataset. Use null when not applicable.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       },
                       "name": {
                         "type": "string",
@@ -632,23 +627,15 @@
                     "type": "object",
                     "properties": {
                       "catalog": {
-                        "anyOf": [
-                          {
-                            "type": "string"
-                          },
-                          {
-                            "type": "null"
-                          }
+                        "type": [
+                          "string",
+                          "null"
                         ]
                       },
                       "db": {
-                        "anyOf": [
-                          {
-                            "type": "string"
-                          },
-                          {
-                            "type": "null"
-                          }
+                        "type": [
+                          "string",
+                          "null"
                         ]
                       },
                       "name": {
@@ -675,23 +662,21 @@
                     ]
                   },
                   "comment": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "description": {
+                    "type": [
+                      "string",
+                      "null"
                     ]
                   },
                   "estimatedRows": {
-                    "anyOf": [
-                      {
-                        "type": "number"
-                      },
-                      {
-                        "type": "null"
-                      }
+                    "type": [
+                      "number",
+                      "null"
                     ]
                   },
                   "columns": {
@@ -724,13 +709,15 @@
                           "type": "boolean"
                         },
                         "comment": {
-                          "anyOf": [
-                            {
-                              "type": "string"
-                            },
-                            {
-                              "type": "null"
-                            }
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "description": {
+                          "type": [
+                            "string",
+                            "null"
                           ]
                         }
                       },
@@ -741,7 +728,8 @@
                         "dimensionType",
                         "nullable",
                         "primaryKey",
-                        "comment"
+                        "comment",
+                        "description"
                       ],
                       "additionalProperties": false
                     }
@@ -755,23 +743,15 @@
                           "type": "string"
                         },
                         "toCatalog": {
-                          "anyOf": [
-                            {
-                              "type": "string"
-                            },
-                            {
-                              "type": "null"
-                            }
+                          "type": [
+                            "string",
+                            "null"
                           ]
                         },
                         "toDb": {
-                          "anyOf": [
-                            {
-                              "type": "string"
-                            },
-                            {
-                              "type": "null"
-                            }
+                          "type": [
+                            "string",
+                            "null"
                           ]
                         },
                         "toTable": {
@@ -781,13 +761,9 @@
                           "type": "string"
                         },
                         "constraintName": {
-                          "anyOf": [
-                            {
-                              "type": "string"
-                            },
-                            {
-                              "type": "null"
-                            }
+                          "type": [
+                            "string",
+                            "null"
                           ]
                         }
                       },
@@ -812,13 +788,9 @@
                         "type": "string"
                       },
                       "scanRunId": {
-                        "anyOf": [
-                          {
-                            "type": "string"
-                          },
-                          {
-                            "type": "null"
-                          }
+                        "type": [
+                          "string",
+                          "null"
                         ]
                       }
                     },
@@ -837,6 +809,7 @@
                   "display",
                   "kind",
                   "comment",
+                  "description",
                   "estimatedRows",
                   "columns",
                   "foreignKeys",
@@ -863,23 +836,15 @@
                         "type": "object",
                         "properties": {
                           "catalog": {
-                            "anyOf": [
-                              {
-                                "type": "string"
-                              },
-                              {
-                                "type": "null"
-                              }
+                            "type": [
+                              "string",
+                              "null"
                             ]
                           },
                           "db": {
-                            "anyOf": [
-                              {
-                                "type": "string"
-                              },
-                              {
-                                "type": "null"
-                              }
+                            "type": [
+                              "string",
+                              "null"
                             ]
                           },
                           "name": {
@@ -905,13 +870,9 @@
                         "type": "string"
                       },
                       "scanRunId": {
-                        "anyOf": [
-                          {
-                            "type": "string"
-                          },
-                          {
-                            "type": "null"
-                          }
+                        "type": [
+                          "string",
+                          "null"
                         ]
                       }
                     },
@@ -948,23 +909,15 @@
                                   "type": "object",
                                   "properties": {
                                     "catalog": {
-                                      "anyOf": [
-                                        {
-                                          "type": "string"
-                                        },
-                                        {
-                                          "type": "null"
-                                        }
+                                      "type": [
+                                        "string",
+                                        "null"
                                       ]
                                     },
                                     "db": {
-                                      "anyOf": [
-                                        {
-                                          "type": "string"
-                                        },
-                                        {
-                                          "type": "null"
-                                        }
+                                      "type": [
+                                        "string",
+                                        "null"
                                       ]
                                     },
                                     "name": {
@@ -1036,7 +989,7 @@
   {
     "name": "dictionary_search",
     "title": "Dictionary Search",
-    "description": "Search profile-sampled warehouse values to locate likely source columns for business values. Example: dictionary_search({ values: [\"Acme Corp\"], connectionId: \"warehouse\" }).",
+    "description": "Search warehouse column values to find which columns hold a business value. Covers text columns with up to 200 distinct values as of the last scan; ID, date, contact, and free-text columns are left out. When fullyListedColumns equals profiledColumns, a miss means that none of the covered columns holds the value. Example: dictionary_search({ values: [\"Acme Corp\"], connectionId: \"warehouse\" }).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1076,54 +1029,28 @@
               "coverage": {
                 "type": "object",
                 "properties": {
-                  "sampledRows": {
-                    "anyOf": [
-                      {
-                        "type": "number"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "valuesPerColumn": {
-                    "anyOf": [
-                      {
-                        "type": "number"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
                   "profiledColumns": {
                     "type": "number"
                   },
+                  "fullyListedColumns": {
+                    "type": "number"
+                  },
                   "syncId": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
+                    "type": [
+                      "string",
+                      "null"
                     ]
                   },
                   "profiledAt": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
+                    "type": [
+                      "string",
+                      "null"
                     ]
                   }
                 },
                 "required": [
-                  "sampledRows",
-                  "valuesPerColumn",
                   "profiledColumns",
+                  "fullyListedColumns",
                   "syncId",
                   "profiledAt"
                 ],
@@ -1172,13 +1099,9 @@
                       "type": "string"
                     },
                     "cardinality": {
-                      "anyOf": [
-                        {
-                          "type": "number"
-                        },
-                        {
-                          "type": "null"
-                        }
+                      "type": [
+                        "number",
+                        "null"
                       ]
                     }
                   },
@@ -1191,6 +1114,9 @@
                   ],
                   "additionalProperties": false
                 }
+              },
+              "matchCount": {
+                "type": "number"
               },
               "misses": {
                 "type": "array",
@@ -1205,7 +1131,7 @@
                       "enum": [
                         "no_profile_artifact",
                         "no_candidate_columns",
-                        "value_not_in_sample"
+                        "value_not_found"
                       ]
                     }
                   },
@@ -1220,6 +1146,7 @@
             "required": [
               "value",
               "matches",
+              "matchCount",
               "misses"
             ],
             "additionalProperties": false
@@ -1245,7 +1172,7 @@
   {
     "name": "discover_data",
     "title": "Discover Data",
-    "description": "Search across ktx wiki pages, semantic-layer sources, measures, dimensions, raw tables, and columns. Example: discover_data({ query: \"monthly orders by customer\", connectionId: \"warehouse\", kinds: [\"sl_source\", \"table\"] }).",
+    "description": "Start here for any question about the data: one search across ktx wiki pages, semantic-layer sources, measures, dimensions, raw tables, and columns. Example: discover_data({ query: \"monthly orders by customer\", connectionId: \"warehouse\", kinds: [\"sl_source\", \"table\"] }).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1255,7 +1182,7 @@
           "description": "Natural-language discovery query, e.g. \"monthly orders by customer\"."
         },
         "connectionId": {
-          "description": "Optional connection id. Pass it when user intent pins a specific warehouse.",
+          "description": "Optional connection id. Pass it when user intent pins a specific warehouse. Wiki pages tagged only with other connections are left out.",
           "type": "string",
           "minLength": 1
         },
@@ -1314,23 +1241,15 @@
                 "type": "number"
               },
               "summary": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "null"
-                  }
+                "type": [
+                  "string",
+                  "null"
                 ]
               },
               "snippet": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "null"
-                  }
+                "type": [
+                  "string",
+                  "null"
                 ]
               },
               "matchedOn": {
@@ -1341,7 +1260,6 @@
                   "description",
                   "comment",
                   "expr",
-                  "sample_value",
                   "body"
                 ]
               },
@@ -1352,23 +1270,15 @@
                 "type": "object",
                 "properties": {
                   "catalog": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
+                    "type": [
+                      "string",
+                      "null"
                     ]
                   },
                   "db": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
+                    "type": [
+                      "string",
+                      "null"
                     ]
                   },
                   "name": {
@@ -1649,23 +1559,15 @@
           "additionalProperties": false
         },
         "error": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
+          "type": [
+            "string",
+            "null"
           ]
         },
         "commitHash": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
+          "type": [
+            "string",
+            "null"
           ]
         },
         "skillsLoaded": {

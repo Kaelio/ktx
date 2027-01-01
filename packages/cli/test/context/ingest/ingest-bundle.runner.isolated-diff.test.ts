@@ -74,7 +74,12 @@ async function loadSourcesFromRoot(root: string, connectionId = 'warehouse') {
   return {
     sources: sources.filter((source): source is NonNullable<typeof source> => source !== null),
     loadErrors: [],
+    unloadedSources: [],
   };
+}
+
+async function listConnectionIdsFromRoot(root: string): Promise<string[]> {
+  return (await readdir(join(root, 'semantic-layer')).catch(() => [])).sort();
 }
 
 // Mirrors the production contract: resolve the standalone/overlay file for a
@@ -192,6 +197,7 @@ function makeDeps(
   };
   const wikiService = makeWikiService(runtime.configDir);
   const semanticLayerService: any = {
+    listConnectionIds: vi.fn(async () => listConnectionIdsFromRoot(runtime.configDir)),
     loadAllSources: vi.fn(async (connectionId: string) => loadSourcesFromRoot(runtime.configDir, connectionId)),
     listFilesForConnection: vi.fn().mockResolvedValue(['mart_account_segments.yaml']),
     readSourceFile: vi.fn((connectionId: string, sourceName: string) =>
@@ -200,6 +206,7 @@ function makeDeps(
   };
   semanticLayerService.forWorktree = vi.fn((workdir: string) => ({
     ...semanticLayerService,
+    listConnectionIds: vi.fn(async () => listConnectionIdsFromRoot(workdir)),
     loadAllSources: vi.fn(async (connectionId: string) => loadSourcesFromRoot(workdir, connectionId)),
     listFilesForConnection: vi.fn().mockResolvedValue(['mart_account_segments.yaml']),
     readSourceFile: vi.fn((connectionId: string, sourceName: string) =>
@@ -1065,6 +1072,87 @@ describe('IngestBundleRunner isolated diff path', () => {
         reason: 'intrinsic final validation failed',
       });
       await expect(readFile(join(runtime.configDir, sourcePath), 'utf-8')).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await rm(runtime.homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps an unchanged source that fails validation and drops an invalid one the ingest wrote', async () => {
+    const runtime = await makeRealGitRuntime();
+    try {
+      const { deps, adapter } = makeDeps(runtime, 'dbt');
+      adapter.chunk.mockResolvedValue({
+        workUnits: [{ unitKey: 'orders', rawFiles: ['models/orders.sql'], peerFileIndex: [], dependencyPaths: [] }],
+      });
+      const sourcesDir = 'semantic-layer/warehouse';
+      const customers = '# edited by hand\nname: customers\nsql: select id from customers\ngrain: [id]\n';
+      await mkdir(join(runtime.configDir, sourcesDir), { recursive: true });
+      await writeFile(join(runtime.configDir, sourcesDir, 'customers.yaml'), customers, 'utf-8');
+      await runtime.git.commitFiles([`${sourcesDir}/customers.yaml`], 'add customers', 'ktx Test', 'system@ktx.local');
+
+      let currentSession: any = null;
+      deps.toolsetFactory.createIngestWuToolset = vi.fn((toolSession: any) => {
+        currentSession = toolSession;
+        return { toRuntimeTools: vi.fn(() => ({})) };
+      });
+      const validations = new Map<string, number>();
+      deps.slValidator.validateSingleSource = vi.fn(async (_deps: any, _connectionId: string, name: string) => {
+        validations.set(name, (validations.get(name) ?? 0) + 1);
+        const fails = name !== 'orders' && validations.get(name)! > 1;
+        return { errors: fails ? [`${name}: dry-run failed`] : [], warnings: [] };
+      }) as never;
+      deps.agentRunner.runLoop = vi.fn(async (params: any) => {
+        if (params.telemetryTags?.operationName !== 'ingest-bundle-wu') {
+          return { stopReason: 'natural' };
+        }
+        const root = rootOfConfig(currentSession.configService, runtime.configDir);
+        const written = {
+          orders: 'name: orders\ntable: orders\ngrain: [id]\njoins: [{to: customers}]\n',
+          refunds: 'name: refunds\nsql: select id from refunds\ngrain: [id]\n',
+        };
+        for (const [name, content] of Object.entries(written)) {
+          await writeFile(join(root, sourcesDir, `${name}.yaml`), content, 'utf-8');
+          addTouchedSlSource(currentSession.touchedSlSources, 'warehouse', name);
+          currentSession.actions.push({
+            target: 'sl',
+            type: 'created',
+            key: name,
+            detail: name,
+            targetConnectionId: 'warehouse',
+            rawPaths: ['models/orders.sql'],
+          });
+        }
+        await currentSession.gitService.commitFiles(
+          Object.keys(written).map((name) => `${sourcesDir}/${name}.yaml`),
+          'wu orders',
+          'ktx Test',
+          'system@ktx.local',
+        );
+        return { stopReason: 'natural' };
+      }) as never;
+
+      const runner = new IngestBundleRunner(deps);
+      await mockStageRawFiles(runner, runtime, [['models/orders.sql', 'orders-hash']], 'dbt');
+
+      const result = await runner.run({
+        jobId: 'job-final-gate-kept-source',
+        connectionId: 'warehouse',
+        sourceKey: 'dbt',
+        trigger: 'upload',
+        bundleRef: { kind: 'upload', uploadId: 'upload' },
+      });
+
+      expect(result.commitSha).toBeTruthy();
+      expect(result.finalGateDroppedSources).toEqual([
+        { connectionId: 'warehouse', sourceName: 'refunds', reason: 'refunds: dry-run failed' },
+      ]);
+      const report = vi.mocked(deps.reports.create).mock.calls.at(-1)?.[0] as any;
+      expect(report.body.finalGateKeptSources).toEqual([
+        { connectionId: 'warehouse', sourceName: 'customers', reason: 'customers: dry-run failed' },
+      ]);
+      const saved = join(runtime.configDir, sourcesDir);
+      await expect(readFile(join(saved, 'customers.yaml'), 'utf-8')).resolves.toBe(customers);
+      await expect(readdir(saved)).resolves.toEqual(['customers.yaml', 'orders.yaml']);
     } finally {
       await rm(runtime.homeDir, { recursive: true, force: true });
     }

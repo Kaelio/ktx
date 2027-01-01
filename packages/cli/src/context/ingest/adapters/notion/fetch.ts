@@ -1,7 +1,7 @@
-import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, join, posix } from 'node:path';
 import { normalizeNotionBlocksToMarkdown, normalizeNotionPageMetadata } from './normalize.js';
-import type { NotionApi, NotionDatabaseContainer } from './notion-client.js';
+import { isNotionObjectNotFound, type NotionApi, type NotionDatabaseContainer } from './notion-client.js';
 import {
   NOTION_API_VERSION,
   NOTION_SOURCE_KEY,
@@ -24,6 +24,8 @@ interface FetchNotionSnapshotParams {
   client: NotionApi;
   config: NotionPullConfig;
   stagedDir: string;
+  /** Holds one directory for each earlier sync of this connection. */
+  previousSnapshotsDir?: string;
   logger?: NotionFetchLogger;
 }
 
@@ -32,6 +34,8 @@ interface CrawlState {
   databaseCount: number;
   dataSourceCount: number;
   capped: boolean;
+  /** Pages that could not be loaded but may still exist. */
+  unloadedTargets: Set<string>;
   logger: NotionFetchLogger;
   skipped: Array<{ externalId: string; reason: string }>;
   warnings: string[];
@@ -287,13 +291,14 @@ function collectLinkedIds(value: unknown, links: NotionLinks): void {
   }
 }
 
+function childPageIds(blocks: NotionBlock[]): string[] {
+  return [...new Set(blocks.filter((block) => block.type === 'child_page').map((block) => block.id))];
+}
+
 function extractLinks(page: Record<string, unknown>, blocks: NotionBlock[]): NotionLinks {
-  const links: NotionLinks = { children: [], reverseLinks: [], mentions: [], databases: [] };
+  const links: NotionLinks = { children: childPageIds(blocks), reverseLinks: [], mentions: [], databases: [] };
   collectLinkedIds(page.properties, links);
   for (const block of blocks) {
-    if (block.type === 'child_page') {
-      addUnique(links.children, block.id);
-    }
     collectLinkedIds(block, links);
   }
   return links;
@@ -344,6 +349,44 @@ async function writeScopedLinks(stagedRoot: string, state: CrawlState): Promise<
   }
 }
 
+async function readPreviousChildPageIds(snapshotsDir: string, pageTarget: string): Promise<string[]> {
+  const ignoreMissing = (error: NodeJS.ErrnoException): null => {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
+      return null;
+    }
+    throw error;
+  };
+  // Sync ids start with the time of the sync.
+  const syncIds = (await readdir(snapshotsDir).catch(ignoreMissing)) ?? [];
+  for (const syncId of syncIds.sort().reverse()) {
+    const blocks = await readFile(join(snapshotsDir, syncId, pageTarget, 'blocks.json'), 'utf-8').catch(ignoreMissing);
+    if (blocks !== null) {
+      return childPageIds(JSON.parse(blocks) as NotionBlock[]);
+    }
+  }
+  return [];
+}
+
+/**
+ * Adds the pages below the unloaded ones. With selected roots a page is only found through its parent, so the
+ * last snapshot that has the parent tells which pages are missing because of it.
+ */
+async function collectUnloadedPaths(params: FetchNotionSnapshotParams, state: CrawlState): Promise<string[]> {
+  const paths = new Set(state.unloadedTargets);
+  if (params.config.crawlMode === 'selected_roots' && params.previousSnapshotsDir) {
+    // Paths added here are visited by the same loop.
+    for (const path of paths) {
+      for (const childPageId of await readPreviousChildPageIds(params.previousSnapshotsDir, path)) {
+        const childPath = posix.join('pages', childPageId);
+        if (!state.materializedPageTargets.has(childPath)) {
+          paths.add(childPath);
+        }
+      }
+    }
+  }
+  return [...paths].sort();
+}
+
 async function materializePage(params: {
   client: NotionApi;
   pageId: string;
@@ -357,7 +400,7 @@ async function materializePage(params: {
   page?: Record<string, unknown> | null;
   skipDataSourceRows?: boolean;
 }): Promise<void> {
-  const dir = params.rowPath ?? join('pages', params.pageId);
+  const dir = params.rowPath ?? posix.join('pages', params.pageId);
   if (params.state.materializedPageTargets.has(dir)) {
     return;
   }
@@ -367,8 +410,9 @@ async function materializePage(params: {
   }
   params.state.materializedPageTargets.add(dir);
 
+  let page = params.page ?? null;
   try {
-    const page = params.page ?? (await params.client.retrievePage(params.pageId));
+    page ??= await params.client.retrievePage(params.pageId);
     if (params.skipDataSourceRows && !params.dataSourceId && parentDataSourceId(page)) {
       return;
     }
@@ -412,6 +456,9 @@ async function materializePage(params: {
       externalId: params.pageId,
       reason: error instanceof Error ? error.message : String(error),
     });
+    if (page || !isNotionObjectNotFound(error)) {
+      params.state.unloadedTargets.add(dir);
+    }
   }
 }
 
@@ -427,8 +474,8 @@ async function materializeDataSource(params: {
   rowStartCursor?: string | null;
 }): Promise<void> {
   const baseDir = params.databaseId
-    ? join('databases', params.databaseId, 'data-sources', params.dataSourceId)
-    : join('data-sources', params.dataSourceId);
+    ? posix.join('databases', params.databaseId, 'data-sources', params.dataSourceId)
+    : posix.join('data-sources', params.dataSourceId);
   await writeJson(join(params.stagedRoot, baseDir, 'metadata.json'), {
     objectType: 'data_source',
     id: params.dataSourceId,
@@ -462,7 +509,7 @@ async function materializeDataSource(params: {
         config: params.config,
         databaseId: params.databaseId ?? null,
         dataSourceId: params.dataSourceId,
-        rowPath: join(baseDir, 'rows', row.id),
+        rowPath: posix.join(baseDir, 'rows', row.id),
         page: row,
       });
       if (!hasPageBudget(params.state, params.config) && nextCursor) {
@@ -532,6 +579,7 @@ export async function fetchNotionSnapshot(params: FetchNotionSnapshotParams): Pr
     databaseCount: 0,
     dataSourceCount: 0,
     capped: false,
+    unloadedTargets: new Set(),
     logger,
     skipped: [],
     warnings: [],
@@ -662,6 +710,11 @@ export async function fetchNotionSnapshot(params: FetchNotionSnapshotParams): Pr
 
   await writeScopedLinks(params.stagedDir, state);
 
+  const unloadedPaths = await collectUnloadedPaths(params, state);
+  if (unloadedPaths.length > 0) {
+    addWarning(state.warnings, `Pages not loaded in this sync, and not counted as deleted: ${unloadedPaths.length}`);
+  }
+
   const manifest: NotionManifest = {
     source: NOTION_SOURCE_KEY,
     apiVersion: NOTION_API_VERSION,
@@ -676,6 +729,7 @@ export async function fetchNotionSnapshot(params: FetchNotionSnapshotParams): Pr
     capped: state.capped,
     continuedFromCursor,
     partialSnapshot: state.capped || continuedFromCursor,
+    unloadedPaths,
     maxPagesPerRun: params.config.maxPagesPerRun,
     maxKnowledgeCreatesPerRun: params.config.maxKnowledgeCreatesPerRun,
     maxKnowledgeUpdatesPerRun: params.config.maxKnowledgeUpdatesPerRun,

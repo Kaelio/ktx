@@ -33,6 +33,8 @@ export interface KtxDialect {
  * `readOnlySql` capability, so these methods are unreachable for a non-SQL source.
  */
 export interface KtxSqlDialect extends KtxDialect {
+  /** The case that the warehouse gives to a name without quotes, or null if it still finds a name in any case. */
+  readonly unquotedNameCase: 'lower' | 'upper' | null;
   quoteIdentifier(identifier: string): string;
   formatTableName(table: KtxDialectTableRef): string;
   getLimitOffsetClause(limit: number, offset?: number): string;
@@ -40,16 +42,16 @@ export interface KtxSqlDialect extends KtxDialect {
   getRandomSampleFilter(samplePct: number): string;
   getTableSampleClause(samplePct: number): string;
   generateSampleQuery(tableName: string, limit: number, columns?: string[]): string;
-  generateColumnSampleQuery(tableName: string, columnName: string, limit: number): string;
-  getSampleValueAggregation(innerSql: string): string;
+  generateColumnSampleQuery(tableName: string, columnName: string, limit: number, nativeType?: string): string;
+  getSampleValueAggregation(innerSql: string, nativeType: string): string;
   generateCardinalitySampleQuery(tableName: string, columnName: string, sampleSize: number): string;
   generateRandomizedCardinalitySampleQuery(tableName: string, columnName: string, sampleSize: number): string;
-  generateDistinctValuesQuery(tableName: string, columnName: string, limit: number): string;
+  generateDistinctValuesQuery(tableName: string, columnName: string, limit: number, nativeType?: string): string;
   generateColumnStatisticsQuery(schemaName: string, tableName: string): string | null;
   getNullCountExpression(column: string): string;
   getDistinctCountExpression(column: string): string;
-  textLengthExpression(columnSql: string): string;
-  castToText(columnSql: string): string;
+  textLengthExpression(columnSql: string, nativeType: string): string;
+  castToText(columnSql: string, nativeType: string): string;
 }
 
 type KtxSqlDriver = Exclude<KtxConnectionDriver, 'mongodb'>;

@@ -1,6 +1,5 @@
 import Database from 'better-sqlite3';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fork, type ChildProcess } from 'node:child_process';
@@ -11,6 +10,7 @@ import { normalizeQueryRows } from '../../context/connections/query-executor.js'
 import { connectorTestFailure, createKtxConnectorCapabilities, type KtxConnectorTestResult, type KtxColumnSampleInput, type KtxColumnSampleResult, type KtxColumnStatsInput, type KtxColumnStatsResult, type KtxQueryResult, type KtxReadOnlyQueryInput, type KtxScanConnector, type KtxScanContext, type KtxScanInput, type KtxScanWarning, type KtxSchemaForeignKey, type KtxSchemaSnapshot, type KtxSchemaTable, type KtxTableListEntry, type KtxTableRef, type KtxTableSampleInput, type KtxTableSampleResult } from '../../context/scan/types.js';
 import { scopedTableNames } from '../../context/scan/table-ref.js';
 import { tryIntrospectObject } from '../../context/scan/object-introspection.js';
+import { resolveStringReference as resolveSharedStringReference } from '../shared/string-reference.js';
 
 export interface KtxSqliteConnectionConfig {
   driver?: string;
@@ -81,6 +81,7 @@ interface SqliteTableInfoRow {
   notnull: number;
   dflt_value: unknown;
   pk: number;
+  hidden: number;
 }
 
 interface SqliteForeignKeyRow {
@@ -88,7 +89,7 @@ interface SqliteForeignKeyRow {
   seq: number;
   table: string;
   from: string;
-  to: string;
+  to: string | null;
 }
 
 function stringConfigValue(
@@ -100,17 +101,12 @@ function stringConfigValue(
 }
 
 function resolveStringReference(key: keyof KtxSqliteConnectionConfig, value: string): string {
-  if (value.startsWith('env:')) {
-    return process.env[value.slice('env:'.length)] ?? '';
-  }
   // `file:` on the `url` key is SQLite's native URI form (e.g. `file:///db.sqlite`), not a
   // file-contents reference — skip the read so the URI passes through verbatim.
-  if (key !== 'url' && value.startsWith('file:')) {
-    const rawPath = value.slice('file:'.length);
-    const path = rawPath.startsWith('~') ? resolve(homedir(), rawPath.slice(1)) : rawPath;
-    return readFileSync(path, 'utf-8').trim();
+  if (key === 'url' && value.startsWith('file:')) {
+    return value;
   }
-  return value;
+  return resolveSharedStringReference(value, process.env);
 }
 
 function sqlitePathFromUrl(url: string): string {
@@ -328,12 +324,18 @@ export class KtxSqliteScanConnector implements KtxScanConnector {
       });
       child.on('error', (error) => settle(() => rejectPromise(error)));
       child.on('exit', (code, processSignal) => {
-        if (!settled) {
+        if (settled) return;
+        const missingResult = () =>
           settle(() =>
             rejectPromise(
               new Error(`SQLite read process exited before returning a result (code ${code}, signal ${processSignal}).`),
             ),
           );
+        // A clean exit can precede delivery of the child's queued IPC response.
+        if (code === 0 && processSignal === null) {
+          child.once('close', missingResult);
+        } else {
+          missingResult();
         }
       });
       if (signal?.aborted) {
@@ -418,9 +420,7 @@ export class KtxSqliteScanConnector implements KtxScanConnector {
   }
 
   private readTable(database: Database.Database, table: SqliteMasterRow): KtxSchemaTable {
-    const columns = database
-      .prepare(`PRAGMA table_info(${this.dialect.quoteIdentifier(table.name)})`)
-      .all() as SqliteTableInfoRow[];
+    const columns = this.tableColumns(database, table.name);
     const foreignKeys = database
       .prepare(`PRAGMA foreign_key_list(${this.dialect.quoteIdentifier(table.name)})`)
       .all() as SqliteForeignKeyRow[];
@@ -441,7 +441,7 @@ export class KtxSqliteScanConnector implements KtxScanConnector {
         primaryKey: column.pk > 0,
         comment: null,
       })),
-      foreignKeys: this.mapForeignKeys(foreignKeys),
+      foreignKeys: this.mapForeignKeys(database, foreignKeys),
     };
   }
 
@@ -458,17 +458,59 @@ export class KtxSqliteScanConnector implements KtxScanConnector {
     }
   }
 
-  private mapForeignKeys(rows: SqliteForeignKeyRow[]): KtxSchemaForeignKey[] {
+  private mapForeignKeys(database: Database.Database, rows: SqliteForeignKeyRow[]): KtxSchemaForeignKey[] {
+    const multiColumnIds = new Set(rows.filter((row) => row.seq > 0).map((row) => row.id));
     return rows
       .sort((a, b) => a.id - b.id || a.seq - b.seq)
-      .map((row) => ({
-        fromColumn: row.from,
-        toCatalog: null,
-        toDb: null,
-        toTable: row.table,
-        toColumn: row.to,
-        constraintName: null,
-      }));
+      .flatMap((row) => {
+        // `REFERENCES parent` without columns has no target column and means the parent's primary key.
+        const toColumn =
+          row.to === null
+            ? this.primaryKeyColumns(database, row.table)[row.seq]
+            : this.createdColumnName(database, row.table, row.to);
+        if (toColumn === undefined) {
+          return [];
+        }
+        return {
+          fromColumn: row.from,
+          toCatalog: null,
+          toDb: null,
+          toTable: this.createdTableName(database, row.table),
+          toColumn,
+          // SQLite does not report constraint names, so a key with several columns gets one from its id.
+          constraintName: multiColumnIds.has(row.id) ? `foreign_key_${row.id}` : null,
+        };
+      });
+  }
+
+  /** foreign_key_list spells the target as the REFERENCES clause does, but SQLite ignores case in names. */
+  private createdTableName(database: Database.Database, table: string): string {
+    const row = database
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE`)
+      .get(table) as { name: string } | undefined;
+    return row?.name ?? table;
+  }
+
+  private createdColumnName(database: Database.Database, table: string, column: string): string {
+    const row = database
+      .prepare(`SELECT name FROM pragma_table_xinfo(?) WHERE name = ? COLLATE NOCASE`)
+      .get(table, column) as { name: string } | undefined;
+    return row?.name ?? column;
+  }
+
+  /** table_info leaves out generated columns. Of the hidden values, only 1 marks a column that isn't data. */
+  private tableColumns(database: Database.Database, table: string): SqliteTableInfoRow[] {
+    const columns = database
+      .prepare(`PRAGMA table_xinfo(${this.dialect.quoteIdentifier(table)})`)
+      .all() as SqliteTableInfoRow[];
+    return columns.filter((column) => column.hidden !== 1);
+  }
+
+  private primaryKeyColumns(database: Database.Database, table: string): string[] {
+    return this.tableColumns(database, table)
+      .filter((column) => column.pk > 0)
+      .sort((a, b) => a.pk - b.pk)
+      .map((column) => column.name);
   }
 
   private assertConnection(connectionId: string): void {

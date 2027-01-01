@@ -135,6 +135,28 @@ describe('WarehouseCatalogService', () => {
     expect(hits[0]).not.toHaveProperty(['connection', 'Name'].join(''));
   });
 
+  it('does not show the profile of a table with the same name in another schema', async () => {
+    await seedLiveDatabaseScan('warehouse', 'sync-1');
+    await project.fileStore.writeFile(
+      'raw-sources/warehouse/live-database/sync-1/enrichment/relationship-profile.json',
+      JSON.stringify({
+        columns: {
+          'orders.status': {
+            table: { catalog: null, db: 'archive', name: 'orders' },
+            column: 'status',
+            sampleValues: ['purged'],
+          },
+        },
+      }),
+      'ktx',
+      'ktx@example.com',
+      'seed profile of another table',
+    );
+    const catalog = new WarehouseCatalogService({ fileStore: project.fileStore });
+    const detail = await catalog.getTable({ connectionId: 'warehouse', catalog: null, db: 'public', name: 'orders' });
+    expect(detail?.columns.find((column) => column.name === 'status')?.sampleValues).toEqual([]);
+  });
+
   it('returns scanAvailable=false when no live-database scan exists', async () => {
     const catalog = new WarehouseCatalogService({ fileStore: project.fileStore });
     await expect(catalog.getTable({ connectionId: 'missing', catalog: null, db: 'public', name: 'orders' })).resolves.toBeNull();
@@ -201,6 +223,23 @@ describe('WarehouseCatalogService', () => {
 
   it('searches table names, column names, comments, and descriptions', async () => {
     await seedLiveDatabaseScan();
+    await project.fileStore.writeFile(
+      'semantic-layer/warehouse/_schema/public.yaml',
+      [
+        'tables:',
+        '  orders:',
+        '    table: public.orders',
+        '    descriptions: { ai: One row per purchase with its status }',
+        '    columns:',
+        '      - name: status',
+        '        type: string',
+        '        descriptions: { ai: Fulfilment stage }',
+        '',
+      ].join('\n'),
+      'ktx',
+      'ktx@example.com',
+      'seed descriptions',
+    );
     const catalog = new WarehouseCatalogService({ fileStore: project.fileStore });
 
     await expect(catalog.searchByName('warehouse', 'status', 10)).resolves.toEqual(
@@ -212,5 +251,16 @@ describe('WarehouseCatalogService', () => {
         }),
       ]),
     );
+    await expect(catalog.searchByName('warehouse', 'status', 1)).resolves.toMatchObject([{ matchedOn: 'name' }]);
+    await expect(catalog.searchByName('warehouse', 'purchase', 10)).resolves.toMatchObject([
+      { kind: 'table', display: 'public.orders', matchedOn: 'description' },
+    ]);
+    await expect(
+      catalog.getTable({ connectionId: 'warehouse', catalog: null, db: 'public', name: 'orders' }),
+    ).resolves.toMatchObject({
+      comment: 'Customer orders',
+      description: 'One row per purchase with its status',
+      columns: [{ description: null }, { description: 'Fulfilment stage' }],
+    });
   });
 });

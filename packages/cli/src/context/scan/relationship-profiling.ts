@@ -1,6 +1,11 @@
+import { KtxQueryError } from '../../errors.js';
 import type { KtxSqlDialect } from '../connections/dialects.js';
+import { KtxQueryDeadlineError } from '../connections/query-deadline.js';
+import { isBigQueryArray } from '../connections/bigquery-types.js';
+import { buildTableRef } from '../ingest/adapters/live-database/manifest.js';
 import type { KtxEnrichedColumn, KtxEnrichedSchema, KtxEnrichedTable } from './enrichment-types.js';
 import { type KtxRelationshipDetectionBudget, mapWithBudget } from './relationship-detection-budget.js';
+import { tableRefKey } from './table-ref.js';
 import type {
   KtxConnectionDriver,
   KtxProgressPort,
@@ -25,6 +30,8 @@ export interface KtxRelationshipColumnProfile {
   uniquenessRatio: number;
   nullRate: number;
   sampleValues: string[];
+  /** Every distinct value in the whole table. Absent when the column has too many, or could not be read. */
+  distinctValues?: string[];
   minTextLength: number | null;
   maxTextLength: number | null;
 }
@@ -33,6 +40,9 @@ export interface KtxRelationshipColumnProfile {
 export interface KtxRelationshipTableProfile {
   table: KtxTableRef;
   rowCount: number;
+  error?: string;
+  /** Columns the database could not profile, although it could read the table. */
+  skippedColumns?: Array<{ column: string; error: string; refused: boolean }>;
 }
 
 export interface KtxRelationshipProfileArtifact {
@@ -75,6 +85,17 @@ export function createKtxRelationshipProfileCache(): KtxRelationshipProfileCache
 }
 
 const SAMPLE_VALUE_DELIMITER = '\u001f';
+
+/** Columns read by one statement. Databases limit its size, and its memory grows with each column. */
+const KTX_PROFILE_COLUMNS_PER_QUERY = 50;
+
+export function chunkColumns<T>(columns: readonly T[]): T[][] {
+  const chunks: T[][] = [];
+  for (let start = 0; start < columns.length; start += KTX_PROFILE_COLUMNS_PER_QUERY) {
+    chunks.push(columns.slice(start, start + KTX_PROFILE_COLUMNS_PER_QUERY));
+  }
+  return chunks;
+}
 
 function firstRow(result: KtxQueryResult): unknown[] {
   return result.rows[0] ?? [];
@@ -121,8 +142,24 @@ function numberAt(result: KtxQueryResult, header: string): number {
   return numberFromValue(valueAt(result, firstRow(result), header));
 }
 
-function columnKey(table: KtxEnrichedTable, column: KtxEnrichedColumn): string {
-  return `${table.ref.name}.${column.name}`;
+function columnKey({ catalog, db, name }: KtxTableRef, column: string): string {
+  return `${buildTableRef(name, catalog, db)}.${column}`;
+}
+
+export function columnProfile(
+  profiles: Pick<KtxRelationshipProfileArtifact, 'columns'>,
+  table: KtxTableRef,
+  column: string,
+): KtxRelationshipColumnProfile | undefined {
+  return profiles.columns[columnKey(table, column)];
+}
+
+export function profiledRowCount(
+  profiles: Pick<KtxRelationshipProfileArtifact, 'tables'>,
+  table: KtxTableRef,
+): number | null {
+  const key = tableRefKey(table);
+  return profiles.tables.find((profile) => tableRefKey(profile.table) === key)?.rowCount ?? null;
 }
 
 function tableProfileCacheKey(input: {
@@ -153,12 +190,12 @@ function sqlSuffix(fragment: string): string {
   return fragment ? ` ${fragment}` : '';
 }
 
-function sampledTableSql(dialect: KtxSqlDialect, tableSql: string, limit: number): string {
+function sampledTableSql(dialect: KtxSqlDialect, tableSql: string, columnsSql: string, limit: number): string {
   const top = dialect.getTopClause(limit);
   if (top) {
-    return `(SELECT ${top} * FROM ${tableSql}) AS relationship_profile_sample`;
+    return `(SELECT ${top} ${columnsSql} FROM ${tableSql}) AS relationship_profile_sample`;
   }
-  return `(SELECT * FROM ${tableSql}${sqlSuffix(dialect.getLimitOffsetClause(limit))}) AS relationship_profile_sample`;
+  return `(SELECT ${columnsSql} FROM ${tableSql}${sqlSuffix(dialect.getLimitOffsetClause(limit))}) AS relationship_profile_sample`;
 }
 
 function sampleValuesSql(input: {
@@ -180,13 +217,13 @@ function sampleValuesSql(input: {
 
 function columnProfileSelectSql(input: {
   dialect: KtxSqlDialect;
-  tableSql: string;
+  tableRowCountSql: string;
   profileTableSql: string;
   column: KtxEnrichedColumn;
   sampleValuesPerColumn: number;
 }): string {
   const columnSql = input.dialect.quoteIdentifier(input.column.name);
-  const textLengthSql = input.dialect.textLengthExpression(columnSql);
+  const textLengthSql = input.dialect.textLengthExpression(columnSql, input.column.nativeType);
   const samplesSql = input.dialect.getSampleValueAggregation(
     sampleValuesSql({
       dialect: input.dialect,
@@ -194,11 +231,12 @@ function columnProfileSelectSql(input: {
       columnSql,
       limit: input.sampleValuesPerColumn,
     }),
+    input.column.nativeType,
   );
   return [
     'SELECT',
     `${sqlStringLiteral(input.column.name)} AS column_name,`,
-    `(SELECT COUNT(*) FROM ${input.tableSql}) AS table_row_count,`,
+    `${input.tableRowCountSql} AS table_row_count,`,
     'COUNT(*) AS row_count,',
     `SUM(CASE WHEN ${columnSql} IS NULL THEN 1 ELSE 0 END) AS null_count,`,
     `COUNT(DISTINCT ${columnSql}) AS distinct_count,`,
@@ -220,22 +258,7 @@ function splitSampleValues(value: unknown): string[] {
   return text.split(SAMPLE_VALUE_DELIMITER).filter((item) => item !== '');
 }
 
-async function queryCount(input: {
-  connectionId: string;
-  dialect: KtxSqlDialect;
-  table: KtxTableRef;
-  executor: KtxRelationshipReadOnlyExecutor;
-  ctx: KtxScanContext;
-}): Promise<{ rowCount: number; queryCount: number }> {
-  const tableSql = input.dialect.formatTableName(input.table);
-  const result = await input.executor.executeReadOnly(
-    { connectionId: input.connectionId, sql: `SELECT COUNT(*) AS row_count FROM ${tableSql}`, maxRows: 1 },
-    input.ctx,
-  );
-  return { rowCount: numberAt(result, 'row_count'), queryCount: 1 };
-}
-
-async function queryTableProfile(input: {
+interface QueryTableProfileInput {
   connectionId: string;
   dialect: KtxSqlDialect;
   table: KtxEnrichedTable;
@@ -243,33 +266,29 @@ async function queryTableProfile(input: {
   ctx: KtxScanContext;
   sampleValuesPerColumn: number;
   profileSampleRows: number;
-}): Promise<{
-  table: KtxRelationshipTableProfile;
-  columns: Record<string, KtxRelationshipColumnProfile>;
-  queryCount: number;
-}> {
-  if (input.table.columns.length === 0) {
-    const rowCount = await queryCount({
-      connectionId: input.connectionId,
-      dialect: input.dialect,
-      table: input.table.ref,
-      executor: input.executor,
-      ctx: input.ctx,
-    });
-    return {
-      table: { table: input.table.ref, rowCount: rowCount.rowCount },
-      columns: {},
-      queryCount: rowCount.queryCount,
-    };
-  }
+}
 
+async function queryRowCount(input: QueryTableProfileInput): Promise<number> {
   const tableSql = input.dialect.formatTableName(input.table.ref);
-  const profileTableSql = sampledTableSql(input.dialect, tableSql, input.profileSampleRows);
-  const sql = input.table.columns
-    .map((column) =>
+  const result = await input.executor.executeReadOnly(
+    { connectionId: input.connectionId, sql: `SELECT COUNT(*) AS row_count FROM ${tableSql}`, maxRows: 1 },
+    input.ctx,
+  );
+  return numberAt(result, 'row_count');
+}
+
+async function queryProfileStatement(
+  input: QueryTableProfileInput,
+  columns: readonly KtxEnrichedColumn[],
+  options: { sampleColumnsSql: string; countTableRows: boolean },
+): Promise<{ tableRowCount: number; columns: Record<string, KtxRelationshipColumnProfile> }> {
+  const tableSql = input.dialect.formatTableName(input.table.ref);
+  const profileTableSql = sampledTableSql(input.dialect, tableSql, options.sampleColumnsSql, input.profileSampleRows);
+  const sql = columns
+    .map((column, index) =>
       columnProfileSelectSql({
         dialect: input.dialect,
-        tableSql,
+        tableRowCountSql: options.countTableRows && index === 0 ? `(SELECT COUNT(*) FROM ${tableSql})` : '0',
         profileTableSql,
         column,
         sampleValuesPerColumn: input.sampleValuesPerColumn,
@@ -277,10 +296,10 @@ async function queryTableProfile(input: {
     )
     .join(' UNION ALL ');
   const result = await input.executor.executeReadOnly(
-    { connectionId: input.connectionId, sql, maxRows: input.table.columns.length },
+    { connectionId: input.connectionId, sql, maxRows: columns.length },
     input.ctx,
   );
-  const columnsByName = new Map(input.table.columns.map((column) => [column.name, column]));
+  const columnsByName = new Map(columns.map((column) => [column.name, column]));
   const profiles: Record<string, KtxRelationshipColumnProfile> = {};
   let tableRowCount = 0;
 
@@ -294,7 +313,7 @@ async function queryTableProfile(input: {
     const nullCount = numberFromValue(valueAt(result, row, 'null_count'));
     const distinctCount = numberFromValue(valueAt(result, row, 'distinct_count'));
     tableRowCount = Math.max(tableRowCount, numberFromValue(valueAt(result, row, 'table_row_count')));
-    profiles[columnKey(input.table, column)] = {
+    profiles[columnKey(input.table.ref, column.name)] = {
       table: input.table.ref,
       column: column.name,
       nativeType: column.nativeType,
@@ -310,15 +329,93 @@ async function queryTableProfile(input: {
     };
   }
 
+  return { tableRowCount, columns: profiles };
+}
+
+async function queryTableProfile(input: QueryTableProfileInput): Promise<{
+  table: KtxRelationshipTableProfile;
+  columns: Record<string, KtxRelationshipColumnProfile>;
+  queryCount: number;
+}> {
+  const readableColumns = input.table.columns.filter(
+    (column) => !isBigQueryArray(input.dialect.type, column.nativeType),
+  );
+  if (readableColumns.length === 0) {
+    return { table: { table: input.table.ref, rowCount: await queryRowCount(input) }, columns: {}, queryCount: 1 };
+  }
+
+  const profiles: Record<string, KtxRelationshipColumnProfile> = {};
+  const skippedColumns: NonNullable<KtxRelationshipTableProfile['skippedColumns']> = [];
+  let firstError: unknown;
+  let rowCount: number | null = null;
+  let queryCount = 0;
+
+  const profileColumns = async (columns: readonly KtxEnrichedColumn[], sampleColumnsSql: string): Promise<void> => {
+    queryCount += 1;
+    const profiled = await queryProfileStatement(input, columns, { sampleColumnsSql, countTableRows: rowCount === null });
+    rowCount ??= profiled.tableRowCount;
+    Object.assign(profiles, profiled.columns);
+  };
+  const columnListSql = (columns: readonly KtxEnrichedColumn[]): string =>
+    columns.map((column) => input.dialect.quoteIdentifier(column.name)).join(', ');
+  // One unreadable column fails the whole statement, so halve the columns until only that one is left out.
+  const profileInHalves = async (columns: readonly KtxEnrichedColumn[], error: unknown): Promise<void> => {
+    if (columns.length === 1) {
+      skippedColumns.push({
+        column: columns[0].name,
+        error: error instanceof Error ? error.message : String(error),
+        refused: error instanceof KtxQueryError,
+      });
+      return;
+    }
+    const middle = Math.ceil(columns.length / 2);
+    for (const half of [columns.slice(0, middle), columns.slice(middle)]) {
+      try {
+        await profileColumns(half, columnListSql(half));
+      } catch (halfError) {
+        if (halfError instanceof KtxQueryDeadlineError) {
+          throw halfError;
+        }
+        await profileInHalves(half, halfError);
+      }
+    }
+  };
+
+  const chunks = chunkColumns(readableColumns);
+  for (const chunk of chunks) {
+    try {
+      await profileColumns(chunk, chunks.length === 1 ? '*' : columnListSql(chunk));
+    } catch (error) {
+      if (error instanceof KtxQueryDeadlineError) {
+        throw error;
+      }
+      firstError ??= error;
+      try {
+        queryCount += 1;
+        rowCount = await queryRowCount(input);
+      } catch {
+        throw error;
+      }
+      await profileInHalves(chunk, error);
+    }
+  }
+  if (skippedColumns.length === readableColumns.length) {
+    throw firstError;
+  }
+
   return {
-    table: { table: input.table.ref, rowCount: tableRowCount },
+    table: {
+      table: input.table.ref,
+      rowCount: rowCount ?? 0,
+      ...(skippedColumns.length > 0 ? { skippedColumns } : {}),
+    },
     columns: profiles,
-    queryCount: 1,
+    queryCount,
   };
 }
 
 type TableProfileResult =
-  | { tableProfile: Awaited<ReturnType<typeof queryTableProfile>> }
+  | { tableProfile: Awaited<ReturnType<typeof queryTableProfile>>; warnings: string[] }
   | { cached: KtxRelationshipCachedTableProfile; queryCount: 0 };
 
 export async function profileKtxRelationshipSchema(
@@ -377,18 +474,23 @@ export async function profileKtxRelationshipSchema(
           sampleValuesPerColumn,
           profileSampleRows,
         });
+        const skipped = tableProfile.table.skippedColumns ?? [];
+        // A profile warning makes the next scan retry; a column the database refuses would be refused again.
+        const profileWarnings = skipped
+          .filter(({ refused }) => !refused)
+          .map(({ column, error }) => `profile_failed:${table.ref.name}.${column}:${error}`);
         input.cache?.tableProfiles.set(cacheKey, {
           table: tableProfile.table,
           columns: tableProfile.columns,
-          warnings: [],
+          warnings: profileWarnings,
         });
-        return { tableProfile };
+        return { tableProfile, warnings: profileWarnings };
       } catch (error) {
-        const failureWarning = `profile_failed:${table.ref.name}:${error instanceof Error ? error.message : String(error)}`;
+        const message = error instanceof Error ? error.message : String(error);
         const cachedFailure = {
-          table: { table: table.ref, rowCount: 0 },
+          table: { table: table.ref, rowCount: 0, error: message },
           columns: {},
-          warnings: [failureWarning],
+          warnings: [`profile_failed:${table.ref.name}:${message}`],
         };
         input.cache?.tableProfiles.set(cacheKey, cachedFailure);
         return { cached: cachedFailure, queryCount: 0 };
@@ -404,6 +506,7 @@ export async function profileKtxRelationshipSchema(
       queryTotal += result.tableProfile.queryCount;
       tables.push(result.tableProfile.table);
       Object.assign(columns, result.tableProfile.columns);
+      warnings.push(...result.warnings);
       continue;
     }
     tables.push(result.cached.table);

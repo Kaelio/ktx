@@ -130,17 +130,12 @@ export async function findInvalidWikiBodyRefIssues(input: WikiBodyRefValidationI
     return sources;
   };
 
-  const findSource = async (
-    connectionIds: string[],
-    sourceName: string,
-  ): Promise<{ connectionId: string; source: SemanticLayerSource } | null> => {
+  const findSources = async (connectionIds: string[], sourceName: string): Promise<SemanticLayerSource[]> => {
+    const matches: SemanticLayerSource[] = [];
     for (const connectionId of connectionIds) {
-      const source = (await loadSources(connectionId)).find((candidate) => candidate.name === sourceName);
-      if (source) {
-        return { connectionId, source };
-      }
+      matches.push(...(await loadSources(connectionId)).filter((candidate) => candidate.name === sourceName));
     }
-    return null;
+    return matches;
   };
 
   for (const ref of parseWikiBodyRefs(input.body)) {
@@ -161,8 +156,8 @@ export async function findInvalidWikiBodyRefIssues(input: WikiBodyRefValidationI
       continue;
     }
 
-    const found = await findSource(connectionIds, ref.sourceName);
-    if (!found) {
+    const matches = await findSources(connectionIds, ref.sourceName);
+    if (matches.length === 0) {
       if (ref.kind === 'sl_source') {
         const target = `${ref.connectionId ? `${ref.connectionId}/` : ''}${ref.sourceName}`;
         issues.push({
@@ -176,7 +171,7 @@ export async function findInvalidWikiBodyRefIssues(input: WikiBodyRefValidationI
       }
       continue;
     }
-    if (ref.kind === 'sl_entity' && !entityNames(found.source).has(ref.entityName)) {
+    if (ref.kind === 'sl_entity' && !matches.some((source) => entityNames(source).has(ref.entityName))) {
       issues.push({
         kind: 'missing_wiki_body_sl_entity',
         pageKey: input.pageKey,

@@ -47,7 +47,7 @@ Ingests schema definitions, model descriptions, column metadata, and column test
 - Column tests, mapped to semantic facts — `not_null` / `unique` become column constraints, `accepted_values` becomes enum value lists, and `relationships` becomes join / foreign-key edges
 - Model and source tags, and source freshness settings
 
-MetricFlow `semantic_models:` and `metrics:` are ingested through the separate [MetricFlow](#metricflow) source, not the dbt driver.
+MetricFlow semantic models and `metrics:` are ingested through the separate [MetricFlow](#metricflow) source, not the dbt driver.
 
 ### Connection config
 
@@ -97,6 +97,8 @@ connections:
 ## MetricFlow
 
 Ingests MetricFlow semantic models and metric definitions. Useful when your team defines metrics in MetricFlow's YAML format.
+
+**ktx** reads both dbt formats: the legacy one with top-level `semantic_models:`, and the [latest one](https://docs.getdbt.com/docs/build/latest-metrics-spec) with a `semantic_model:` inside each dbt model (dbt 1.12 and later).
 
 ### What it provides
 

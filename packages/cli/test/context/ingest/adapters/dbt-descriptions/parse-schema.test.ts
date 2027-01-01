@@ -211,4 +211,25 @@ models:
       },
     ]);
   });
+
+  it.each([
+    ["ref('platform', 'customers')", 'customers'],
+    ["ref('customers', v=2)", 'customers_v2'],
+  ])('parses a relationship to %s', (to, expected) => {
+    const result = parseDbtSchemaFile(`
+version: 2
+models:
+  - name: orders
+    columns:
+      - name: customer_id
+        data_tests:
+          - relationships:
+              to: ${to}
+              field: id
+`);
+
+    expect(result.relationships).toEqual([
+      { fromTable: 'orders', fromColumn: 'customer_id', toTable: expected, toColumn: 'id' },
+    ]);
+  });
 });

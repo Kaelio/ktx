@@ -56,7 +56,8 @@ Rules:
 - Do **not** repeat base-table columns, grain, `table`, or `source_type` in an overlay - those are inherited.
 - Overlay columns MUST be computed (`expr` + `type`).
 - Use `column_overrides` to add descriptions or metadata to inherited manifest columns. Do not put `type` or `expr` in `column_overrides`.
-- `exclude_columns` hides specific manifest columns; `disable_joins` suppresses specific auto-detected joins.
+- `exclude_columns` hides specific manifest columns.
+- `disable_joins` removes a wrong join. Each entry is the join's `on` condition as `sl_discover` shows it, e.g. `disable_joins: ["orders.customer_id = customers.id"]`. One entry on either source removes the relationship from both sources. Omitting a join from `joins:` never removes it: auto-detected joins come from the schema manifest, and overlay `joins:` only add to them.
 
 ### Standalone table sources
 
@@ -136,7 +137,7 @@ joins:
     alias: primary_customer                          # optional - lets you join the same target twice
 ```
 
-- `on` format: `local_col = TARGET.target_col`. Always qualify the right side with the target source name.
+- `on` format: `local_col = TARGET.target_col`. Always qualify target columns with the target source name. Add further conditions with `AND` when the key alone matches too many rows, e.g. `customer_id = plans.customer_id AND order_date >= plans.valid_from AND order_date < plans.valid_to`.
 - `relationship` is the cardinality **from this source to the target**. Most joins are `many_to_one` (FK → PK on the parent).
 
 ### Measures

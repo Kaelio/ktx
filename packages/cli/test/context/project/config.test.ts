@@ -410,7 +410,26 @@ scan:
     });
     expect(config.llm.models.default).toBe('anthropic/claude-sonnet-4-6');
     expect(config.scan.enrichment.mode).toBe('llm');
-    expect(config.scan.enrichment.embeddings?.dimensions).toBe(1536);
+  });
+
+  it('ignores the removed scan.enrichment.embeddings key but still loads, warning that it is unknown', () => {
+    const yaml = `
+scan:
+  enrichment:
+    mode: llm
+    embeddings:
+      backend: openai
+      model: text-embedding-3-small
+      dimensions: 1536
+`;
+    // An old ktx.yaml with the removed key must still load (the key is stripped, not rejected).
+    const config = parseKtxProjectConfig(yaml);
+    expect(config.scan.enrichment.mode).toBe('llm');
+    const validation = validateKtxProjectConfig(yaml);
+    expect(validation.ok).toBe(true);
+    const issue = validation.issues.find((candidate) => candidate.path === 'scan.enrichment.embeddings');
+    expect(issue?.severity).toBe('warning');
+    expect(issue?.message).toContain('unknown field (ignored)');
   });
 
   it('parses scan relationship settings', () => {
@@ -569,18 +588,6 @@ ingest:
     dimensions: 1536
 `),
     ).toThrow('Unsupported ingest.embeddings.backend: gateway');
-
-    expect(() =>
-      parseKtxProjectConfig(`
-scan:
-  enrichment:
-    mode: llm
-    embeddings:
-      backend: gateway
-      model: provider/text-embedding
-      dimensions: 1536
-`),
-    ).toThrow('Unsupported scan.enrichment.embeddings.backend: gateway');
   });
 
   it('fills optional sections when a minimal config is loaded', () => {

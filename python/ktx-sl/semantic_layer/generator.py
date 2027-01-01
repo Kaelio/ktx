@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections import Counter
+from decimal import Decimal, InvalidOperation
 
 import sqlglot
 from sqlglot import exp
+from sqlglot.dialects.dialect import Dialect
 
-from semantic_layer.graph import RELATIONSHIP_INVERSE
 from semantic_layer.models import (
     MeasureGroup,
+    Provenance,
     QueryDimension,
     ResolvedJoin,
     ResolvedMeasure,
@@ -17,8 +20,16 @@ from semantic_layer.models import (
 )
 from semantic_layer.parser import (
     ExpressionParser,
+    aggregate_key,
+    is_plain_name,
+    outermost_aggregates,
     parse_predicate,
+    quote_name,
+    quote_path,
     quote_reserved_identifiers,
+    source_identifier,
+    to_alias,
+    value_without_rows,
 )
 
 # DIALECT CONVENTION:
@@ -34,27 +45,37 @@ from semantic_layer.parser import (
 
 logger = logging.getLogger(__name__)
 
+# T-SQL only reads a WITH clause at the start of a statement.
+_NO_NESTED_WITH = ("fabric", "tsql")
 
-def _qi(name: str) -> str:
-    """Quote an identifier if it is a SQL reserved word."""
-    from semantic_layer.parser import _SQL_RESERVED
-
-    if name.lower() in _SQL_RESERVED:
-        return f'"{name}"'
-    return name
+# BigQuery's median and percentiles are picked from this many equal steps.
+_BIGQUERY_QUANTILES = 1000
 
 
-def _build_on_clause(
-    from_source: str, from_column: str, to_source: str, to_column: str
-) -> str:
-    """Build ON clause supporting composite keys (comma-separated columns)."""
-    from_cols = [c.strip() for c in from_column.split(",")]
-    to_cols = [c.strip() for c in to_column.split(",")]
-    conditions = [
-        f"{_qi(from_source)}.{_qi(fc)} = {_qi(to_source)}.{_qi(tc)}"
-        for fc, tc in zip(from_cols, to_cols)
-    ]
-    return " AND ".join(conditions)
+def _unquoted(ref: str) -> str:
+    """A reference in the form used to compare ORDER BY fields."""
+    return re.sub(r'["`\[\]]', "", ref).lower()
+
+
+def _table_ref(src: SourceDefinition, dialect: str) -> str | None:
+    """The table to read, with names such as `order notes` or `order` quoted.
+
+    A `table` that parses as SQL is kept as written, such as a table function.
+    """
+    if not src.table:
+        return src.table
+    path, name = src.table, ""
+    if not is_plain_name(src.name) and path.endswith(src.name):
+        prefix = path.removesuffix(src.name)
+        if not prefix or prefix.endswith("."):
+            path, name = prefix, quote_name(src.name, dialect)
+    table = f"{quote_path(path, dialect)}{name}"
+    try:
+        sqlglot.parse_one(f"SELECT * FROM {table} AS t", read=dialect)
+    except sqlglot.errors.SqlglotError:
+        path = ".".join(quote_name(p, dialect) if p else p for p in path.split("."))
+        return f"{path}{name}"
+    return table
 
 
 class SqlGenerator:
@@ -75,12 +96,25 @@ class SqlGenerator:
         self._parser = ExpressionParser(dialect=dialect)
         self._alias_map: dict[str, str] = alias_map or {}
 
+    def _quote(self, name: str) -> str:
+        return quote_name(name, self.dialect)
+
     def generate(self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]) -> str:
-        native_source_ctes = self._build_source_ctes(plan, sources)
-        if plan.has_fan_out and plan.measure_groups:
+        cte_names = self._source_cte_names(sources)
+        native_source_ctes = self._build_source_ctes(plan, sources, cte_names)
+        sources = {
+            name: src.model_copy(update={"sql": None, "table": cte_names[name]})
+            if src.is_sql_source
+            else src
+            for name, src in sources.items()
+        }
+        if plan.measure_groups:
             outer_sql = self._generate_with_locality(plan, sources)
         else:
             outer_sql = self._generate_simple(plan, sources)
+
+        if self._needs_join_nulls(plan):
+            outer_sql += "\nSETTINGS join_use_nulls = 1"
 
         outer_transpiled = self._transpile(outer_sql)
 
@@ -103,8 +137,9 @@ class SqlGenerator:
     ) -> str:
         parts: list[str] = []
 
-        # SELECT — use DISTINCT when no measures (dimension-only query)
-        has_measures = any(not m.is_derived for m in plan.measures)
+        # SELECT — use DISTINCT when nothing is aggregated (dimension-only query)
+        aggregated = plan.measures + plan.filter_measures
+        has_measures = any(not m.is_derived for m in aggregated)
         select_cols = self._build_select_columns(plan, sources)
         if not has_measures and plan.dimensions:
             parts.append("SELECT DISTINCT\n  " + ",\n  ".join(select_cols))
@@ -119,15 +154,14 @@ class SqlGenerator:
 
         # JOINs
         for join in plan.joins:
-            join_sql = self._build_join(join, sources, plan)
-            parts.append(join_sql)
+            parts.append(self._build_join(join, sources))
 
         # WHERE
         if plan.where_filters:
             where_clauses = [
                 self._qualify_filter(f, sources, plan) for f in plan.where_filters
             ]
-            parts.append("WHERE " + " AND ".join(where_clauses))
+            parts.append("WHERE " + self._and_join(where_clauses))
 
         # GROUP BY (skip for dimension-only queries — DISTINCT handles dedup)
         dim_exprs = self._build_group_by_exprs(plan, sources)
@@ -140,18 +174,11 @@ class SqlGenerator:
                 self._expand_having_filter(f, plan, sources)
                 for f in plan.having_filters
             ]
-            parts.append("HAVING " + " AND ".join(having_clauses))
+            parts.append("HAVING " + self._and_join(having_clauses))
 
         # ORDER BY
         if plan.order_by:
-            order_parts = []
-            for ob in plan.order_by:
-                field = self._resolve_order_field(ob.field, plan)
-                direction = (
-                    ob.direction.upper() if ob.direction.lower() != "asc" else ""
-                )
-                order_parts.append(f"{field} {direction}".strip())
-            parts.append("ORDER BY " + ", ".join(order_parts))
+            parts.append(self._build_order_by(plan))
         elif dim_exprs:
             parts.append(
                 "ORDER BY " + ", ".join(str(i) for i in range(1, len(dim_exprs) + 1))
@@ -162,6 +189,14 @@ class SqlGenerator:
             parts.append(f"LIMIT {plan.limit}")
 
         return "\n".join(parts)
+
+    def _needs_join_nulls(self, plan: ResolvedPlan) -> bool:
+        """ClickHouse fills the row a LEFT JOIN adds with 0 and '' unless told not to."""
+        if self.dialect != "clickhouse":
+            return False
+        if plan.measure_groups:
+            return any(self._group_joins(group, plan) for group in plan.measure_groups)
+        return bool(plan.joins)
 
     # ── Path B: Aggregate locality ─────────────────────────────────────
 
@@ -177,21 +212,14 @@ class SqlGenerator:
         all_dim_keys = self._build_dim_key_exprs(plan, sources)
 
         # Compute per-CTE reachable dimensions
-        safe_adj = self._build_safe_adjacency(plan)
         per_cte_dims: dict[str, list[dict]] = {}
         for group in plan.measure_groups:
             reachable = []
             for dk in all_dim_keys:
                 dim_sources = self._parser.extract_source_refs(dk["expr"])
-                can_reach = True
-                for ds in dim_sources:
-                    if ds == group.source_name:
-                        continue
-                    path = self._find_join_path_steps(group.source_name, ds, safe_adj)
-                    if not path and ds != group.source_name:
-                        can_reach = False
-                        break
-                if can_reach:
+                if all(
+                    self._safe_path(group, source) is not None for source in dim_sources
+                ):
                     reachable.append(dk)
             per_cte_dims[group.source_name] = reachable
 
@@ -205,11 +233,13 @@ class SqlGenerator:
                 dim_sources = self._parser.extract_source_refs(dk["expr"])
                 source_names = [g.source_name for g in plan.measure_groups]
                 raise ValueError(
-                    f"Aggregate locality cannot safely reach '{', '.join(dim_sources)}' from "
-                    f"any measure source ({', '.join(source_names)}) without traversing one_to_many edges"
+                    f"Measures of {', '.join(source_names)} can't be split by "
+                    f"{dk['expr']}: '{', '.join(sorted(dim_sources))}' can have several "
+                    f"rows per measured row, which would count values more than once. "
+                    f"Use a measure defined on a source at that level of detail."
                 )
 
-        # Shared dimensions: reachable from ALL CTEs (used for JOIN condition)
+        # Shared dimensions: reachable from ALL CTEs (the merge key)
         shared_dim_aliases = None
         for group in plan.measure_groups:
             aliases = {dk["alias"] for dk in per_cte_dims[group.source_name]}
@@ -218,9 +248,8 @@ class SqlGenerator:
             else:
                 shared_dim_aliases &= aliases
         shared_dim_aliases = shared_dim_aliases or set()
-        shared_dims = [dk for dk in all_dim_keys if dk["alias"] in shared_dim_aliases]
 
-        # Validate grain consistency: asymmetric dims cause FULL JOIN fanout
+        # Validate grain consistency: asymmetric dims cause fanout
         if len(plan.measure_groups) > 1:
             for group in plan.measure_groups:
                 cte_dim_aliases = {
@@ -236,101 +265,83 @@ class SqlGenerator:
                         }
                         missing_from_other = non_shared - other_aliases
                         if missing_from_other:
+                            shared = self._sources_every_group_joins(plan)
+                            advice = (
+                                f"Group by columns of {' or '.join(shared)} instead, or query"
+                                if shared
+                                else "Query"
+                            )
                             raise ValueError(
-                                f"Asymmetric dimension grain in chasm trap: "
-                                f"'{group.source_name}' groups by {sorted(cte_dim_aliases)} "
-                                f"but '{other_group.source_name}' cannot reach "
-                                f"{sorted(missing_from_other)}. "
-                                f"FULL JOIN on shared dimensions ({sorted(shared_dim_aliases)}) "
-                                f"would fan out '{other_group.source_name}' measures across "
-                                f"the extra dimensions, producing incorrect results. "
-                                f"Remove the asymmetric dimensions or query each measure "
-                                f"source separately."
+                                f"Measures of '{other_group.source_name}' can't be split by "
+                                f"{', '.join(sorted(missing_from_other))}, which "
+                                f"'{group.source_name}' is grouped by, because no join "
+                                f"leads there without repeating rows. {advice} the "
+                                f"measures of each source separately."
                             )
 
-        # Collect all names that could collide with CTE aliases
-        reserved_names: set[str] = set(sources.keys())
-        for name in plan.sources_used:
-            src = sources.get(name)
-            if src and src.is_sql_source:
-                reserved_names.add(name)
-        assigned_aliases: set[str] = set()
-
         # Pre-aggregation CTEs for each measure group
+        tables = {src.table.split(".")[-1] for src in sources.values() if src.table}
+        assigned_aliases: set[str] = {*sources, *plan.sources_used, *tables}
         cte_aliases: list[str] = []
         for group in plan.measure_groups:
-            alias = f"{group.source_name}_agg"
-            # Resolve collisions with existing source/CTE names
-            if alias in reserved_names or alias in assigned_aliases:
-                suffix = 1
-                while (
-                    f"{group.source_name}_agg_{suffix}" in reserved_names
-                    or f"{group.source_name}_agg_{suffix}" in assigned_aliases
-                ):
-                    suffix += 1
-                alias = f"{group.source_name}_agg_{suffix}"
+            alias = self._unique_cte_alias(
+                to_alias(f"{group.source_name}_agg"), assigned_aliases
+            )
             cte_aliases.append(alias)
-            assigned_aliases.add(alias)
             cte_dim_keys = per_cte_dims[group.source_name]
             cte_sql = self._build_agg_cte(group, plan, sources, cte_dim_keys)
             cte_parts.append(f"{alias} AS (\n{cte_sql}\n)")
 
+        # Fold the per-fact aggregates into one relation, two at a time
+        dim_aliases = [dk["alias"] for dk in all_dim_keys]
+        result_alias = cte_aliases[0]
+        result_measures = self._values_without_rows(
+            plan.measure_groups[0], plan, sources
+        )
+        merged = plan.measure_groups[1:]
+        if plan.empty_groups:
+            alias = self._unique_cte_alias("all_groups", assigned_aliases)
+            cte_aliases.append(alias)
+            cte_sql = self._build_agg_cte(
+                plan.empty_groups, plan, sources, all_dim_keys
+            )
+            cte_parts.append(f"{alias} AS (\n{cte_sql}\n)")
+            merged = [*merged, plan.empty_groups]
+        for alias, group in zip(cte_aliases[1:], merged):
+            group_measures = self._values_without_rows(group, plan, sources)
+            merge_sql = self._build_merge_cte(
+                (result_alias, result_measures),
+                (alias, group_measures),
+                dim_aliases,
+                plan.include_empty,
+            )
+            result_alias = self._unique_cte_alias("merged_facts", assigned_aliases)
+            result_measures = {**result_measures, **group_measures}
+            cte_parts.append(f"{result_alias} AS (\n{merge_sql}\n)")
+
         if cte_parts:
             parts.append("WITH " + ",\n".join(cte_parts))
 
-        # Final SELECT combining CTEs
+        # Final SELECT
         select_cols, derived_inline_map = self._build_locality_select(
-            plan, cte_aliases, all_dim_keys, per_cte_dims
+            plan, result_alias, dim_aliases
         )
         parts.append("SELECT\n  " + ",\n  ".join(select_cols))
-
-        # FROM + JOINs between CTEs
-        cte_join_type = "FULL JOIN" if plan.include_empty else "JOIN"
-        if cte_aliases:
-            parts.append(f"FROM {cte_aliases[0]}")
-            for i, alias in enumerate(cte_aliases[1:], 1):
-                join_conditions = []
-                for dk in shared_dims:
-                    if i == 1:
-                        lhs = f"{cte_aliases[0]}.{dk['alias']}"
-                    else:
-                        coalesce_args = ", ".join(
-                            f"{cte_aliases[j]}.{dk['alias']}" for j in range(i)
-                        )
-                        lhs = f"COALESCE({coalesce_args})"
-                    join_conditions.append(f"{lhs} = {alias}.{dk['alias']}")
-                if join_conditions:
-                    parts.append(
-                        f"{cte_join_type} {alias} ON " + " AND ".join(join_conditions)
-                    )
-                else:
-                    parts.append(f"CROSS JOIN {alias}")
+        parts.append(f"FROM {result_alias}")
 
         # HAVING filters applied as WHERE on outer query (no GROUP BY at this level)
         if plan.having_filters:
-            measure_cte_map: dict[str, str] = {}
-            for i, plan_group in enumerate(plan.measure_groups):
-                for m in plan_group.measures:
-                    measure_cte_map[m.name] = cte_aliases[i]
-
-            having_clauses = []
-            for f in plan.having_filters:
-                resolved_f = self._resolve_having_for_locality(
-                    f, plan, measure_cte_map, derived_inline_map
+            having_clauses = [
+                self._resolve_having_for_locality(
+                    f, plan, result_alias, derived_inline_map
                 )
-                having_clauses.append(resolved_f)
-            parts.append("WHERE " + " AND ".join(having_clauses))
+                for f in plan.having_filters
+            ]
+            parts.append("WHERE " + self._and_join(having_clauses))
 
         # ORDER BY
         if plan.order_by:
-            order_parts = []
-            for ob in plan.order_by:
-                field = self._resolve_order_field(ob.field, plan)
-                direction = (
-                    ob.direction.upper() if ob.direction.lower() != "asc" else ""
-                )
-                order_parts.append(f"{field} {direction}".strip())
-            parts.append("ORDER BY " + ", ".join(order_parts))
+            parts.append(self._build_order_by(plan))
         elif all_dim_keys:
             parts.append(
                 "ORDER BY " + ", ".join(str(i) for i in range(1, len(all_dim_keys) + 1))
@@ -358,8 +369,8 @@ class SqlGenerator:
             select_cols.append(f"{dk['expr']} AS {dk['alias']}")
 
         for m in group.measures:
-            measure_expr = self._build_measure_expr(m, sources)
-            select_cols.append(f"{measure_expr} AS {m.name}")
+            measure_expr = self._build_measure_expr(m, plan, sources)
+            select_cols.append(f"{measure_expr} AS {self._quote(m.name)}")
 
         parts.append("  SELECT\n    " + ",\n    ".join(select_cols))
 
@@ -367,33 +378,15 @@ class SqlGenerator:
         from_ref = self._source_ref(group.source_name, sources)
         parts.append(f"  FROM {from_ref}")
 
-        joined_sources = {group.source_name}
-        target_sources = self._collect_cte_target_sources(group, plan, dim_keys)
-        join_steps = self._build_group_join_steps(
-            group.source_name, target_sources, plan
-        )
-        for join, next_source in join_steps:
-            if next_source in joined_sources:
-                continue
-            join_ref = self._source_ref(next_source, sources)
-            on_clause = _build_on_clause(
-                join.from_source, join.from_column, join.to_source, join.to_column
-            )
-            parts.append(f"  JOIN {join_ref} ON {on_clause}")
-            joined_sources.add(next_source)
+        joins = self._group_joins(group, plan)
+        for join in joins:
+            parts.append("  " + self._build_join(join, sources))
 
-        # WHERE filters — only push down filters whose sources are within this CTE
         if plan.where_filters:
-            relevant_where = []
-            for f in plan.where_filters:
-                filter_sources = self._parser.extract_source_refs(f)
-                if not filter_sources or filter_sources <= joined_sources:
-                    relevant_where.append(f)
-            if relevant_where:
-                where_clauses = [
-                    self._qualify_filter(f, sources, plan) for f in relevant_where
-                ]
-                parts.append("  WHERE " + " AND ".join(where_clauses))
+            where_clauses = [
+                self._qualify_filter(f, sources, plan) for f in plan.where_filters
+            ]
+            parts.append("  WHERE " + self._and_join(where_clauses))
 
         # GROUP BY dimension keys
         if dim_keys:
@@ -401,9 +394,70 @@ class SqlGenerator:
             parts.append(f"  GROUP BY {group_by}")
 
         # HAVING filters are NOT placed here — they go on the outer query
-        # after the FULL JOIN to ensure correct semantics across CTEs
+        # after the merge to ensure correct semantics across CTEs
 
         return "\n".join(parts)
+
+    @staticmethod
+    def _unique_cte_alias(base: str, taken: set[str]) -> str:
+        """Return `base`, suffixed if needed, and record it in `taken`."""
+        alias = base
+        suffix = 1
+        while alias in taken:
+            alias = f"{base}_{suffix}"
+            suffix += 1
+        taken.add(alias)
+        return alias
+
+    @staticmethod
+    def _build_merge_cte(
+        left: tuple[str, dict[str, str]],
+        right: tuple[str, dict[str, str]],
+        dim_aliases: list[str],
+        include_empty: bool,
+    ) -> str:
+        """Combine two aggregates, each unique per dimension tuple, into one.
+
+        Each comes with its measures and their values in a group that it lacks.
+        Window partitions match NULL dimension values, which join equality does
+        not, and FIRST_VALUE accepts measure types that MAX rejects. Only two
+        inputs are unioned because Postgres types a column that is NULL in the
+        first two branches as text.
+        """
+        measures = {**left[1], **right[1]}
+        branches = []
+        for side, (alias, own_measures) in enumerate((left, right)):
+            cols = [f"{alias}.{d}" for d in dim_aliases]
+            cols += [
+                f"{alias}.{m}" if m in own_measures else f"{missing} AS {m}"
+                for m, missing in measures.items()
+            ]
+            cols.append(f"{side} AS ktx_side")
+            branches.append(f"      SELECT {', '.join(cols)} FROM {alias}")
+
+        partition = f"PARTITION BY {', '.join(dim_aliases)} " if dim_aliases else ""
+        left_first = f"OVER ({partition}ORDER BY ktx_side)"
+        right_first = f"OVER ({partition}ORDER BY ktx_side DESC)"
+        paired_cols = [
+            *dim_aliases,
+            *(f"FIRST_VALUE({m}) {left_first} AS {m}" for m in left[1]),
+            *(f"FIRST_VALUE({m}) {right_first} AS {m}" for m in right[1]),
+            f"ROW_NUMBER() {left_first} AS ktx_row",
+            f"COUNT(*) OVER ({partition.strip()}) AS ktx_sides",
+        ]
+        where = "ktx_row = 1" if include_empty else "ktx_row = 1 AND ktx_sides = 2"
+        return "\n".join(
+            [
+                "  SELECT\n    " + ",\n    ".join([*dim_aliases, *measures]),
+                "  FROM (",
+                "    SELECT\n      " + ",\n      ".join(paired_cols),
+                "    FROM (",
+                "\n      UNION ALL\n".join(branches),
+                "    ) AS facts",
+                "  ) AS paired_facts",
+                f"  WHERE {where}",
+            ]
+        )
 
     def _build_dim_key_exprs(
         self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]
@@ -421,72 +475,49 @@ class SqlGenerator:
     def _build_locality_select(
         self,
         plan: ResolvedPlan,
-        cte_aliases: list[str],
-        dim_keys: list[dict],
-        per_cte_dims: dict[str, list[dict]] | None = None,
-    ) -> list[str]:
-        """Build SELECT columns for the final query combining pre-aggregated CTEs."""
-        cols: list[str] = []
+        result_alias: str,
+        dim_aliases: list[str],
+    ) -> tuple[list[str], dict[str, str]]:
+        """Build SELECT columns for the final query over the combined aggregates."""
+        cols = [f"{result_alias}.{alias} AS {alias}" for alias in dim_aliases]
 
-        # Build mapping from CTE alias to source name
-        cte_source_names = [g.source_name for g in plan.measure_groups]
+        measure_source_map: dict[str, str] = {}
+        unknown_without_rows: set[str] = set()
+        filter_only = {m.name for m in plan.filter_measures}
+        for group in plan.measure_groups:
+            for m in group.measures:
+                if m.name in filter_only:
+                    continue
+                cols.append(f"{result_alias}.{self._quote(m.name)}")
+                measure_source_map[m.name] = group.source_name
+                if not self._is_zero_without_rows(m):
+                    unknown_without_rows.add(m.name)
 
-        # Dimensions: COALESCE across CTEs that have the dim
-        for dk in dim_keys:
-            if per_cte_dims:
-                available_ctes = [
-                    alias
-                    for alias, src_name in zip(cte_aliases, cte_source_names)
-                    if any(
-                        d["alias"] == dk["alias"]
-                        for d in per_cte_dims.get(src_name, [])
-                    )
-                ]
-            else:
-                available_ctes = cte_aliases
-
-            if len(available_ctes) > 1:
-                coalesce_args = ", ".join(f"{a}.{dk['alias']}" for a in available_ctes)
-                cols.append(f"COALESCE({coalesce_args}) AS {dk['alias']}")
-            elif len(available_ctes) == 1:
-                cols.append(f"{available_ctes[0]}.{dk['alias']} AS {dk['alias']}")
-            else:
-                cols.append(f"NULL AS {dk['alias']}")
-
-        # Non-derived measures from CTEs
-        measure_cte_map: dict[str, str] = {}
-        for i, plan_group in enumerate(plan.measure_groups):
-            alias = cte_aliases[i]
-            for m in plan_group.measures:
-                cols.append(f"{alias}.{m.name}")
-                measure_cte_map[m.name] = alias
-
-        # Derived measures — wrap cross-CTE refs in COALESCE for FULL JOIN NULL safety.
+        # Derived measures — wrap cross-fact refs in COALESCE: a fact without the group is NULL.
         # Process in order (topological) so that derived-of-derived gets inlined.
         derived_inline_map: dict[str, str] = {}  # measure_name → fully inlined expr
         for m in plan.measures:
             if m.is_derived:
-                # Collect all transitive CTE aliases used by this derived measure
-                dep_ctes: set[str | None] = set()
+                # Collect all fact sources used by this derived measure
+                dep_facts: set[str] = set()
                 for d in m.depends_on:
-                    if d in measure_cte_map:
-                        dep_ctes.add(measure_cte_map.get(d))
+                    if d in measure_source_map:
+                        dep_facts.add(measure_source_map[d])
                     elif d in derived_inline_map:
-                        # Derived dep — inherit its CTE references
-                        # (cross-CTE if the inlined dep already has multiple CTEs)
-                        dep_ctes.add("__derived__")
-                use_coalesce = len(dep_ctes - {None}) > 1
+                        # Derived dep — inherit its fact references
+                        # (cross-fact if the inlined dep already spans facts)
+                        dep_facts.add("__derived__")
+                use_coalesce = len(dep_facts) > 1
                 # Detect which deps are used as divisors
                 divisor_deps = self._find_divisor_deps(m.expr, m.depends_on)
                 replacements = {}
                 for dep_name in m.depends_on:
-                    if dep_name in measure_cte_map:
-                        ref = f"{measure_cte_map[dep_name]}.{dep_name}"
-                        if use_coalesce:
-                            if dep_name in divisor_deps:
-                                ref = f"NULLIF(COALESCE({measure_cte_map[dep_name]}.{dep_name}, 0), 0)"
-                            else:
-                                ref = f"COALESCE({ref}, 0)"
+                    if dep_name in measure_source_map:
+                        ref = f"{result_alias}.{self._quote(dep_name)}"
+                        if use_coalesce and dep_name not in unknown_without_rows:
+                            ref = f"COALESCE({ref}, 0)"
+                        if dep_name in divisor_deps:
+                            ref = f"NULLIF({ref}, 0)"
                         replacements[dep_name] = ref
                     elif dep_name in derived_inline_map:
                         # Derived dependency — inline its already-resolved expression
@@ -496,9 +527,35 @@ class SqlGenerator:
                         replacements[dep_name] = ref
                 expr = self._substitute_measure_refs(m.expr, replacements)
                 derived_inline_map[m.name] = expr
-                cols.append(f"{expr} AS {m.name}")
+                cols.append(f"{expr} AS {self._quote(m.name)}")
 
         return cols, derived_inline_map
+
+    def _values_without_rows(
+        self,
+        group: MeasureGroup,
+        plan: ResolvedPlan,
+        sources: dict[str, SourceDefinition],
+    ) -> dict[str, str]:
+        """What each measure is where no row is measured, such as 0 for a count."""
+        values = {}
+        for m in group.measures:
+            expr = self._build_measure_expr(m, plan, sources)
+            value = value_without_rows(parse_predicate(expr, self.dialect))
+            values[self._quote(m.name)] = value.sql(dialect=self.dialect)
+        return values
+
+    def _is_zero_without_rows(self, m: ResolvedMeasure) -> bool:
+        """Whether a group without rows means 0, as for a total but not an average."""
+        tree = parse_predicate(m.expr, self.dialect)
+        is_ratio = any(
+            outermost_aggregates(d.expression) for d in tree.find_all(exp.Div)
+        )
+        return not is_ratio and all(
+            call.find(exp.Sum, exp.Count, exp.CountIf, exp.ApproxDistinct)
+            or call.name.lower().startswith(("sum", "count", "uniq"))
+            for call in outermost_aggregates(tree)
+        )
 
     def _find_divisor_deps(self, expr: str, depends_on: list[str]) -> set[str]:
         """Find which dependency names appear as divisors in the expression."""
@@ -517,43 +574,57 @@ class SqlGenerator:
     # ── Shared helpers ─────────────────────────────────────────────────
 
     def _build_source_ctes(
-        self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]
+        self,
+        plan: ResolvedPlan,
+        sources: dict[str, SourceDefinition],
+        cte_names: dict[str, str],
     ) -> list[str]:
-        """Build CTEs for SQL-based sources, flattening inner WITH clauses."""
+        """Build CTEs for SQL-based sources."""
+
+        def _cte(cte_name: str, body: str) -> str:
+            # The setting of the outer query reaches into its CTEs. Keep the joins
+            # that the user wrote on ClickHouse's default.
+            if self._needs_join_nulls(plan) and self._has_join(body):
+                body = f"SELECT * FROM (\n{body}\n) SETTINGS join_use_nulls = 0"
+            return f"{cte_name} AS (\n{body}\n)"
+
         ctes = []
-        for name in plan.sources_used:
-            src = sources.get(name)
-            if src and src.is_sql_source and src.sql:
-                sql_text = src.sql.strip()
-                inner_ctes, final_select = self._extract_inner_ctes(sql_text)
-                if inner_ctes:
-                    # Promote inner CTEs with prefixed names
-                    renames: list[tuple[str, str]] = []
-                    for inner_name, inner_body in inner_ctes:
-                        prefixed = f"{name}__{inner_name}"
-                        renames.append((inner_name, prefixed))
-
-                    # Apply all renames to inner CTE bodies and final SELECT
-                    promoted: list[tuple[str, str]] = []
-                    for inner_name, inner_body in inner_ctes:
-                        renamed_body = inner_body
-                        for old, new in renames:
-                            renamed_body = self._rename_table_ref(
-                                renamed_body, old, new
-                            )
-                        prefixed = f"{name}__{inner_name}"
-                        promoted.append((prefixed, renamed_body))
-
-                    renamed_final = final_select
-                    for old, new in renames:
-                        renamed_final = self._rename_table_ref(renamed_final, old, new)
-
-                    for prefixed, body in promoted:
-                        ctes.append(f"{prefixed} AS (\n{body}\n)")
-                    ctes.append(f"{name} AS (\n{renamed_final}\n)")
-                else:
-                    ctes.append(f"{name} AS (\n{sql_text}\n)")
+        for name in sorted({self._alias_map.get(s, s) for s in plan.sources_used}):
+            src = sources[name]
+            if not src.sql:
+                continue
+            body = src.sql.strip()
+            if self.dialect in _NO_NESTED_WITH:
+                inner_ctes, body = self._extract_inner_ctes(body)
+                renames = {
+                    inner: to_alias(f"{cte_names[name]}__{inner}")
+                    for inner, _ in inner_ctes
+                }
+                for old, new in renames.items():
+                    inner_ctes = [
+                        (inner, self._rename_table_ref(inner_body, old, new))
+                        for inner, inner_body in inner_ctes
+                    ]
+                    body = self._rename_table_ref(body, old, new)
+                ctes += [_cte(renames[n], inner_body) for n, inner_body in inner_ctes]
+            ctes.append(_cte(cte_names[name], body))
         return ctes
+
+    def _source_cte_names(self, sources: dict[str, SourceDefinition]) -> dict[str, str]:
+        """The CTEs of `sql:` sources, which must not hide a table of the same name."""
+        taken: set[str] = set()
+        return {
+            name: self._unique_cte_alias(to_alias(f"ktx_{name.lower()}"), taken)
+            for name, src in sources.items()
+            if src.is_sql_source
+        }
+
+    def _has_join(self, sql_text: str) -> bool:
+        try:
+            tree = sqlglot.parse_one(sql_text, read=self.dialect)
+        except sqlglot.errors.SqlglotError:
+            return True
+        return tree.find(exp.Join) is not None
 
     def _extract_inner_ctes(self, sql_text: str) -> tuple[list[tuple[str, str]], str]:
         """Parse SQL and extract CTEs if present.
@@ -614,8 +685,6 @@ class SqlGenerator:
                 old_name,
                 new_name,
             )
-            import re
-
             return re.sub(rf"\b{re.escape(old_name)}\b", new_name, sql_text)
 
     def _build_select_columns(
@@ -630,13 +699,19 @@ class SqlGenerator:
             expr = self._dim_expr(dim, sources)
             cols.append(f"{expr} AS {self._dimension_alias(dim, colliding)}")
 
-        # Build map of measure names to their expressions (for derived measures)
+        for name, expr in self._measure_exprs(plan, sources).items():
+            cols.append(f"{expr} AS {self._quote(name)}")
+
+        return cols
+
+    def _measure_exprs(
+        self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]
+    ) -> dict[str, str]:
+        """Map each measure's name to its aggregate expression, without other measures."""
         measure_expr_map: dict[str, str] = {}
         for m in plan.measures:
             if not m.is_derived:
-                measure_expr = self._build_measure_expr(m, sources)
-                cols.append(f"{measure_expr} AS {m.name}")
-                measure_expr_map[m.name] = measure_expr
+                expr = self._build_measure_expr(m, plan, sources)
             else:
                 # Derived: substitute dependencies with their expressions
                 expr = self._substitute_measure_refs(
@@ -647,13 +722,15 @@ class SqlGenerator:
                         if dep in measure_expr_map
                     },
                 )
-                cols.append(f"{expr} AS {m.name}")
-                measure_expr_map[m.name] = expr
+            measure_expr_map[m.name] = expr
 
-        return cols
+        return measure_expr_map
 
     def _build_measure_expr(
-        self, m: ResolvedMeasure, sources: dict[str, SourceDefinition]
+        self,
+        m: ResolvedMeasure,
+        plan: ResolvedPlan,
+        sources: dict[str, SourceDefinition],
     ) -> str:
         """Build the SQL expression for a single measure."""
         expr = self._qualify_expr(m.expr, sources)
@@ -661,11 +738,45 @@ class SqlGenerator:
         # Translate custom functions (median, percentile, count_distinct)
         expr = self._translate_custom_funcs(expr)
 
+        used = {
+            other.name: self._build_measure_expr(other, plan, sources)
+            for other in plan.measures
+            if other.name in m.depends_on
+        }
+        if used:
+            expr = self._substitute_measure_refs(expr, used)
+            if m.filter:
+                expr = self._guard_count_divisors(expr)
+        elif "/" in expr:
+            tree = sqlglot.parse_one(
+                f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
+                read=self.dialect,
+            )
+            expr = self._keep_fractions(tree).expressions[0].sql(dialect=self.dialect)
+
         if m.filter:
-            filter_sql = self._qualify_expr(m.filter, sources)
-            return self._apply_measure_filter(expr, filter_sql)
+            condition = self._qualify_expr(m.filter, sources)
+            return self._apply_measure_filter(expr, condition)
 
         return expr
+
+    def _guard_count_divisors(self, expr: str) -> str:
+        """Divide by NULL instead of 0 where a group without rows has a count of 0."""
+        tree = sqlglot.parse_one(
+            f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
+            read=self.dialect,
+        )
+
+        def _guard(node: exp.Expression) -> exp.Expression:
+            if isinstance(node, exp.Div):
+                divisor = node.expression
+                if divisor.find(exp.Count) and not isinstance(divisor, exp.Nullif):
+                    zero = exp.Literal.number(0)
+                    node.set("expression", exp.Nullif(this=divisor, expression=zero))
+            return node
+
+        guarded = tree.transform(_guard)
+        return expr if guarded == tree else guarded.expressions[0].sql(self.dialect)
 
     def _apply_measure_filter(self, expr: str, filter_sql: str) -> str:
         """Apply a measure-level filter by injecting CASE WHEN into each aggregate."""
@@ -687,27 +798,14 @@ class SqlGenerator:
 
             def _inject_filter(node):
                 """Walk the AST and inject CASE WHEN filter into each aggregate's argument."""
-                if isinstance(node, exp.AggFunc):
-                    if isinstance(node, exp.Count):
-                        count_arg = node.this
-                        if isinstance(count_arg, exp.Star):
-                            node.set(
-                                "this",
-                                _make_case(exp.Literal.number(1)),
-                            )
-                            return node
-                        if (
-                            isinstance(count_arg, exp.Distinct)
-                            and count_arg.expressions
-                        ):
-                            inner = count_arg.expressions[0]
-                            node.set(
-                                "this", exp.Distinct(expressions=[_make_case(inner)])
-                            )
-                            return node
-                    if node.this is not None:
-                        node.set("this", _make_case(node.this))
-                    return node
+                if self._is_aggregate(node):
+                    if isinstance(node, exp.Count) and (
+                        node.this is None or isinstance(node.this, exp.Star)
+                    ):
+                        # COUNT(*) reads no column, so count a constant instead.
+                        node.set("this", exp.Literal.number(1))
+                    for value in self._aggregated_values(node):
+                        value.replace(_make_case(value))
                 return node
 
             transformed = select_expr.transform(_inject_filter)
@@ -721,6 +819,41 @@ class SqlGenerator:
 
         return f"CASE WHEN {filter_sql} THEN {expr} END"
 
+    @staticmethod
+    def _is_aggregate(node: exp.Expression) -> bool:
+        # sqlglot doesn't know every aggregate, such as T-SQL's APPROX_PERCENTILE_CONT.
+        return isinstance(node, exp.AggFunc) or (
+            isinstance(node, exp.Anonymous) and isinstance(node.parent, exp.WithinGroup)
+        )
+
+    @staticmethod
+    def _aggregated_values(agg: exp.Func) -> list[exp.Expression]:
+        """The expressions to make NULL so that `agg` skips a row.
+
+        `PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x)` reads `x`, not its argument.
+        DISTINCT and ORDER BY wrap the argument, so look inside them.
+        """
+        order_keys: list[exp.Expression] = []
+        if isinstance(agg.parent, exp.WithinGroup):
+            order_keys = [key.this for key in agg.parent.expression.expressions]
+            if isinstance(
+                agg, (exp.PercentileCont, exp.PercentileDisc, exp.Mode, exp.Anonymous)
+            ):
+                return order_keys
+
+        value = agg.this
+        if isinstance(value, str):  # ClickHouse: `sumIf(x, c)`, `topK(3)(x)`
+            value = (agg.args.get("params") or agg.expressions or [None])[0]
+        if isinstance(value, exp.Order):
+            order_keys = [key.this for key in value.expressions]
+            value = value.this
+        if isinstance(value, exp.Distinct):
+            value = value.expressions[0]
+        if value is None:
+            return []
+        # With DISTINCT, an ORDER BY key must be the same expression as the argument.
+        return [value, *(key for key in order_keys if key == value)]
+
     def _translate_custom_funcs(self, expr: str) -> str:
         """Translate custom functions: median(), percentile(), count_distinct()."""
         tree = sqlglot.parse_one(
@@ -728,30 +861,21 @@ class SqlGenerator:
             read=self.dialect,
         )
 
-        has_custom = False
-        has_custom = has_custom or any(True for _ in tree.find_all(exp.Median))
-        for node in tree.find_all(exp.Anonymous):
-            if node.name.lower() in ("percentile", "count_distinct"):
-                has_custom = True
-                break
-        if not has_custom:
-            return expr
+        def _percentile_args(node):
+            """The value and fraction of median(), percentile() or PERCENTILE_CONT(x, p)."""
+            if isinstance(node, exp.Median):
+                return node.this, exp.Literal.number("0.5")
+            if isinstance(node, exp.Anonymous) and node.name.lower() == "percentile":
+                return node.expressions if len(node.expressions) == 2 else None
+            # sqlglot writes MEDIAN(x) like this for Athena and MySQL, which don't have it.
+            if isinstance(node, exp.PercentileCont) and node.expression:
+                is_window = isinstance(node.parent, exp.Window)
+                return None if is_window else (node.this, node.expression)
+            return None
 
         def _replace(node):
-            if isinstance(node, exp.Median):
-                col_sql = node.this.sql(dialect=self.dialect)
-                return sqlglot.parse_one(
-                    f"SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY {col_sql})",
-                    read=self.dialect,
-                ).expressions[0]
-            if isinstance(node, exp.Anonymous) and node.name.lower() == "percentile":
-                if len(node.expressions) >= 2:
-                    col_sql = node.expressions[0].sql(dialect=self.dialect)
-                    p_sql = node.expressions[1].sql(dialect=self.dialect)
-                    return sqlglot.parse_one(
-                        f"SELECT PERCENTILE_CONT({p_sql}) WITHIN GROUP (ORDER BY {col_sql})",
-                        read=self.dialect,
-                    ).expressions[0]
+            if args := _percentile_args(node):
+                return self._percentile(*args)
             if (
                 isinstance(node, exp.Anonymous)
                 and node.name.lower() == "count_distinct"
@@ -764,7 +888,50 @@ class SqlGenerator:
             return node
 
         transformed = tree.transform(_replace)
+        if transformed == tree:
+            return expr
         return transformed.expressions[0].sql(dialect=self.dialect)
+
+    def _percentile(
+        self, value: exp.Expression, fraction: exp.Expression
+    ) -> exp.Expression:
+        """The aggregate behind `median(value)` or `percentile(value, fraction)`."""
+        if self.dialect == "mysql":
+            raise ValueError("median() and percentile() are not supported on mysql")
+        value_sql = value.sql(dialect=self.dialect)
+        fraction_sql = fraction.sql(dialect=self.dialect)
+        if self.dialect == "bigquery":
+            # PERCENTILE_CONT only exists as a window function here.
+            step = self._bigquery_quantile(fraction_sql)
+            sql = (
+                f"APPROX_QUANTILES({value_sql}, {_BIGQUERY_QUANTILES})[OFFSET({step})]"
+            )
+        elif self.dialect == "clickhouse":
+            sql = f"quantile({fraction_sql})({value_sql})"
+        elif self.dialect == "sqlite":
+            sql = f"PERCENTILE_CONT({value_sql}, {fraction_sql})"
+        else:
+            # T-SQL's PERCENTILE_CONT is a window function too.
+            approx = "APPROX_" if self.dialect in ("fabric", "tsql") else ""
+            sql = (
+                f"{approx}PERCENTILE_CONT({fraction_sql}) "
+                f"WITHIN GROUP (ORDER BY {value_sql})"
+            )
+        return sqlglot.parse_one(f"SELECT {sql}", read=self.dialect).expressions[0]
+
+    @staticmethod
+    def _bigquery_quantile(fraction_sql: str) -> int:
+        """The step at `fraction_sql`, such as 950 for 0.95."""
+        try:
+            step = Decimal(fraction_sql) * _BIGQUERY_QUANTILES
+        except InvalidOperation:
+            step = None
+        if step is None or step % 1 or not 0 <= step <= _BIGQUERY_QUANTILES:
+            raise ValueError(
+                f"percentile() on bigquery takes a number from 0 to 1 with at most "
+                f"3 decimal places, such as 0.995, not {fraction_sql}"
+            )
+        return int(step)
 
     def _extract_outer_aggregate(self, expr: str) -> tuple[str | None, str | None]:
         """Use AST to extract the outer aggregate function name and inner expression."""
@@ -786,6 +953,31 @@ class SqlGenerator:
                 return func_name, inner
         return None, None
 
+    def _keep_fractions(self, node: exp.Expression) -> exp.Expression:
+        """Divide totals without losing digits, as `/` does between integers.
+
+        ClickHouse gives a decimal quotient the scale of the decimal, and MySQL
+        rounds one between integers to four digits.
+
+        A division inside an aggregate, such as `sum(cents / 100)`, stays as written.
+        """
+        typed_division = Dialect.get_or_raise(self.dialect).TYPED_DIVISION
+        if typed_division or self.dialect in ("clickhouse", "mysql"):
+            for div in list(node.find_all(exp.Div)):
+                if not div.find_ancestor(exp.AggFunc):
+                    # `1e0` rather than `1.0`: Athena rounds a decimal quotient to
+                    # the scale of its operands.
+                    one = exp.Literal.number("1e0")
+                    div.set("this", exp.Mul(this=div.this, expression=one))
+        return node
+
+    def _parse_operand(self, expr: str) -> exp.Expression:
+        """Parse an expression to inline into another, e.g. `a - b` into `x / c`."""
+        node = sqlglot.parse_one(f"SELECT {expr}", read=self.dialect).expressions[0]
+        if isinstance(node, (exp.Binary, exp.Predicate, exp.Not)):
+            return exp.paren(node, copy=False)
+        return node
+
     def _substitute_measure_refs(self, expr: str, replacements: dict[str, str]) -> str:
         """Replace bare measure name references in an expression using AST transform."""
         if not replacements:
@@ -794,6 +986,7 @@ class SqlGenerator:
             f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
             read=self.dialect,
         )
+        self._keep_fractions(tree)
 
         def _replace(node):
             if (
@@ -801,10 +994,7 @@ class SqlGenerator:
                 and not node.table
                 and node.name in replacements
             ):
-                replacement_sql = replacements[node.name]
-                return sqlglot.parse_one(
-                    f"SELECT {replacement_sql}", read=self.dialect
-                ).expressions[0]
+                return self._parse_operand(replacements[node.name])
             return node
 
         transformed = tree.transform(_replace)
@@ -814,24 +1004,10 @@ class SqlGenerator:
         self,
         join: ResolvedJoin,
         sources: dict[str, SourceDefinition],
-        plan: ResolvedPlan,
     ) -> str:
-        join_type = "LEFT JOIN" if plan.include_empty else "JOIN"
-        # If to_source is an alias, resolve the actual source for the table ref
-        actual_source = self._alias_map.get(join.to_source, join.to_source)
-        if actual_source != join.to_source:
-            # This is an aliased join: JOIN actual_table AS alias
-            src = sources.get(actual_source)
-            if src and src.is_table_source and src.table:
-                join_ref = f"{src.table} AS {join.to_source}"
-            else:
-                join_ref = f"{actual_source} AS {join.to_source}"
-        else:
-            join_ref = self._source_ref(join.to_source, sources)
-        on_clause = _build_on_clause(
-            join.from_source, join.from_column, join.to_source, join.to_column
-        )
-        return f"{join_type} {join_ref} ON {on_clause}"
+        join_ref = self._source_ref(join.to_source, sources)
+        on = self._expand_computed_columns(join.on, sources)
+        return f"LEFT JOIN {join_ref} ON {on}"
 
     def _build_group_by_exprs(
         self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]
@@ -848,6 +1024,8 @@ class SqlGenerator:
         "month": "%Y-%m-01",
         "day": "%Y-%m-%d",
         "hour": "%Y-%m-%d %H:00:00",
+        "minute": "%Y-%m-%d %H:%M:00",
+        "second": "%Y-%m-%d %H:%M:%S",
         "quarter": None,
         "week": None,
     }
@@ -864,6 +1042,9 @@ class SqlGenerator:
     _WEEKDAYS = frozenset(
         {"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"}
     )
+    _VALID_GRAINS = frozenset(
+        {"year", "quarter", "month", "week", "day", "hour", "minute", "second"}
+    )
 
     def _bigquery_date_part(self, granularity: str) -> str:
         # BigQuery spells a week starting on a given weekday as WEEK(MONDAY),
@@ -877,30 +1058,54 @@ class SqlGenerator:
     def _time_trunc(self, granularity: str, field: str) -> str:
         """Generate dialect-appropriate time truncation expression."""
         g = granularity.lower()
+        # The grain is interpolated into raw SQL below, so only the fixed set of
+        # known grains (plus BigQuery's week_<weekday>) is ever allowed here;
+        # anything else is rejected before it can reach the SQL string.
+        if g not in self._VALID_GRAINS and not (
+            g.startswith("week_") and g[len("week_") :] in self._WEEKDAYS
+        ):
+            raise self._unsupported_grain(g)
         if self.dialect == "sqlite":
             return self._sqlite_time_trunc(g, field)
         if self.dialect == "bigquery":
+            # A bare WEEK starts on Sunday here, and on Monday in the other dialects.
+            g = "week_monday" if g == "week" else g
             return f"DATE_TRUNC({field}, {self._bigquery_date_part(g)})"
         if self.dialect == "mysql":
             return self._mysql_time_trunc(g, field)
+        if g.startswith("week_"):
+            # Only BigQuery has WEEK(<weekday>); DATE_TRUNC('week_monday', ...)
+            # is rejected by Postgres, DuckDB and the rest.
+            raise self._unsupported_grain(g)
+        if g == "week" and self.dialect == "tsql":
+            # SQL Server's WEEK starts on the day set by DATEFIRST, Sunday by default.
+            return f"DATETRUNC(ISO_WEEK, {field})"
+        if g == "week" and self.dialect == "snowflake":
+            # Snowflake's WEEK starts on the day set by WEEK_START, if there is one.
+            return (
+                f"DATEADD('day', 1 - DAYOFWEEKISO({field}), DATE_TRUNC('day', {field}))"
+            )
         return f"DATE_TRUNC('{g}', {field})"
+
+    def _unsupported_grain(self, granularity: str) -> ValueError:
+        return ValueError(
+            f"Granularity '{granularity}' is not supported on {self.dialect}"
+        )
 
     def _sqlite_time_trunc(self, granularity: str, field: str) -> str:
         """SQLite time truncation using strftime / date arithmetic."""
         fmt = self._SQLITE_STRFTIME.get(granularity)
         if fmt is not None:
-            return f"DATE(STRFTIME('{fmt}', {field}))"
+            return f"STRFTIME('{fmt}', {field})"
         if granularity == "quarter":
             return (
                 f"DATE(STRFTIME('%Y', {field}) || '-' || "
                 f"PRINTF('%02d', ((CAST(STRFTIME('%m', {field}) AS INTEGER) - 1) / 3) * 3 + 1) || '-01')"
             )
         if granularity == "week":
-            return f"DATE({field}, 'weekday 1', '-7 days')"
-        logger.warning(
-            "Unsupported SQLite granularity '%s', returning raw field", granularity
-        )
-        return field
+            # 'weekday 1' leaves a Monday unchanged, so step back before it, not after.
+            return f"DATE({field}, '-6 days', 'weekday 1')"
+        raise self._unsupported_grain(granularity)
 
     _MYSQL_DATE_FORMAT: dict[str, str] = {
         "year": "%Y-01-01",
@@ -909,6 +1114,8 @@ class SqlGenerator:
         "week": "%Y-%m-%d",
         "day": "%Y-%m-%d",
         "hour": "%Y-%m-%d %H:00:00",
+        "minute": "%Y-%m-%d %H:%i:00",
+        "second": "%Y-%m-%d %H:%i:%s",
     }
 
     def _mysql_time_trunc(self, granularity: str, field: str) -> str:
@@ -922,11 +1129,12 @@ class SqlGenerator:
             return f"DATE(DATE_SUB({field}, INTERVAL WEEKDAY({field}) DAY))"
         fmt = self._MYSQL_DATE_FORMAT.get(granularity)
         if fmt is not None:
-            return f"DATE(DATE_FORMAT({field}, '{fmt}'))"
-        logger.warning(
-            "Unsupported MySQL granularity '%s', returning raw field", granularity
-        )
-        return field
+            formatted = f"DATE_FORMAT({field}, '{fmt}')"
+            # DATE() would drop the time of day.
+            if granularity in ("hour", "minute", "second"):
+                return formatted
+            return f"DATE({formatted})"
+        raise self._unsupported_grain(granularity)
 
     def _colliding_dim_leaves(self, dims: list[QueryDimension]) -> set[str]:
         leaves = [d.field.split(".")[-1] if "." in d.field else d.field for d in dims]
@@ -937,308 +1145,154 @@ class SqlGenerator:
     ) -> str:
         leaf = dim.field.split(".")[-1] if "." in dim.field else dim.field
         if colliding_leaves and leaf in colliding_leaves:
-            alias = dim.field.replace(".", "_")
+            alias = to_alias(dim.field)
         else:
             alias = leaf
         if dim.granularity:
-            alias = f"{alias}_{dim.granularity}"
-        return alias
+            alias = f"{alias.strip('"`[]')}_{dim.granularity}"
+        already_quoted = alias[0] in '"`['
+        return alias if already_quoted else self._quote(alias)
+
+    def _build_order_by(self, plan: ResolvedPlan) -> str:
+        """Build ORDER BY for the requested fields, with groups without data last.
+
+        An ascending dimension keeps the database's own NULL order. sqlglot would
+        write it as a CASE on the dimension's expression, which MySQL rejects for a
+        computed one such as a month, and SQL Server rejects with SELECT DISTINCT.
+        """
+        measures = {self._quote(m.name) for m in plan.measures}
+        order_parts = []
+        for ob in plan.order_by:
+            part = self._resolve_order_field(ob.field, plan)
+            is_measure = part in measures
+            descending = ob.direction.lower() != "asc"
+            if descending:
+                part += f" {ob.direction.upper()}"
+            if descending or is_measure:
+                part += " NULLS LAST"
+            order_parts.append(part)
+        return "ORDER BY " + ", ".join(order_parts)
 
     def _resolve_order_field(self, field: str, plan: ResolvedPlan) -> str:
         colliding = self._colliding_dim_leaves(plan.dimensions)
-        field_lower = field.lower()
+        field_lower = _unquoted(field)
         for measure in plan.measures:
-            if field_lower == measure.name.lower():
-                return measure.name
-            if field_lower == measure.expr.lower():
-                return measure.name
-            if measure.qualified_ref and field_lower == measure.qualified_ref.lower():
-                return measure.name
-            if (
-                measure.source_name not in {"__derived__", ""}
-                and field_lower == f"{measure.source_name}.{measure.name}".lower()
-            ):
-                return measure.name
+            names = [measure.name]
+            if measure.qualified_ref:
+                names.append(measure.qualified_ref)
+            if not measure.is_derived:
+                names.append(f"{measure.source_name}.{measure.name}")
+            if field_lower in map(_unquoted, names):
+                return self._quote(measure.name)
+        for measure in plan.measures:
+            # `sum(orders.amount)` is not the predefined sum of the paid orders.
+            if measure.provenance == Provenance.VERIFIED and measure.filter:
+                continue
+            if field_lower == _unquoted(measure.original_expr or measure.expr):
+                return self._quote(measure.name)
 
         for dim in plan.dimensions:
             alias = self._dimension_alias(dim, colliding)
-            if field_lower == dim.field.lower() or field_lower == alias.lower():
+            if field_lower == _unquoted(dim.field) or field_lower == _unquoted(alias):
                 return alias
 
         raise ValueError(
             f"ORDER BY field '{field}' is not a recognized measure or dimension in this query"
         )
 
-    def _collect_cte_target_sources(
-        self,
-        group: MeasureGroup,
-        plan: ResolvedPlan,
-        dim_keys: list[dict] | None = None,
-    ) -> set[str]:
-        """Collect sources needed for this CTE — only safely reachable ones."""
-        safe_adj = self._build_safe_adjacency(plan)
-        target_sources: set[str] = set()
-
-        # Only include dimension sources reachable via safe edges
-        dims_to_check = (
-            dim_keys
-            if dim_keys is not None
-            else [{"expr": dim.field} for dim in plan.dimensions]
-        )
-        for dk in dims_to_check:
-            dim_sources = self._parser.extract_source_refs(dk["expr"])
-            for ds in dim_sources:
-                if ds == group.source_name:
-                    target_sources.add(ds)
-                    continue
-                path = self._find_join_path_steps(group.source_name, ds, safe_adj)
-                if path is not None:
-                    target_sources.add(ds)
-
-        known_sources = set(target_sources)
-        known_sources.add(group.source_name)
-        for filter_expr in plan.where_filters:
-            filter_sources = self._parser.extract_source_refs(filter_expr)
-            if not filter_sources or filter_sources & known_sources:
-                for fs in filter_sources:
-                    if fs == group.source_name:
-                        target_sources.add(fs)
-                        continue
-                    path = self._find_join_path_steps(group.source_name, fs, safe_adj)
-                    if path is not None:
-                        target_sources.add(fs)
-                        known_sources.add(fs)
-
-        # Include sources from measure-level filters
+    def _group_joins(
+        self, group: MeasureGroup, plan: ResolvedPlan
+    ) -> list[ResolvedJoin]:
+        """The joins that one pre-aggregation reads, without repeating its rows."""
+        if group is plan.empty_groups:
+            return group.joins
+        exprs = [dim.field for dim in plan.dimensions] + plan.where_filters
         for m in group.measures:
-            if m.filter:
-                filter_sources = self._parser.extract_source_refs(m.filter)
-                for fs in filter_sources:
-                    if fs == group.source_name:
-                        target_sources.add(fs)
-                        continue
-                    path = self._find_join_path_steps(group.source_name, fs, safe_adj)
-                    if path is not None:
-                        target_sources.add(fs)
-                        known_sources.add(fs)
+            exprs += [m.expr, m.filter or ""]
+        targets = set().union(*map(self._parser.extract_source_refs, exprs))
 
-        # Include sources from measure expressions themselves
-        for m in group.measures:
-            measure_sources = self._parser.extract_source_refs(m.expr)
-            for ms in measure_sources:
-                if ms == group.source_name or ms in known_sources:
-                    target_sources.add(ms)
-                    continue
-                path = self._find_join_path_steps(group.source_name, ms, safe_adj)
-                if path is not None:
-                    target_sources.add(ms)
-                    known_sources.add(ms)
-
-        return target_sources
-
-    def _build_safe_adjacency(
-        self, plan: ResolvedPlan
-    ) -> dict[str, list[tuple[str, ResolvedJoin]]]:
-        """Build adjacency graph using only many_to_one and one_to_one edges."""
-        adjacency: dict[str, list[tuple[str, ResolvedJoin]]] = {}
-        for join in plan.joins:
-            if join.relationship in ("many_to_one", "one_to_one"):
-                adjacency.setdefault(join.from_source, []).append(
-                    (join.to_source, join)
+        joins: list[ResolvedJoin] = []
+        for target in sorted(targets):
+            path = self._safe_path(group, target)
+            if path is None:
+                raise ValueError(
+                    f"Aggregate locality cannot safely reach '{target}' from "
+                    f"'{group.source_name}' without traversing one_to_many edges"
                 )
-            if RELATIONSHIP_INVERSE[join.relationship] in ("many_to_one", "one_to_one"):
-                adjacency.setdefault(join.to_source, []).append(
-                    (join.from_source, join)
-                )
-        return adjacency
+            joins += [join for join in path if join not in joins]
+        return joins
+
+    @staticmethod
+    def _safe_path(group: MeasureGroup, target: str) -> list[ResolvedJoin] | None:
+        """The joins from the group's source to `target`, if none repeats rows."""
+        by_target = {join.to_source: join for join in group.joins}
+        path: list[ResolvedJoin] = []
+        while target != group.source_name:
+            join = by_target.get(target)
+            if join is None or join.relationship == "one_to_many":
+                return None
+            path.insert(0, join)
+            target = join.from_source
+        return path
 
     def _resolve_having_for_locality(
         self,
         filter_expr: str,
         plan: ResolvedPlan,
-        measure_cte_map: dict[str, str],
-        derived_expr_map: dict[str, str] | None = None,
+        result_alias: str,
+        derived_expr_map: dict[str, str],
     ) -> str:
-        """Rewrite HAVING filter to reference CTE output columns.
+        """Rewrite HAVING filter to reference CTE output columns."""
+        fills_gaps = len(plan.measure_groups) > 1
 
-        Handles: raw aggregates (sum(orders.amount)), predefined measure refs
-        (orders.revenue), bare measure names, derived measure names (inlined),
-        and case-insensitive matching.
-        """
-        # Build comprehensive replacement map
-        replacement_map: dict[str, str] = {}
-        for m in plan.measures:
+        values: dict[str, exp.Expression] = {}
+        for m in plan.measures + plan.filter_measures:
             if m.is_derived:
-                # For derived measures, inline the full expression so the outer
-                # WHERE clause doesn't reference a SELECT alias (which is illegal).
-                if derived_expr_map and m.name in derived_expr_map:
-                    replacement_map[m.name.lower()] = f"({derived_expr_map[m.name]})"
+                # Inline it: a WHERE clause can't read a SELECT alias.
+                operand = self._parse_operand(derived_expr_map[m.name])
+                values[m.name] = exp.paren(operand.unnest())
                 continue
-            cte_alias = measure_cte_map.get(m.name)
-            if not cte_alias:
-                continue
-            # In multi-CTE (FULL JOIN) mode, NULL from unmatched rows should
-            # be treated as 0 so that filters like "count(x) = 0" work.
-            if len(plan.measure_groups) > 1:
-                cte_ref = f"COALESCE({cte_alias}.{m.name}, 0)"
-            else:
-                cte_ref = f"{cte_alias}.{m.name}"
-            replacement_map[m.expr.lower()] = cte_ref
-            if m.qualified_ref:
-                replacement_map[m.qualified_ref.lower()] = cte_ref
-            elif m.source_name and m.source_name not in ("__derived__", ""):
-                replacement_map[f"{m.source_name}.{m.name}".lower()] = cte_ref
-            replacement_map[m.name.lower()] = cte_ref
-
-        # AST-based rewriting for robustness
-        try:
-            condition = parse_predicate(filter_expr, self.dialect)
-
-            def _rewrite(node):
-                if isinstance(node, (exp.AggFunc, exp.Anonymous)):
-                    node_sql = node.sql(dialect=self.dialect).lower()
-                    if node_sql in replacement_map:
-                        return sqlglot.parse_one(
-                            f"SELECT {replacement_map[node_sql]}", read=self.dialect
-                        ).expressions[0]
-                if isinstance(node, exp.Column):
-                    if node.table:
-                        ref = f"{node.table}.{node.name}".lower()
-                        if ref in replacement_map:
-                            return sqlglot.parse_one(
-                                f"SELECT {replacement_map[ref]}", read=self.dialect
-                            ).expressions[0]
-                    if not node.table and node.name.lower() in replacement_map:
-                        return sqlglot.parse_one(
-                            f"SELECT {replacement_map[node.name.lower()]}",
-                            read=self.dialect,
-                        ).expressions[0]
-                return node
-
-            transformed = condition.transform(_rewrite)
-            return transformed.sql(dialect=self.dialect)
-        except Exception:
-            logger.debug(
-                "AST-based HAVING rewrite failed for locality filter, falling back to regex: %s",
-                filter_expr,
+            values[m.name] = self._parse_operand(
+                f"{result_alias}.{self._quote(m.name)}"
             )
-            import re as _re
-
-            result = filter_expr
-            for pattern, replacement in sorted(
-                replacement_map.items(), key=lambda x: -len(x[0])
-            ):
-                result = _re.sub(
-                    _re.escape(pattern), replacement, result, flags=_re.IGNORECASE
-                )
-            return result
-
-    def _build_group_join_steps(
-        self,
-        source_name: str,
-        target_sources: set[str],
-        plan: ResolvedPlan,
-    ) -> list[tuple[ResolvedJoin, str]]:
-        if not target_sources:
-            return []
-
-        adjacency: dict[str, list[tuple[str, ResolvedJoin]]] = {}
-        for join in plan.joins:
-            if join.relationship in ("many_to_one", "one_to_one"):
-                adjacency.setdefault(join.from_source, []).append(
-                    (join.to_source, join)
-                )
-            if RELATIONSHIP_INVERSE[join.relationship] in ("many_to_one", "one_to_one"):
-                adjacency.setdefault(join.to_source, []).append(
-                    (join.from_source, join)
+            # With several facts, NULL from a fact without the group should
+            # be treated as 0 so that filters like "count(x) = 0" work.
+            if fills_gaps and self._is_zero_without_rows(m):
+                values[m.name] = exp.Coalesce(
+                    this=values[m.name], expressions=[exp.Literal.number(0)]
                 )
 
-        steps: list[tuple[ResolvedJoin, str]] = []
-        seen_edges: set[tuple[str, str, str, str]] = set()
+        condition = self._replace_measures(filter_expr, plan, values)
+        if fills_gaps:
+            self._guard_filled_divisors(condition)
+        return condition.sql(dialect=self.dialect)
 
-        for target in sorted(target_sources - {source_name}):
-            path_steps = self._find_join_path_steps(source_name, target, adjacency)
-            if not path_steps:
-                raise ValueError(
-                    f"Aggregate locality cannot safely reach '{target}' from "
-                    f"'{source_name}' without traversing one_to_many edges"
-                )
-            for join, next_source in path_steps:
-                edge_key = (
-                    join.from_source,
-                    join.to_source,
-                    join.from_column,
-                    join.to_column,
-                )
-                if edge_key in seen_edges:
-                    continue
-                seen_edges.add(edge_key)
-                steps.append((join, next_source))
+    @staticmethod
+    def _guard_filled_divisors(condition: exp.Expression) -> None:
+        """Divide by NULL where a total is 0, as it is for a fact without the group."""
+        for node in list(condition.find_all(exp.Div, exp.Mod)):
+            divisor = node.expression
+            if divisor.find(exp.Column) and not isinstance(divisor, exp.Nullif):
+                zero = exp.Literal.number(0)
+                node.set("expression", exp.Nullif(this=divisor, expression=zero))
 
-        return steps
-
-    def _find_join_path_steps(
-        self,
-        start: str,
-        target: str,
-        adjacency: dict[str, list[tuple[str, ResolvedJoin]]],
-    ) -> list[tuple[ResolvedJoin, str]]:
-        if start == target:
-            return []
-
-        queue = [start]
-        parents: dict[str, tuple[str | None, ResolvedJoin | None]] = {
-            start: (None, None)
-        }
-
-        while queue:
-            current = queue.pop(0)
-            if current == target:
-                break
-
-            for next_source, join in adjacency.get(current, []):
-                if next_source in parents:
-                    continue
-                parents[next_source] = (current, join)
-                queue.append(next_source)
-
-        if target not in parents:
-            return []
-
-        steps: list[tuple[ResolvedJoin, str]] = []
-        current = target
-        while current != start:
-            parent, join = parents[current]
-            if parent is None or join is None:
-                break
-            steps.append((join, current))
-            current = parent
-
-        steps.reverse()
-        return steps
+    def _sources_every_group_joins(self, plan: ResolvedPlan) -> list[str]:
+        """Sources whose columns can split the measures of every group."""
+        return [
+            source
+            for source in sorted(plan.sources_used)
+            if all(
+                self._safe_path(group, source) is not None
+                for group in plan.measure_groups
+            )
+        ]
 
     def _source_ref(self, name: str, sources: dict[str, SourceDefinition]) -> str:
-        """Get the FROM reference for a source (table or CTE name)."""
-        qname = _qi(name)
-        src = sources.get(name)
-        if not src and name in self._alias_map:
-            actual_name = self._alias_map[name]
-            actual_src = sources.get(actual_name)
-            if actual_src is None:
-                raise ValueError(
-                    f"Cannot generate SQL: alias '{name}' refers to source "
-                    f"'{actual_name}', which is not defined"
-                )
-            if actual_src.is_table_source and actual_src.table:
-                return f"{actual_src.table} AS {qname}"
-            if actual_src.is_sql_source:
-                return f"{_qi(actual_name)} AS {qname}"
-            return f"{_qi(actual_name)} AS {qname}"
-        if not src:
+        """The table to read for a source or a join alias, under that name."""
+        src = sources.get(name) or sources.get(self._alias_map.get(name, name))
+        if src is None:
             raise ValueError(f"Cannot generate SQL: source '{name}' is not defined")
-        if src.is_sql_source:
-            return qname  # references the CTE
-        return f"{src.table} AS {qname}" if src.table else qname
+        return f"{_table_ref(src, self.dialect)} AS {self._quote(name)}"
 
     # ── Computed column expansion ─────────────────────────────────────
 
@@ -1257,37 +1311,80 @@ class SqlGenerator:
     ) -> dict[str, str]:
         """Build a lookup from 'source.column' to qualified expression for computed columns."""
         result: dict[str, str] = {}
-        for src_name, src in sources.items():
+        aliased = {
+            alias: sources[name]
+            for alias, name in self._alias_map.items()
+            if name in sources
+        }
+        for src_name, src in {**aliased, **sources}.items():
             col_names = {c.name for c in src.columns}
+            quoted = self._quoted_columns(src)
             for col in src.columns:
                 if col.expr is None:
                     continue
                 qualified = self._qualify_bare_refs_in_expr(
-                    col.expr, src_name, col_names
+                    col.expr,
+                    src.name,
+                    src_name,
+                    col_names,
+                    {*sources, *self._alias_map},
+                    quoted,
                 )
                 result[f"{src_name}.{col.name}"] = f"({qualified})"
         return result
 
+    def _quoted_columns(self, src: SourceDefinition) -> dict[str, exp.Identifier]:
+        """Columns whose `expr` only puts quotes around their own name."""
+        quoted = {}
+        for col in src.columns:
+            if col.expr == exp.to_identifier(col.name, quoted=True).sql(self.dialect):
+                quoted[col.name] = exp.to_identifier(col.name, quoted=True)
+        return quoted
+
     def _qualify_bare_refs_in_expr(
-        self, expr: str, source_name: str, col_names: set[str]
+        self,
+        expr: str,
+        source_name: str,
+        query_name: str,
+        col_names: set[str],
+        tables: set[str],
+        quoted: dict[str, exp.Identifier],
     ) -> str:
-        """Qualify bare column references in a computed column expression with the source name."""
+        """Point a computed column at `query_name`, the source or its join alias."""
         try:
             tree = sqlglot.parse_one(
                 f"SELECT {quote_reserved_identifiers(expr, self.dialect)}",
                 read=self.dialect,
             )
 
+            source = source_identifier(query_name, self.dialect)
+
+            # On BigQuery `a`.`b` is a path into a STRUCT, unless `a` is a table.
+            root = tree.expressions[0]
+            head = root
+            while isinstance(head, exp.Dot):
+                head = head.this
+            if (
+                self.dialect == "bigquery"
+                and isinstance(head, exp.Column)
+                and head.table
+                and head.parts[0].name.lower() not in {t.lower() for t in tables}
+            ):
+                return f"{source.sql(self.dialect)}.{root.sql(self.dialect)}"
+
             def _qualify(node: exp.Expression) -> exp.Expression:
+                # Declared names have no dot, so a dotted identifier is a physical column.
                 if (
                     isinstance(node, exp.Column)
                     and not node.table
-                    and node.name in col_names
+                    and (node.name in col_names or "." in node.name)
                 ):
-                    return exp.Column(
-                        this=node.this.copy(),
-                        table=exp.to_identifier(source_name),
-                    )
+                    name = quoted.get(node.name, node.this)
+                    return exp.Column(this=name.copy(), table=source.copy())
+                if isinstance(node, exp.Column) and node.table == source_name:
+                    name = quoted.get(node.name, node.this)
+                    node.set("this", name.copy())
+                    node.set("table", source.copy())
                 return node
 
             transformed = tree.transform(_qualify)
@@ -1336,6 +1433,17 @@ class SqlGenerator:
         """Expand computed column references in expressions."""
         return self._expand_computed_columns(expr, sources)
 
+    def _and_join(self, clauses: list[str]) -> str:
+        """Combine filters with AND, keeping `a OR b` as one condition."""
+        if len(clauses) == 1:
+            return clauses[0]
+        return " AND ".join(
+            f"({c})"
+            if isinstance(parse_predicate(c, self.dialect), (exp.Or, exp.Xor))
+            else c
+            for c in clauses
+        )
+
     def _qualify_filter(
         self, f: str, sources: dict[str, SourceDefinition], plan: ResolvedPlan
     ) -> str:
@@ -1345,66 +1453,60 @@ class SqlGenerator:
     def _expand_having_filter(
         self, f: str, plan: ResolvedPlan, sources: dict[str, SourceDefinition]
     ) -> str:
-        """Expand predefined measure references in HAVING filters to aggregate expressions.
+        """Expand the measures and totals that a HAVING filter reads.
 
         e.g., 'orders.revenue > 1000' → 'SUM(orders.amount) > 1000'
         when revenue is a predefined measure with expr='sum(amount)'.
         """
-        # Build a map of qualified measure ref → SQL aggregate expression
-        measure_expr_map: dict[str, str] = {}
-        for m in plan.measures:
-            if m.source_name and m.source_name != "__derived__":
-                if not m.is_derived:
-                    if m.qualified_ref:
-                        measure_expr_map[m.qualified_ref] = self._build_measure_expr(
-                            m, sources
-                        )
-                    qualified_ref = f"{m.source_name}.{m.name}"
-                    measure_expr_map[qualified_ref] = self._build_measure_expr(
-                        m, sources
-                    )
-            # Also map bare measure name for unqualified references
+        values = {
+            name: self._parse_operand(expr)
+            for name, expr in self._measure_exprs(plan, sources).items()
+        }
+        for m in plan.filter_measures:
+            expr = self._build_measure_expr(m, plan, sources)
+            values[m.name] = self._parse_operand(expr)
+        condition = self._replace_measures(f, plan, values)
+        return condition.sql(dialect=self.dialect)
+
+    def _replace_measures(
+        self,
+        filter_expr: str,
+        plan: ResolvedPlan,
+        values: dict[str, exp.Expression],
+    ) -> exp.Expression:
+        """Put `values`, by measure name, where a filter reads a measure.
+
+        A filter names a measure in any letter case, or writes out its aggregate.
+        """
+        aggregates: dict[str, exp.Expression] = {}
+        names: dict[str, exp.Expression] = {}
+        for m in plan.measures + plan.filter_measures:
+            value = values[m.name]
             if not m.is_derived:
-                measure_expr_map[m.name] = self._build_measure_expr(m, sources)
+                if m.filter is None:
+                    call = parse_predicate(m.expr, self.dialect)
+                    aggregates[aggregate_key(call, self.dialect)] = value
+                names[f"{m.source_name}.{m.name}".lower()] = value
+            if m.qualified_ref:
+                names[m.qualified_ref.lower()] = value
+            names[m.name.lower()] = value
 
-        if not measure_expr_map:
-            return f
+        def _replace(node: exp.Expression) -> exp.Expression:
+            if isinstance(node, exp.Query) or node.find_ancestor(exp.Query):
+                return node  # a subquery reads its own tables
+            if isinstance(
+                node, (exp.AggFunc, exp.Anonymous, exp.Filter, exp.WithinGroup)
+            ):
+                value = aggregates.get(aggregate_key(node, self.dialect))
+            elif isinstance(node, exp.Column):
+                ref = f"{node.table}.{node.name}" if node.table else node.name
+                value = names.get(ref.lower())
+            else:
+                value = None
+            return value.copy() if value else node
 
-        # Use AST to find and replace column references matching measure names
-        try:
-            condition = parse_predicate(f, self.dialect)
-
-            changed = False
-
-            def _replace(node):
-                nonlocal changed
-                if isinstance(node, exp.Column):
-                    table = node.table
-                    col_name = node.name
-                    if table:
-                        qualified = f"{table}.{col_name}"
-                        if qualified in measure_expr_map:
-                            changed = True
-                            return sqlglot.parse_one(
-                                f"SELECT {measure_expr_map[qualified]}",
-                                read=self.dialect,
-                            ).expressions[0]
-                    elif col_name in measure_expr_map:
-                        changed = True
-                        return sqlglot.parse_one(
-                            f"SELECT {measure_expr_map[col_name]}",
-                            read=self.dialect,
-                        ).expressions[0]
-                return node
-
-            new_where = condition.transform(_replace)
-            if changed:
-                return new_where.sql(dialect=self.dialect)
-        except Exception:
-            logger.debug(
-                "AST-based HAVING expansion failed, returning filter unchanged: %s", f
-            )
-        return f
+        condition = self._keep_fractions(parse_predicate(filter_expr, self.dialect))
+        return condition.transform(_replace)
 
     def _transpile(self, outer_sql: str) -> str:
         """Normalize the outer scaffold for the target dialect.

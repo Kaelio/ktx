@@ -95,7 +95,7 @@ describe('formal metadata relationship collection', () => {
       }),
     ]);
     expect(result.skipped).toEqual([]);
-    expect(result.acceptedIds).toEqual(new Set(['orders:orders.account_id->accounts:accounts.id']));
+    expect(result.isDeclared(formalRelationship({ source: 'inferred' }))).toBe(true);
   });
 
   it('skips duplicate and invalid formal relationships with reasons', () => {

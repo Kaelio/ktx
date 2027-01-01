@@ -21,7 +21,7 @@ const apiCredentialsSchema = z
 const vertexProviderSchema = z
   .strictObject({
     project: z.string().min(1).optional().describe('Google Cloud project ID hosting the Vertex AI endpoint.'),
-    location: z.string().min(1).describe('Vertex AI region (e.g. "us-east5"). Required whenever the vertex provider block is present.'),
+    location: z.string().min(1).describe('Vertex AI model location: a region such as europe-west1, the eu or us multi-region, or global. Required whenever the vertex provider block is present.'),
   })
   .describe('Google Vertex AI provider configuration.');
 
@@ -164,7 +164,6 @@ const scanEnrichmentSchema = z
       .enum(KTX_ENRICHMENT_MODES)
       .default('none')
       .describe('Column/table enrichment mode. "none" disables enrichment; "deterministic" uses local heuristics; "llm" calls the configured LLM provider.'),
-    embeddings: embeddingSchema.optional().describe('Optional embedding override for enrichment-time vectorization. Falls back to ingest.embeddings when omitted.'),
   })
   .describe('Schema-scan enrichment: how columns and tables are described.');
 
@@ -213,7 +212,7 @@ const scanRelationshipsSchema = z
       .int()
       .positive()
       .default(600_000)
-      .describe('Wall-clock budget (ms) for the whole relationship-detection stage. Checked at table-profile, LLM-proposal, candidate-validation, and composite-probe boundaries; above the per-query deadline. On exhaustion the stage stops scheduling new work and returns the relationships found so far, marked partial. Raise it to trigger a fresher, fuller run.'),
+      .describe('Wall-clock budget (ms) for the whole relationship-detection stage. Checked at table-profile, LLM-proposal, candidate-validation, composite-probe, and value-listing boundaries; above the per-query deadline. On exhaustion the stage stops scheduling new work and returns the relationships found so far, marked partial. Raise it to trigger a fresher, fuller run.'),
   })
   .describe('Schema-scan relationship discovery and validation tunables.');
 

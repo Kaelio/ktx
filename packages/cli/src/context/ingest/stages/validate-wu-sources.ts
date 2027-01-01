@@ -33,7 +33,8 @@ export function hasBlockingWuSourceIssue(source: InvalidWuSource): boolean {
   return issues.some((issue) => issue.kind === 'source_validation');
 }
 
-type LoadedSource = Awaited<ReturnType<SlValidationDeps['semanticLayerService']['loadAllSources']>>['sources'][number];
+type LoadedSources = Awaited<ReturnType<SlValidationDeps['semanticLayerService']['loadAllSources']>>;
+type LoadedSource = LoadedSources['sources'][number];
 
 function uniqueTouchedSources(sources: TouchedSlSource[]): TouchedSlSource[] {
   const seen = new Set<string>();
@@ -99,11 +100,13 @@ function expandWithExistingJoinNeighbors(
  * a touched source must resolve, and no source may be left joining to a name
  * this change set removed. Pre-existing dangling joins on untouched sources
  * are out of scope — they must not block unrelated work. Resolution is the
- * Python engine's: exact source-name match within the connection.
+ * Python engine's: exact source-name match within the connection. A target
+ * whose file did not load is not missing: the join works again once it loads.
  */
 function findJoinTargetIssues(
   touched: TouchedSlSource[],
   sourcesByConnection: Map<string, LoadedSource[]>,
+  unloadedByConnection: Map<string, LoadedSources['unloadedSources']>,
 ): Map<string, WuValidationIssue[]> {
   const issuesBySource = new Map<string, WuValidationIssue[]>();
   const touchedByConnection = new Map<string, Set<string>>();
@@ -118,7 +121,11 @@ function findJoinTargetIssues(
     if (!touchedNames || touchedNames.size === 0) {
       continue;
     }
-    const existingNames = sources.map((source) => source.name);
+    const unloadedSources = unloadedByConnection.get(connectionId) ?? [];
+    if (unloadedSources.includes(null)) {
+      continue;
+    }
+    const existingNames = [...sources.map((source) => source.name), ...unloadedSources.filter((name) => name !== null)];
     for (const source of sources) {
       const sourceIsTouched = touchedNames.has(source.name);
       const candidateJoins = sourceIsTouched
@@ -150,17 +157,35 @@ export async function validateWuTouchedSources(
   }
 
   const sourcesByConnection = new Map<string, LoadedSource[]>();
+  const unloadedByConnection = new Map<string, LoadedSources['unloadedSources']>();
   for (const connectionId of new Set(touched.map((source) => source.connectionId))) {
-    const { sources } = await deps.semanticLayerService.loadAllSources(connectionId);
+    const { sources, unloadedSources } = await deps.semanticLayerService.loadAllSources(connectionId);
     sourcesByConnection.set(connectionId, sources);
+    unloadedByConnection.set(connectionId, unloadedSources);
   }
 
   const expanded = expandWithExistingJoinNeighbors(touched, sourcesByConnection);
-  const joinTargetIssues = findJoinTargetIssues(touched, sourcesByConnection);
+  const joinTargetIssues = findJoinTargetIssues(touched, sourcesByConnection, unloadedByConnection);
+
+  const existingNamesByConnection = new Map<string, Set<string>>(
+    [...sourcesByConnection].map(([connectionId, sources]) => [
+      connectionId,
+      new Set(sources.map((source) => source.name)),
+    ]),
+  );
 
   const valid: string[] = [];
   const invalid: InvalidWuSource[] = [];
   for (const source of expanded) {
+    // Absent from the composed set with no declaring file: removed by this
+    // change set, so skip it (dangling joins are still reported separately). A
+    // file that exists but failed to compose is NOT skipped — it must error.
+    if (!existingNamesByConnection.get(source.connectionId)?.has(source.sourceName)) {
+      const file = await deps.semanticLayerService.readSourceFile(source.connectionId, source.sourceName);
+      if (!file) {
+        continue;
+      }
+    }
     const key = `${source.connectionId}:${source.sourceName}`;
     const result = await deps.slValidator.validateSingleSource(deps, source.connectionId, source.sourceName);
     const sourceIssues: WuValidationIssue[] = result.errors.map((message) => ({ kind: 'source_validation', message }));

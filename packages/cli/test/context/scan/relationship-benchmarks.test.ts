@@ -299,17 +299,19 @@ describe('relationship benchmarks', () => {
 
     expect(headline?.expected.pk).toEqual(compositePks);
     expect(headline?.expected.fk).toEqual(compositeFk);
-    expect(headline?.predicted.pk).toEqual(compositePks);
+    // No other table can join on the allocations key, so detection spends no queries on it.
+    const unreferencedPk = ['order_line_allocations.(order_id,line_number,warehouse_code)'];
+    expect(headline?.predicted.pk).toEqual(['order_lines.(order_id,line_number)']);
     expect(headline?.predicted.acceptedFk).toEqual(compositeFk);
     expect(headline?.predicted.reviewFk).toEqual([]);
-    expect(headline?.metrics.pkRecall).toBe(1);
+    expect(headline?.metrics.pkRecall).toBe(0.5);
     expect(headline?.metrics.fkRecall).toBe(1);
     expect(headline?.metrics.acceptedOrReviewRecall).toBe(1);
     expect(headline?.metrics.acceptedFalsePositiveCount).toBe(0);
-    expect(headline?.falseNegatives.pk).toEqual([]);
+    expect(headline?.falseNegatives.pk).toEqual(unreferencedPk);
     expect(headline?.falseNegatives.fk).toEqual([]);
     expect(headline?.skippedComposite).toEqual({
-      pk: [],
+      pk: unreferencedPk,
       fk: [],
     });
     expect(profilingDisabled?.validationBlocked).toBe(true);
@@ -319,7 +321,7 @@ describe('relationship benchmarks', () => {
       'composite_keys_no_declared_constraints:validation_disabled',
     ]);
     expect(suite.aggregate.headlineCaseCount).toBe(1);
-    expect(suite.aggregate.headlinePkRecall).toBe(1);
+    expect(suite.aggregate.headlinePkRecall).toBe(0.5);
     expect(suite.aggregate.headlineFkRecall).toBe(1);
   });
 

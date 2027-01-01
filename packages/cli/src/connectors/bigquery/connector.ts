@@ -1,4 +1,5 @@
-import { BigQuery, type TableField } from '@google-cloud/bigquery';
+import { BigQuery, type IntegerTypeCastOptions, type TableField } from '@google-cloud/bigquery';
+import { JWT } from 'google-auth-library';
 import {
   normalizeBigQueryDatasetId,
   normalizeBigQueryProjectId,
@@ -32,12 +33,15 @@ import {
   type KtxTableSampleInput,
   type KtxTableSampleResult,
 } from '../../context/scan/types.js';
+import { jsonSafeBigint } from '../shared/duckdb-json-safe.js';
 import { resolveStringReference } from '../shared/string-reference.js';
+import { KtxQueryError } from '../../errors.js';
 
 export interface KtxBigQueryConnectionConfig {
   driver?: string;
   dataset_id?: string;
   dataset_ids?: string[];
+  project_id?: string;
   credentials_json?: string;
   location?: string;
   max_bytes_billed?: number | string;
@@ -47,9 +51,9 @@ export interface KtxBigQueryConnectionConfig {
 
 /**
  * A dataset to introspect, paired with the project that hosts it. `project`
- * defaults to the billing project (`credentials.project_id`) when an entry has
+ * defaults to the billing project (`projectId`) when an entry has
  * no `project.` prefix; a fully-qualified `project.dataset` entry resolves to
- * its own host project. Jobs always bill in `credentials.project_id`.
+ * its own host project. Jobs always bill in `projectId`.
  */
 export interface BigQueryDatasetRef {
   project: string;
@@ -58,7 +62,8 @@ export interface BigQueryDatasetRef {
 
 export interface KtxBigQueryResolvedConnectionConfig {
   projectId: string;
-  credentials: Record<string, unknown>;
+  /** Absent when Google's client library should use Application Default Credentials. */
+  credentials?: Record<string, unknown>;
   datasetIds: BigQueryDatasetRef[];
   location?: string;
 }
@@ -80,7 +85,7 @@ export interface KtxBigQueryColumnDistinctValuesResult {
 
 /** @internal */
 export interface KtxBigQueryQueryJob {
-  getQueryResults(): Promise<
+  getQueryResults(options?: { wrapIntegers: IntegerTypeCastOptions }): Promise<
     [Array<Record<string, unknown>>, unknown, { schema?: { fields?: TableField[] } }?, ...unknown[]]
   >;
 }
@@ -106,6 +111,7 @@ export interface KtxBigQueryTableRef {
 
 /** @internal */
 export interface KtxBigQueryDataset {
+  table(tableId: string): KtxBigQueryTableRef;
   get(): Promise<unknown>;
   getTables(): Promise<[KtxBigQueryTableRef[], ...unknown[]]>;
 }
@@ -123,7 +129,7 @@ export interface KtxBigQueryClient {
 }
 
 export interface KtxBigQueryClientFactory {
-  createClient(input: { projectId: string; credentials: Record<string, unknown> }): KtxBigQueryClient;
+  createClient(input: { projectId: string; credentials?: Record<string, unknown> }): KtxBigQueryClient;
 }
 
 export interface KtxBigQueryScanConnectorOptions {
@@ -135,14 +141,24 @@ export interface KtxBigQueryScanConnectorOptions {
   maxBytesBilled?: number | string;
 }
 
+function serviceAccountClient(credentials: Record<string, unknown>): JWT {
+  const authClient = new JWT({ scopes: ['https://www.googleapis.com/auth/bigquery'] });
+  authClient.fromJSON(credentials);
+  return authClient;
+}
+
 class DefaultBigQueryClientFactory implements KtxBigQueryClientFactory {
-  createClient(input: { projectId: string; credentials: Record<string, unknown> }): KtxBigQueryClient {
-    const client = new BigQuery(input);
+  createClient(input: { projectId: string; credentials?: Record<string, unknown> }): KtxBigQueryClient {
+    const client = new BigQuery({
+      projectId: input.projectId,
+      ...(input.credentials ? { authClient: serviceAccountClient(input.credentials) } : {}),
+    });
     return {
       getDatasets: (options) => client.getDatasets(options) as Promise<[Array<{ id?: string }>, ...unknown[]]>,
       dataset: (datasetId, projectId) => {
         const dataset = client.dataset(datasetId, { projectId });
         return {
+          table: (tableId) => dataset.table(tableId) as KtxBigQueryTableRef,
           get: () => dataset.get() as Promise<unknown>,
           getTables: () => dataset.getTables() as Promise<[KtxBigQueryTableRef[], ...unknown[]]>,
         };
@@ -256,6 +272,11 @@ function firstNumber(value: unknown): number | null {
   return Number.isFinite(numberValue) ? numberValue : null;
 }
 
+function isBigQueryRejectedQuery(error: unknown): boolean {
+  const errors = (error as { errors?: unknown } | null)?.errors;
+  return Array.isArray(errors) && errors.some((entry) => (entry as { reason?: unknown })?.reason === 'invalidQuery');
+}
+
 function isDeniedError(error: unknown): boolean {
   if (!error || typeof error !== 'object') {
     return false;
@@ -267,16 +288,27 @@ function isDeniedError(error: unknown): boolean {
   );
 }
 
+function fieldNativeType(field: TableField): string {
+  const type = String(field.type || 'STRING').toUpperCase();
+  const elementType = field.maxLength ? `${type}(${field.maxLength})` : type;
+  return field.mode === 'REPEATED' ? `ARRAY<${elementType}>` : elementType;
+}
+
 function normalizeValue(value: unknown): unknown {
   if (value === null || value === undefined) {
     return null;
   }
+  if (Buffer.isBuffer(value)) {
+    return value.toString('hex');
+  }
   if (Array.isArray(value)) {
-    return value.map((item) => String(item)).join(', ');
+    return value.map((item) => Buffer.isBuffer(item) ? item.toString('hex') : String(item)).join(', ');
   }
   if (typeof value === 'object') {
     if ('toNumber' in value && typeof value.toNumber === 'function' && 'toFixed' in value && typeof value.toFixed === 'function') {
-      return value.toNumber();
+      const numberValue: unknown = value.toNumber();
+      // NUMERIC values past 2^53 round as a number, so they keep their exact digits as a string.
+      return Number.isInteger(numberValue) && !Number.isSafeInteger(numberValue) ? value.toFixed() : numberValue;
     }
     if ('value' in value && Object.keys(value).length === 1 && typeof value.value !== 'object') {
       return value.value;
@@ -309,7 +341,34 @@ export function isKtxBigQueryConnectionConfig(
   return String(connection?.driver ?? '').toLowerCase() === 'bigquery';
 }
 
-/** @internal */
+function resolveBigQueryAuth(
+  connectionId: string,
+  connection: KtxBigQueryConnectionConfig,
+  env: NodeJS.ProcessEnv,
+): Pick<KtxBigQueryResolvedConnectionConfig, 'projectId' | 'credentials'> {
+  const field = `connections.${connectionId}`;
+  if (connection.credentials_json === undefined) {
+    const projectId = stringConfigValue(connection, 'project_id', env);
+    if (!projectId) {
+      throw new Error(
+        `BigQuery needs ${field}.project_id to use Application Default Credentials, or ${field}.credentials_json to use a service account key`,
+      );
+    }
+    return { projectId: normalizeBigQueryProjectId(projectId, `${field}.project_id`) };
+  }
+
+  // A key that is configured but empty must not fall through to whatever default credentials the machine has.
+  const credentialsJson = stringConfigValue(connection, 'credentials_json', env);
+  if (!credentialsJson) {
+    throw new Error(`${field}.credentials_json is empty. Set it, or remove it to use Application Default Credentials`);
+  }
+  const credentials = JSON.parse(credentialsJson) as Record<string, unknown>;
+  if (typeof credentials.project_id !== 'string' || !credentials.project_id) {
+    throw new Error(`Native BigQuery connector requires credentials_json.project_id for ${field}`);
+  }
+  return { projectId: credentials.project_id, credentials };
+}
+
 export function bigQueryConnectionConfigFromConfig(input: {
   connectionId: string;
   connection: KtxBigQueryConnectionConfig | undefined;
@@ -321,18 +380,15 @@ export function bigQueryConnectionConfigFromConfig(input: {
   }
 
   const env = input.env ?? process.env;
-  const credentialsJson = stringConfigValue(input.connection, 'credentials_json', env);
-  if (!credentialsJson) {
-    throw new Error(`Native BigQuery connector requires connections.${input.connectionId}.credentials_json`);
-  }
-  const credentials = JSON.parse(credentialsJson) as Record<string, unknown>;
-  const projectId = typeof credentials.project_id === 'string' ? credentials.project_id : undefined;
-  if (!projectId) {
-    throw new Error(`Native BigQuery connector requires credentials_json.project_id for connections.${input.connectionId}`);
-  }
+  const { projectId, credentials } = resolveBigQueryAuth(input.connectionId, input.connection, env);
   const resolvedDatasetIds = resolveDatasetRefs(input.connection, env, projectId, input.connectionId);
   const location = stringConfigValue(input.connection, 'location', env);
-  return { projectId, credentials, datasetIds: resolvedDatasetIds, ...(location ? { location } : {}) };
+  return {
+    projectId,
+    ...(credentials ? { credentials } : {}),
+    datasetIds: resolvedDatasetIds,
+    ...(location ? { location } : {}),
+  };
 }
 
 export class KtxBigQueryScanConnector implements KtxScanConnector {
@@ -420,8 +476,10 @@ export class KtxBigQueryScanConnector implements KtxScanConnector {
 
   async sampleColumn(input: KtxColumnSampleInput, _ctx: KtxScanContext): Promise<KtxColumnSampleResult> {
     this.assertConnection(input.connectionId);
+    const tableSql = this.qTableName(input.table);
+    const nativeType = input.nativeType ?? (await this.columnNativeType(input.table, input.column));
     const result = await this.query(
-      this.dialect.generateColumnSampleQuery(this.qTableName(input.table), input.column, input.limit),
+      this.dialect.generateColumnSampleQuery(tableSql, input.column, input.limit, nativeType),
     );
     return { values: result.rows.filter((row) => row.length > 0 && row[0] !== null).map((row) => row[0]), nullCount: null, distinctCount: null };
   }
@@ -445,10 +503,10 @@ export class KtxBigQueryScanConnector implements KtxScanConnector {
   ): Promise<KtxBigQueryColumnDistinctValuesResult | null> {
     const tableName = this.qTableName(table);
     const quotedColumn = this.dialect.quoteIdentifier(columnName);
-    const cardinality = await this.singleNumber(
+    const [stats] = await this.queryRaw<{ cardinality: unknown }>(
       this.dialect.generateCardinalitySampleQuery(tableName, quotedColumn, options.sampleSize ?? 10000),
-      'cardinality',
     );
+    const cardinality = firstNumber(stats?.cardinality);
     if (cardinality === null) {
       return null;
     }
@@ -458,8 +516,9 @@ export class KtxBigQueryScanConnector implements KtxScanConnector {
     if (cardinality > options.maxCardinality) {
       return { values: null, cardinality };
     }
+    const nativeType = await this.columnNativeType(table, columnName);
     const valueRows = await this.queryRaw<{ val: unknown }>(
-      this.dialect.generateDistinctValuesQuery(tableName, quotedColumn, options.limit),
+      this.dialect.generateDistinctValuesQuery(tableName, quotedColumn, options.limit, nativeType),
     );
     return { values: valueRows.filter((row) => row.val !== null).map((row) => String(row.val)), cardinality };
   }
@@ -572,7 +631,10 @@ export class KtxBigQueryScanConnector implements KtxScanConnector {
         ...(this.maxBytesBilled ? { maximumBytesBilled: String(this.maxBytesBilled) } : {}),
         jobTimeoutMs: this.deadlineMs,
       });
-      const [rows, , response] = await job.getQueryResults();
+      // By default the client rounds INT64 values beyond 2^53.
+      const [rows, , response] = await job.getQueryResults({
+        wrapIntegers: { integerTypeCastFunction: (value: string) => jsonSafeBigint(BigInt(value)) },
+      });
       let headers = response?.schema?.fields?.map((field) => field.name || '') ?? [];
       const headerTypes = response?.schema?.fields?.map((field) => String(field.type || 'STRING')) ?? [];
       if (headers.length === 0 && rows.length > 0) {
@@ -589,6 +651,9 @@ export class KtxBigQueryScanConnector implements KtxScanConnector {
       if (isBigQueryTimeoutError(error)) {
         throw queryDeadlineExceededError(this.deadlineMs, { cause: error });
       }
+      if (error instanceof Error && isBigQueryRejectedQuery(error)) {
+        throw new KtxQueryError(error.message, { cause: error });
+      }
       throw error;
     }
   }
@@ -598,9 +663,17 @@ export class KtxBigQueryScanConnector implements KtxScanConnector {
     return result.rows.map((row) => Object.fromEntries(result.headers.map((header, index) => [header, row[index]])) as T);
   }
 
-  private async singleNumber(sql: string, header: string): Promise<number | null> {
-    const rows = await this.queryRaw<Record<string, unknown>>(sql);
-    return firstNumber(rows[0]?.[header]);
+  private async columnNativeType(table: KtxTableRef, name: string): Promise<string> {
+    if (!table.db) {
+      throw new Error(`BigQuery requires a dataset for table ${table.name}`);
+    }
+    const dataset = this.getClient().dataset(table.db, table.catalog ?? this.resolved.projectId);
+    const [resource] = await dataset.table(table.name).get();
+    const field = resource.metadata.schema?.fields?.find((item) => item.name?.toLowerCase() === name.toLowerCase());
+    if (!field?.type) {
+      throw new Error(`BigQuery did not report a type for ${this.qTableName(table)}.${name}`);
+    }
+    return fieldNativeType(field);
   }
 
   private async introspectDataset(
@@ -683,7 +756,7 @@ export class KtxBigQueryScanConnector implements KtxScanConnector {
   }
 
   private toSchemaColumn(tableName: string, field: TableField, primaryKeys: Map<string, Set<string>>): KtxSchemaColumn {
-    const nativeType = String(field.type || 'STRING').toUpperCase();
+    const nativeType = fieldNativeType(field);
     return {
       name: field.name || '',
       nativeType,

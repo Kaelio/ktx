@@ -312,7 +312,7 @@ describe('CLI local ingest adapters', () => {
     ]);
   });
 
-  it('uses query-history wording for public BigQuery capability errors', async () => {
+  it('names the connection when its BigQuery key has no project', async () => {
     await writeProject(
       tempDir,
       [
@@ -338,6 +338,6 @@ describe('CLI local ingest adapters', () => {
         historicSqlConnectionId: 'bq',
         sqlAnalysis: sqlAnalysisStub(),
       }),
-    ).toThrow('Query history BigQuery connection requires credentials_json.project_id');
+    ).toThrow('requires credentials_json.project_id for connections.bq');
   });
 });

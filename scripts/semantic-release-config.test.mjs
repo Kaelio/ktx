@@ -88,12 +88,14 @@ describe('semantic-release config', () => {
       const config = createReleaseConfig({ KTX_RELEASE_KIND: kind, GITHUB_REF_NAME: 'main' });
       const git = gitPluginOptions(config);
       assert.ok(git, `${kind}: @semantic-release/git plugin must be configured`);
+      assert.match(prepareExecOptions(config).prepareCmd, /update-public-release-version[^&]+&& uv lock && pnpm run artifacts:check/);
       assert.deepEqual(git.assets, [
         'package.json',
         'release-policy.json',
         'packages/cli/package.json',
         'python/ktx-daemon/pyproject.toml',
         'python/ktx-sl/pyproject.toml',
+        'uv.lock',
       ]);
       assert.match(git.message, /^chore\(release\): \$\{nextRelease\.version\} \[skip ci\]/);
     }
@@ -158,5 +160,24 @@ describe('semantic-release config', () => {
         { type: 'major', release: 'minor' },
       ],
     );
+  });
+
+  it('renders release notes with the installed changelog preset', async () => {
+    const { generateNotes } = await import('@semantic-release/release-notes-generator');
+    const config = createReleaseConfig({ KTX_RELEASE_KIND: 'stable', GITHUB_REF_NAME: 'main' });
+    const [, options] = config.plugins.find(
+      (plugin) => Array.isArray(plugin) && plugin[0] === '@semantic-release/release-notes-generator',
+    );
+
+    const notes = await generateNotes(options, {
+      cwd: process.cwd(),
+      options: { repositoryUrl: 'https://github.com/Kaelio/ktx' },
+      lastRelease: { gitTag: 'v1.0.0' },
+      nextRelease: { gitTag: 'v1.0.1', version: '1.0.1' },
+      commits: [{ hash: 'a'.repeat(40), message: 'fix(mysql): keep logins working (#1)' }],
+    });
+
+    assert.match(notes, /### Bug Fixes/);
+    assert.match(notes, /keep logins working/);
   });
 });

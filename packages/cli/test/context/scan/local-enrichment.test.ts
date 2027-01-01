@@ -1,3 +1,4 @@
+import { KTX_DESCRIPTION_PROMPT_VERSION } from '../../../src/context/scan/description-generation.js';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -30,6 +31,7 @@ import {
   type KtxScanContext,
   type KtxSchemaSnapshot,
 } from '../../../src/context/scan/types.js';
+import { KtxQueryError } from '../../../src/errors.js';
 
 function fakeScanEmbedding(options: { dimensions: number; maxBatchSize?: number }): KtxEmbeddingPort {
   return {
@@ -829,6 +831,78 @@ describe('local scan enrichment', () => {
     expect(second.relationships).toEqual(first.relationships);
   });
 
+  it('does not replay a descriptions stage that finished with undescribed tables', async () => {
+    const stateStore = memoryEnrichmentStateStore();
+    const scanConnector = connector();
+    const providers = createDeterministicLocalScanEnrichmentProviders();
+    const run = (runId: string) =>
+      runLocalScanEnrichment({
+        connectionId: 'warehouse',
+        mode: 'enriched',
+        detectRelationships: false,
+        connector: scanConnector,
+        context: { runId },
+        providers,
+        stateStore,
+        syncId: runId,
+        llmIdentity: { model: 'fake', baseUrlConfigured: false },
+      });
+
+    // The LLM fails for one table (rate limit, dropped connection): the run
+    // still finishes, with that table left undescribed.
+    const describe = providers.llmRuntime.generateObject.bind(providers.llmRuntime);
+    const generateObject = vi
+      .spyOn(providers.llmRuntime, 'generateObject')
+      .mockImplementation(async (request) => {
+        if (request.prompt.includes('Table: orders')) {
+          throw new Error('429 rate limited');
+        }
+        return describe(request);
+      });
+    const first = await run('gap-run-1');
+    expect(first.descriptionUpdates.filter((update) => update.tableDescription === null)).toHaveLength(1);
+
+    generateObject.mockReset();
+    generateObject.mockImplementation(describe);
+    const second = await run('gap-run-2');
+
+    expect(second.state.resumedStages).not.toContain('descriptions');
+    expect(generateObject).toHaveBeenCalled();
+    expect(second.descriptionUpdates.every((update) => update.tableDescription !== null)).toBe(true);
+  });
+
+  it('fails the descriptions stage when no table could be described, then retries it', async () => {
+    const stateStore = memoryEnrichmentStateStore();
+    const providers = createDeterministicLocalScanEnrichmentProviders();
+    const run = (runId: string) =>
+      runLocalScanEnrichment({
+        connectionId: 'warehouse',
+        mode: 'enriched',
+        detectRelationships: false,
+        connector: connector(),
+        context: { runId },
+        providers,
+        stateStore,
+        syncId: runId,
+        llmIdentity: { model: 'fake', baseUrlConfigured: false },
+      });
+    const generateObject = vi
+      .spyOn(providers.llmRuntime, 'generateObject')
+      .mockRejectedValue(new Error('404 Not Found'));
+
+    await expect(run('outage-run-1')).rejects.toThrow(
+      /no descriptions were generated for any of 2 tables\. First failure: .*404 Not Found/,
+    );
+    expect(await stateStore.listRunStages('outage-run-1')).toMatchObject([
+      { stage: 'descriptions', status: 'failed' },
+    ]);
+
+    generateObject.mockRestore();
+    const second = await run('outage-run-2');
+    expect(second.state.resumedStages).not.toContain('descriptions');
+    expect(second.descriptionUpdates.every((update) => update.tableDescription !== null)).toBe(true);
+  });
+
   it('marks a budget-truncated relationship stage partial, persists it, and re-runs only when the budget is raised', async () => {
     const executor = new InMemorySqliteExecutor();
     try {
@@ -901,6 +975,75 @@ describe('local scan enrichment', () => {
       });
       expect(third.state.resumedStages).not.toContain('relationships');
       expect(third.relationshipPartial).toBeNull();
+    } finally {
+      executor.close();
+    }
+  });
+
+  it.each([
+    { reason: 'was cancelled', signal: AbortSignal.abort() },
+    { reason: 'lost its LLM call', llmError: new Error('429 rate limited') },
+    { reason: 'could not profile a table', failedQuery: /column_name/ },
+    { reason: 'could not check a join', failedQuery: /child_values\.value/ },
+    { reason: 'could not look for a composite key', failedQuery: /tuple_values/ },
+    { reason: 'could not count unmatched rows', failedQuery: /matched_rows/ },
+  ])('does not replay a relationship stage that $reason', async ({ signal, llmError, failedQuery }) => {
+    const executor = new InMemorySqliteExecutor();
+    try {
+      executor.db.exec(`
+        CREATE TABLE accounts (id INTEGER NOT NULL);
+        CREATE TABLE orders (id INTEGER NOT NULL, account_id INTEGER NOT NULL);
+        CREATE TABLE order_notes (id INTEGER NOT NULL, account_id INTEGER NOT NULL);
+        INSERT INTO accounts (id) VALUES (1), (2);
+        INSERT INTO orders (id, account_id) VALUES (10, 1), (10, 2), (11, 1), (12, 2);
+        INSERT INTO order_notes (id, account_id) SELECT id, account_id FROM orders;
+      `);
+      const snapshot = noDeclaredRelationshipSnapshot();
+      const orders = snapshot.tables.find((table) => table.name === 'orders')!;
+      snapshot.tables.push({ ...orders, name: 'order_notes' });
+      let failedQueries = 0;
+      const scanConnector = {
+        ...connector(),
+        driver: 'sqlite' as const,
+        capabilities: createKtxConnectorCapabilities({ readOnlySql: true, columnStats: true }),
+        introspect: vi.fn(async () => snapshot),
+        executeReadOnly: async (query: KtxReadOnlyQueryInput, ctx: KtxScanContext) => {
+          if (ctx.runId === 'gap-run-1' && failedQuery?.test(query.sql)) {
+            failedQueries += 1;
+            throw new KtxQueryError('connection reset');
+          }
+          return executor.executeReadOnly(query, ctx);
+        },
+      };
+      const stateStore = memoryEnrichmentStateStore();
+      const providers = createDeterministicLocalScanEnrichmentProviders();
+      if (llmError) {
+        vi.spyOn(providers.llmRuntime, 'generateObject').mockRejectedValueOnce(llmError);
+      }
+      const run = (runId: string, runSignal?: AbortSignal) =>
+        runLocalScanEnrichment({
+          connectionId: 'warehouse',
+          mode: 'relationships',
+          detectRelationships: true,
+          connector: scanConnector,
+          context: { runId, ...(runSignal ? { signal: runSignal } : {}) },
+          providers,
+          stateStore,
+          syncId: runId,
+        });
+
+      const first = await run('gap-run-1', signal);
+      expect(first.relationshipPartial).toEqual(signal ? { reason: 'aborted' } : null);
+      expect(first.summary.llmRelationshipValidation === 'failed').toBe(llmError !== undefined);
+      expect(failedQueries > 0).toBe(failedQuery !== undefined);
+
+      const second = await run('gap-run-2');
+      expect(second.state.resumedStages).not.toContain('relationships');
+      expect(second.relationshipPartial).toBeNull();
+
+      // The complete result is what later runs replay.
+      const third = await run('gap-run-3');
+      expect(third.state.resumedStages).toContain('relationships');
     } finally {
       executor.close();
     }
@@ -1409,6 +1552,7 @@ describe('local scan enrichment', () => {
           table: { catalog: null, db: 'public', name: 'customers' },
           tableDescription: 'Recovered customers description',
           columnDescriptions: { id: 'Recovered id' },
+          promptVersion: KTX_DESCRIPTION_PROMPT_VERSION,
         },
       ]),
       flush: vi.fn(async () => {}),

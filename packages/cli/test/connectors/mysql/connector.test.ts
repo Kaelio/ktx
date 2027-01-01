@@ -24,12 +24,12 @@ function fakePoolFactory(): KtxMysqlPoolFactory {
     if (sql.includes('INFORMATION_SCHEMA.COLUMNS')) {
       return mysqlResult(
         [
-          { TABLE_NAME: 'customers', COLUMN_NAME: 'id', DATA_TYPE: 'int', IS_NULLABLE: 'NO', COLUMN_COMMENT: 'PK' },
-          { TABLE_NAME: 'customers', COLUMN_NAME: 'name', DATA_TYPE: 'varchar', IS_NULLABLE: 'NO', COLUMN_COMMENT: '' },
-          { TABLE_NAME: 'orders', COLUMN_NAME: 'id', DATA_TYPE: 'int', IS_NULLABLE: 'NO', COLUMN_COMMENT: '' },
-          { TABLE_NAME: 'orders', COLUMN_NAME: 'customer_id', DATA_TYPE: 'int', IS_NULLABLE: 'NO', COLUMN_COMMENT: '' },
-          { TABLE_NAME: 'orders', COLUMN_NAME: 'status', DATA_TYPE: 'varchar', IS_NULLABLE: 'YES', COLUMN_COMMENT: '' },
-          { TABLE_NAME: 'order_summary', COLUMN_NAME: 'status', DATA_TYPE: 'varchar', IS_NULLABLE: 'YES', COLUMN_COMMENT: '' },
+          { TABLE_NAME: 'customers', COLUMN_NAME: 'id', DATA_TYPE: 'int', COLUMN_TYPE: 'int', IS_NULLABLE: 'NO', COLUMN_COMMENT: 'PK' },
+          { TABLE_NAME: 'customers', COLUMN_NAME: 'name', DATA_TYPE: 'varchar', COLUMN_TYPE: 'varchar', IS_NULLABLE: 'NO', COLUMN_COMMENT: '' },
+          { TABLE_NAME: 'orders', COLUMN_NAME: 'id', DATA_TYPE: 'int', COLUMN_TYPE: 'int', IS_NULLABLE: 'NO', COLUMN_COMMENT: '' },
+          { TABLE_NAME: 'orders', COLUMN_NAME: 'customer_id', DATA_TYPE: 'int', COLUMN_TYPE: 'int', IS_NULLABLE: 'NO', COLUMN_COMMENT: '' },
+          { TABLE_NAME: 'orders', COLUMN_NAME: 'status', DATA_TYPE: 'varchar', COLUMN_TYPE: 'varchar', IS_NULLABLE: 'YES', COLUMN_COMMENT: '' },
+          { TABLE_NAME: 'order_summary', COLUMN_NAME: 'status', DATA_TYPE: 'varchar', COLUMN_TYPE: 'varchar', IS_NULLABLE: 'YES', COLUMN_COMMENT: '' },
         ],
         [{ name: 'TABLE_NAME' }, { name: 'COLUMN_NAME' }, { name: 'DATA_TYPE' }, { name: 'IS_NULLABLE' }],
       );
@@ -84,6 +84,9 @@ function fakePoolFactory(): KtxMysqlPoolFactory {
         ],
         [{ name: 'column_name' }, { name: 'estimated_cardinality' }],
       );
+    }
+    if (sql === 'SELECT VERSION() AS version') {
+      return mysqlResult([{ version: '8.4.7' }], [{ name: 'version' }]);
     }
     if (/^\s*SET SESSION max_execution_time/i.test(sql)) {
       return mysqlResult([], []);
@@ -141,6 +144,7 @@ function multiSchemaMysqlPoolFactory(
             TABLE_NAME: 'customers',
             COLUMN_NAME: 'id',
             DATA_TYPE: 'int',
+            COLUMN_TYPE: 'int',
             IS_NULLABLE: 'NO',
             COLUMN_COMMENT: '',
           },
@@ -149,6 +153,7 @@ function multiSchemaMysqlPoolFactory(
             TABLE_NAME: 'orders',
             COLUMN_NAME: 'id',
             DATA_TYPE: 'int',
+            COLUMN_TYPE: 'int',
             IS_NULLABLE: 'NO',
             COLUMN_COMMENT: '',
           },
@@ -175,6 +180,9 @@ function multiSchemaMysqlPoolFactory(
       }
       expect(params).toEqual(['analytics', 'mart']);
       return mysqlResult([], []);
+    }
+    if (sql === 'SELECT VERSION() AS version') {
+      return mysqlResult([{ version: '8.4.7' }], [{ name: 'version' }]);
     }
     if (/^\s*SET SESSION max_execution_time/i.test(sql)) {
       return mysqlResult([], []);
@@ -227,6 +235,24 @@ describe('KtxMysqlScanConnector', () => {
       password: 'secret', // pragma: allowlist secret
       ssl: { rejectUnauthorized: false },
     });
+  });
+
+  it('keeps BIGINT values beyond 2^53 exact instead of rounding them', () => {
+    expect(
+      mysqlConnectionPoolConfigFromConfig({
+        connectionId: 'warehouse',
+        connection: { driver: 'mysql', host: 'db.example.test', database: 'analytics', username: 'reader' },
+      }),
+    ).toMatchObject({ supportBigNumbers: true, bigNumberStrings: false });
+  });
+
+  it('returns date and time values as text instead of shifting them to the local time zone', () => {
+    expect(
+      mysqlConnectionPoolConfigFromConfig({
+        connectionId: 'warehouse',
+        connection: { driver: 'mysql', host: 'db.example.test', database: 'analytics', username: 'reader' },
+      }),
+    ).toMatchObject({ dateStrings: true });
   });
 
   it('defaults and validates MySQL maxConnections', () => {
@@ -442,6 +468,7 @@ describe('KtxMysqlScanConnector', () => {
                     TABLE_NAME: 'orders',
                     COLUMN_NAME: 'id',
                     DATA_TYPE: 'int',
+                    COLUMN_TYPE: 'int',
                     IS_NULLABLE: 'NO',
                     COLUMN_COMMENT: '',
                   },
@@ -476,6 +503,63 @@ describe('KtxMysqlScanConnector', () => {
     const tablesQuery = queries.find((query) => query.sql.includes('INFORMATION_SCHEMA.TABLES'));
     expect(tablesQuery?.sql).toMatch(/TABLE_NAME IN \(\?\)/);
     expect(tablesQuery?.params).toEqual(['analytics', 'orders']);
+  });
+
+  it('scans TINYINT(1) columns as booleans and other TINYINT columns as numbers', async () => {
+    const column = { TABLE_SCHEMA: 'analytics', TABLE_NAME: 'customers', IS_NULLABLE: 'YES', COLUMN_COMMENT: '' };
+    const query = vi.fn(async (sql: string): Promise<[RowDataPacket[], FieldPacket[]]> => {
+      if (sql.includes('INFORMATION_SCHEMA.TABLES')) {
+        return mysqlResult(
+          [
+            {
+              TABLE_SCHEMA: 'analytics',
+              TABLE_NAME: 'customers',
+              TABLE_TYPE: 'BASE TABLE',
+              TABLE_COMMENT: '',
+              TABLE_ROWS: 2,
+            },
+          ],
+          [],
+        );
+      }
+      if (sql.includes('INFORMATION_SCHEMA.COLUMNS')) {
+        expect(sql).toContain('COLUMN_TYPE');
+        return mysqlResult(
+          [
+            { ...column, COLUMN_NAME: 'is_active', DATA_TYPE: 'tinyint', COLUMN_TYPE: 'tinyint(1)' },
+            { ...column, COLUMN_NAME: 'rating', DATA_TYPE: 'tinyint', COLUMN_TYPE: 'tinyint' },
+          ],
+          [],
+        );
+      }
+      return mysqlResult([], []);
+    });
+    const connector = new KtxMysqlScanConnector({
+      connectionId: 'warehouse',
+      connection: {
+        driver: 'mysql',
+        host: 'db.example.test',
+        database: 'analytics',
+        username: 'reader',
+        password: 'secret', // pragma: allowlist secret
+      },
+      poolFactory: {
+        createPool: vi.fn(() => ({
+          getConnection: vi.fn(async () => ({ query, release: vi.fn() })),
+          end: vi.fn(async () => undefined),
+        })),
+      },
+    });
+
+    const snapshot = await connector.introspect(
+      { connectionId: 'warehouse', driver: 'mysql' },
+      { runId: 'tinyint-test' },
+    );
+
+    expect(snapshot.tables[0]?.columns.map((c) => [c.name, c.nativeType, c.dimensionType])).toEqual([
+      ['is_active', 'tinyint', 'boolean'],
+      ['rating', 'tinyint', 'number'],
+    ]);
   });
 
   it('runs samples, distinct values, read-only SQL, row count, schema list, and cleanup', async () => {
@@ -604,19 +688,32 @@ describe('KtxMysqlScanConnector', () => {
     });
   });
 
-  it('sets session max_execution_time to the resolved deadline and maps errno 3024 to KtxQueryError', async () => {
-    const issued: Array<{ sql: string; params?: unknown }> = [];
-    const timeoutError = Object.assign(new Error('Query execution was interrupted, maximum statement execution time exceeded'), {
+  it.each([
+    {
+      server: 'MySQL',
+      version: '8.4.7',
       errno: 3024,
-      code: 'ER_QUERY_TIMEOUT',
-    });
+      deadline: { sql: 'SET SESSION max_execution_time = ?', params: [5_000] },
+    },
+    {
+      server: 'MariaDB',
+      version: '11.4.9-MariaDB-ubu2404',
+      errno: 1969,
+      deadline: { sql: 'SET SESSION max_statement_time = ?', params: [5] },
+    },
+  ])('applies the resolved deadline on $server and maps errno $errno to KtxQueryError', async ({ version, errno, deadline }) => {
+    const issued: Array<{ sql: string; params?: unknown }> = [];
+    const timeoutError = Object.assign(new Error('Query execution was interrupted'), { errno });
     const poolFactory: KtxMysqlPoolFactory = {
       createPool: vi.fn(() => ({
         getConnection: vi.fn(async () => ({
           query: vi.fn(async (sql: string, params?: unknown) => {
             issued.push({ sql, params });
-            if (/^\s*SET SESSION max_execution_time/i.test(sql)) {
-              return [[], []] as [RowDataPacket[], FieldPacket[]];
+            if (sql === 'SELECT VERSION() AS version') {
+              return mysqlResult([{ version }], [{ name: 'version' }]);
+            }
+            if (sql.startsWith('SET SESSION')) {
+              return mysqlResult([], []);
             }
             throw timeoutError;
           }),
@@ -644,6 +741,42 @@ describe('KtxMysqlScanConnector', () => {
     );
     await expect(execution).rejects.toBeInstanceOf(KtxQueryError);
     await expect(execution).rejects.toThrow('query exceeded 5s');
-    expect(issued[0]).toEqual({ sql: 'SET SESSION max_execution_time = ?', params: [5_000] });
+    expect(issued.filter(({ sql }) => sql.startsWith('SET SESSION'))).toEqual([deadline]);
+  });
+
+  it.each([
+    { reason: 'a query the server rejects', fields: { errno: 1267, sqlState: 'HY000' }, rejected: true },
+    { reason: 'a server shutdown', fields: { errno: 1053, sqlState: '08S01' }, rejected: false },
+    { reason: 'a lost connection', fields: { code: 'PROTOCOL_CONNECTION_LOST' }, rejected: false },
+  ])('reports $reason as KtxQueryError: $rejected', async ({ fields, rejected }) => {
+    const driverError = Object.assign(new Error('driver message'), fields);
+    const connector = new KtxMysqlScanConnector({
+      connectionId: 'warehouse',
+      connection: { driver: 'mysql', host: 'db.example.test', database: 'analytics', username: 'reader' },
+      poolFactory: {
+        createPool: () => ({
+          getConnection: async () => ({
+            query: async (sql: string) => {
+              if (sql === 'SELECT VERSION() AS version') {
+                return mysqlResult([{ version: '8.4.7' }], [{ name: 'version' }]);
+              }
+              if (sql.startsWith('SET SESSION')) {
+                return mysqlResult([], []);
+              }
+              throw driverError;
+            },
+            release: () => undefined,
+          }),
+          end: async () => undefined,
+        }),
+      },
+    });
+
+    const error = await connector
+      .executeReadOnly({ connectionId: 'warehouse', sql: 'select 1' }, { runId: 'scan-run-1' })
+      .catch((caught: unknown) => caught);
+
+    expect(error instanceof KtxQueryError).toBe(rejected);
+    expect(error).toMatchObject({ message: 'driver message' });
   });
 });

@@ -1,3 +1,4 @@
+import { joinConditionColumns, type JoinKeyFormat, joinKeySql } from '../../../sl/join-key-format.js';
 import type { TableUsageOutput } from '../historic-sql/skill-schemas.js';
 
 const RELATIONSHIP_MAP: Record<string, string> = {
@@ -35,6 +36,8 @@ export interface LiveDatabaseManifestJoinEntry {
   on: string;
   relationship: string;
   source: string;
+  /** Share of this table's rows that match no row in `to`, as of the scan. */
+  unmatched_row_share?: number;
 }
 
 interface LiveDatabaseManifestTableEntry {
@@ -64,6 +67,7 @@ export interface LiveDatabaseManifestTableData {
   }>;
 }
 
+/** Tables are named by `buildTableRef`, or by `<connection id>.<table ref>` in another federated member. */
 export interface LiveDatabaseManifestJoinData {
   fromTable: string;
   fromColumns: string[];
@@ -71,6 +75,9 @@ export interface LiveDatabaseManifestJoinData {
   toColumns: string[];
   relationship: string;
   source: 'formal' | 'inferred' | 'manual';
+  keyFormat?: JoinKeyFormat;
+  /** Null for an empty table, unset when this scan did not measure the join. */
+  unmatchedRowShare?: { from: number | null; to: number | null };
 }
 
 export interface LiveDatabaseManifestExistingDescriptions {
@@ -82,8 +89,12 @@ export interface BuildLiveDatabaseManifestShardsInput {
   connectionType: string;
   tables: LiveDatabaseManifestTableData[];
   joins: LiveDatabaseManifestJoinData[];
+  /** From `assignSourceNames`. */
+  sourceNames: ReadonlyMap<string, string>;
   mapColumnType: (nativeType: string) => string;
   existingPreservedJoins?: Map<string, LiveDatabaseManifestJoinEntry[]>;
+  /** Keyed by `joinIdentity`. Used for joins that this scan did not measure. */
+  existingUnmatchedRowShares?: ReadonlyMap<string, number>;
   existingDescriptions?: Map<string, LiveDatabaseManifestExistingDescriptions>;
   existingUsage?: Map<string, TableUsageOutput>;
   // Table refs owned by other federated members; declared cross-DB joins to
@@ -162,7 +173,6 @@ function getShardKey(connectionType: string, catalog: string | null, db: string 
   }
 }
 
-/** @internal */
 export function buildTableRef(name: string, catalog: string | null, db: string | null): string {
   const parts: string[] = [];
   if (catalog) {
@@ -175,17 +185,103 @@ export function buildTableRef(name: string, catalog: string | null, db: string |
   return parts.join('.');
 }
 
+/**
+ * One name per table, keyed by `buildTableRef`. A table keeps the name it already has. A new table goes by its
+ * bare name, or by schema and name when it shares the bare name with another table.
+ */
+export function assignSourceNames(
+  tables: ReadonlyArray<{ name: string; catalog: string | null; db: string | null }>,
+  existingNames: ReadonlyMap<string, string>,
+  reservedNames: ReadonlySet<string>,
+): Map<string, string> {
+  const names = new Map<string, string>();
+  const taken = new Set<string>();
+  const assign = (ref: string, name: string) => {
+    names.set(ref, name);
+    taken.add(name);
+  };
+
+  const tableCounts = new Map<string, number>();
+  for (const { name, catalog, db } of tables) {
+    tableCounts.set(name, (tableCounts.get(name) ?? 0) + 1);
+    const ref = buildTableRef(name, catalog, db);
+    const existing = existingNames.get(ref);
+    if (existing !== undefined) {
+      assign(ref, existing);
+    }
+  }
+
+  const sharing: Array<{ ref: string; name: string; catalog: string | null; db: string | null }> = [];
+  for (const { name, catalog, db } of tables) {
+    const ref = buildTableRef(name, catalog, db);
+    if (names.has(ref)) {
+      continue;
+    }
+    if (tableCounts.get(name) === 1 && !taken.has(name)) {
+      assign(ref, name);
+    } else {
+      sharing.push({ ref, name, catalog, db });
+    }
+  }
+
+  for (const { ref, name, catalog, db } of sharing.sort((left, right) => left.ref.localeCompare(right.ref))) {
+    const withSchema = qualifiedName([db], name);
+    const withCatalog = qualifiedName([catalog, db], name);
+    let candidate = withSchema;
+    for (let suffix = 1; taken.has(candidate) || reservedNames.has(candidate); suffix += 1) {
+      candidate = suffix === 1 ? withCatalog : `${withCatalog}_${suffix}`;
+    }
+    assign(ref, candidate);
+  }
+  return names;
+}
+
+/** Join conditions use source names without quotes, so a qualifier may only add identifier characters. */
+function qualifiedName(qualifiers: Array<string | null>, name: string): string {
+  const prefix = qualifiers.flatMap((part) => (part ? [part.replace(/\W/gu, '_')] : [])).join('_');
+  return [/^\d/u.test(prefix) ? `_${prefix}` : prefix, name].filter(Boolean).join('_');
+}
+
+const COLUMN_EQUALITY = /^[\w."`]+\s*=\s*[\w."`]+$/u;
+
+/** The columns a join compares. Order only stops mattering when all conditions are column equalities joined by AND. */
+function comparedColumns(on: string): string {
+  const columns = joinConditionColumns(on);
+  const terms = columns.split(/\s+AND\s+/iu);
+  return terms.every((term) => COLUMN_EQUALITY.test(term)) ? terms.sort().join(' AND ') : columns;
+}
+
+/** A join as written, including any rewrite of its keys, because that changes which rows match. */
+export function joinIdentity(sourceName: string, join: LiveDatabaseManifestJoinEntry): string {
+  return JSON.stringify([sourceName, join.to, join.on]);
+}
+
+function rowShareField(share: number | null | undefined): Pick<LiveDatabaseManifestJoinEntry, 'unmatched_row_share'> {
+  return share == null ? {} : { unmatched_row_share: share };
+}
+
 function addJoinOnce(
-  joinsByTable: Map<string, LiveDatabaseManifestJoinEntry[]>,
-  tableName: string,
+  joinsBySource: Map<string, LiveDatabaseManifestJoinEntry[]>,
+  sourceName: string,
   join: LiveDatabaseManifestJoinEntry,
 ): void {
-  const joins = joinsByTable.get(tableName) ?? [];
-  const exists = joins.some((candidate) => candidate.to === join.to && candidate.on === join.on);
-  if (!exists) {
+  const joins = joinsBySource.get(sourceName) ?? [];
+  const columns = comparedColumns(join.on);
+  const index = joins.findIndex(
+    (candidate) => candidate.to === join.to && comparedColumns(candidate.on) === columns,
+  );
+  const existing = joins[index];
+  if (!existing) {
     joins.push(join);
+  } else {
+    const [kept, dropped] =
+      join.source === 'manual' && existing.source === 'inferred' ? [join, existing] : [existing, join];
+    joins[index] = {
+      ...kept,
+      ...rowShareField(kept.unmatched_row_share ?? (kept.on === dropped.on ? dropped.unmatched_row_share : undefined)),
+    };
   }
-  joinsByTable.set(tableName, joins);
+  joinsBySource.set(sourceName, joins);
 }
 
 function joinCondition(
@@ -193,6 +289,7 @@ function joinCondition(
   leftColumns: readonly string[],
   rightTable: string,
   rightColumns: readonly string[],
+  keyFormat: JoinKeyFormat | undefined,
 ): string {
   if (leftColumns.length === 0 || leftColumns.length !== rightColumns.length) {
     throw new Error(`Invalid relationship join from ${leftTable} to ${rightTable}: column tuple widths differ`);
@@ -203,71 +300,84 @@ function joinCondition(
       if (!rightColumn) {
         throw new Error(`Invalid relationship join from ${leftTable} to ${rightTable}: missing target column`);
       }
-      return `${leftTable}.${leftColumn} = ${rightTable}.${rightColumn}`;
+      const left = joinKeySql(`${leftTable}.${leftColumn}`, keyFormat);
+      const right = joinKeySql(`${rightTable}.${rightColumn}`, keyFormat);
+      return `${left} = ${right}`;
     })
     .join(' AND ');
 }
 
 /** @internal */
-export function buildJoinsByTable(
-  tableNames: Set<string>,
+export function buildJoinsBySource(
+  sourceNames: ReadonlyMap<string, string>,
   joins: LiveDatabaseManifestJoinData[],
   preservedJoins: Map<string, LiveDatabaseManifestJoinEntry[]>,
   federatedSiblingTargets: Set<string> = new Set(),
 ): Map<string, LiveDatabaseManifestJoinEntry[]> {
-  const joinsByTable = new Map<string, LiveDatabaseManifestJoinEntry[]>();
+  const joinsBySource = new Map<string, LiveDatabaseManifestJoinEntry[]>();
+  const localNames = new Set(sourceNames.values());
 
   for (const join of joins) {
-    const fromLocal = tableNames.has(join.fromTable);
-    const toLocal = tableNames.has(join.toTable);
-    const toSibling = federatedSiblingTargets.has(join.toTable);
-    if (!fromLocal || (!toLocal && !toSibling)) {
+    const from = sourceNames.get(join.fromTable);
+    const localTo = sourceNames.get(join.toTable);
+    const to = localTo ?? (federatedSiblingTargets.has(join.toTable) ? join.toTable : undefined);
+    if (from === undefined || to === undefined) {
       continue;
     }
     const relationship = RELATIONSHIP_MAP[join.relationship] ?? join.relationship;
-    addJoinOnce(joinsByTable, join.fromTable, {
-      to: join.toTable,
-      on: joinCondition(join.fromTable, join.fromColumns, join.toTable, join.toColumns),
+    addJoinOnce(joinsBySource, from, {
+      to,
+      on: joinCondition(from, join.fromColumns, to, join.toColumns, join.keyFormat),
       relationship,
       source: join.source,
+      ...rowShareField(join.unmatchedRowShare?.from),
     });
 
     // Reverse direction only when the target is a local table in THIS snapshot;
     // a federated sibling has no shard here, so it gets no reverse entry.
-    if (toLocal) {
+    if (localTo !== undefined) {
       const reverseRelationship = RELATIONSHIP_INVERSE[relationship] ?? 'one_to_many';
-      addJoinOnce(joinsByTable, join.toTable, {
-        to: join.fromTable,
-        on: joinCondition(join.toTable, join.toColumns, join.fromTable, join.fromColumns),
+      addJoinOnce(joinsBySource, localTo, {
+        to: from,
+        on: joinCondition(localTo, join.toColumns, from, join.fromColumns, join.keyFormat),
         relationship: reverseRelationship,
         source: join.source,
+        ...rowShareField(join.unmatchedRowShare?.to),
       });
     }
   }
 
-  for (const [tableName, tableJoins] of preservedJoins) {
-    if (!tableNames.has(tableName)) {
+  for (const [sourceName, sourceJoins] of preservedJoins) {
+    if (!localNames.has(sourceName)) {
       continue;
     }
-    for (const join of tableJoins) {
-      if (tableNames.has(join.to) || federatedSiblingTargets.has(join.to)) {
-        addJoinOnce(joinsByTable, tableName, join);
+    for (const join of sourceJoins) {
+      if (localNames.has(join.to) || federatedSiblingTargets.has(join.to)) {
+        addJoinOnce(joinsBySource, sourceName, join);
       }
     }
   }
 
-  return joinsByTable;
+  return joinsBySource;
 }
 
 export function buildLiveDatabaseManifestShards(
   input: BuildLiveDatabaseManifestShardsInput,
 ): BuildLiveDatabaseManifestShardsResult {
-  const tableNames = new Set(input.tables.map((table) => table.name));
-  const joinsByTable = buildJoinsByTable(
-    tableNames,
+  const joinsBySource = buildJoinsBySource(
+    input.sourceNames,
     input.joins,
     input.existingPreservedJoins ?? new Map(),
     input.federatedSiblingTargets ?? new Set(),
+  );
+  const measured = buildJoinsBySource(
+    input.sourceNames,
+    input.joins.filter((join) => join.unmatchedRowShare !== undefined),
+    new Map(),
+    input.federatedSiblingTargets,
+  );
+  const measuredJoins = new Set(
+    [...measured].flatMap(([sourceName, joins]) => joins.map((join) => joinIdentity(sourceName, join))),
   );
   const shards = new Map<string, LiveDatabaseManifestShard>();
 
@@ -277,6 +387,10 @@ export function buildLiveDatabaseManifestShards(
     // Existing descriptions/usage are keyed by the fully-qualified ref so two
     // same-named tables in different schemas never share an entry.
     const fullRef = buildTableRef(table.name, table.catalog, table.db);
+    const sourceName = input.sourceNames.get(fullRef);
+    if (sourceName === undefined) {
+      throw new Error(`No source name assigned to table ${fullRef}`);
+    }
     const existingDescriptions = input.existingDescriptions?.get(fullRef);
 
     const columns: LiveDatabaseManifestColumn[] = table.columns.map((column) => {
@@ -315,12 +429,17 @@ export function buildLiveDatabaseManifestShards(
       entry.usage = usage;
     }
 
-    const tableJoins = joinsByTable.get(table.name);
+    const tableJoins = joinsBySource.get(sourceName);
     if (tableJoins && tableJoins.length > 0) {
-      entry.joins = tableJoins;
+      entry.joins = tableJoins.map((join) => {
+        const identity = joinIdentity(sourceName, join);
+        return measuredJoins.has(identity)
+          ? join
+          : { ...join, ...rowShareField(input.existingUnmatchedRowShares?.get(identity)) };
+      });
     }
 
-    shard.tables[table.name] = entry;
+    shard.tables[sourceName] = entry;
     shards.set(shardKey, shard);
   }
 

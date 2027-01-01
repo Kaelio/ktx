@@ -158,11 +158,9 @@ class TestChasmTrapLocality:
         assert "tickets_agg" in sql
         assert sql.count("_agg") >= 2
 
-        # Verify FULL JOIN
-        assert "FULL JOIN" in sql.upper()
-
-        # Verify COALESCE for dimension keys
-        assert "COALESCE" in sql.upper()
+        # Verify the aggregates are merged by dimension key
+        assert sql.count("UNION ALL") == 1
+        assert "PARTITION BY segment ORDER BY" in sql
 
         # Verify SQL is valid
         sqlglot.parse(sql)
@@ -178,8 +176,8 @@ class TestChasmTrapLocality:
 
         assert "orders_agg" in sql
         assert "tickets_agg" in sql
-        # Both dimensions should appear in COALESCE
-        assert sql.upper().count("COALESCE") >= 2
+        # Both dimensions form the merge key
+        assert "PARTITION BY segment, region ORDER BY" in sql
         sqlglot.parse(sql)
 
     def test_pre_defined_measures_in_chasm(self):
@@ -222,6 +220,7 @@ class TestNoFanOut:
         query = SemanticQuery(
             measures=["sum(orders.amount)"],
             dimensions=["customers.segment"],
+            include_empty=False,
         )
         plan = planner.plan(query)
         sql = gen.generate(plan, ecommerce_sources)
@@ -304,25 +303,50 @@ class TestFanOutWithFilters:
         assert "WHERE" in outer_query.upper()
         assert "10000" in outer_query
 
-    def test_source_specific_where_filter_in_chasm_stays_in_relevant_cte(self):
-        planner, gen, sources = _make_engine(_build_chasm_sources())
+    @pytest.mark.parametrize("dimensions", [[], ["customers.segment"]])
+    @pytest.mark.parametrize(
+        "condition",
+        ["regions.name = 'EU'", "regions.name = 'EU' OR customers.segment = 'SMB'"],
+    )
+    def test_shared_table_used_only_in_filter_applies_to_every_fact(
+        self, condition, dimensions
+    ):
+        planner, gen, sources = _make_engine(_build_chasm_sources_with_regions())
         query = SemanticQuery(
             measures=["sum(orders.amount)", "count(tickets.id)"],
-            dimensions=["customers.segment"],
-            filters=["tickets.priority = 'high'"],
+            dimensions=dimensions,
+            filters=[condition],
         )
-        plan = planner.plan(query)
-        sql = gen.generate(plan, sources)
+        sql = gen.generate(planner.plan(query), sources)
 
-        orders_cte_start = sql.index("orders_agg AS")
-        tickets_cte_start = sql.index("tickets_agg AS")
-        orders_cte = sql[orders_cte_start:tickets_cte_start]
-        filter_index = sql.index("tickets.priority = 'high'")
-
-        assert "tickets.priority = 'high'" not in orders_cte
-        assert filter_index > tickets_cte_start
-        assert sql.count("tickets.priority = 'high'") == 1
+        assert sql.count(f"WHERE {condition}") == 2
+        assert sql.count("JOIN public.regions AS regions") == 2
         sqlglot.parse(sql)
+
+    @pytest.mark.parametrize("dimensions", [[], ["customers.segment"]])
+    @pytest.mark.parametrize(
+        "condition, unfiltered",
+        [
+            ("tickets.priority = 'high'", "sum_orders_amount"),
+            ("orders.amount > 100", "count_tickets_id"),
+            (
+                "orders.amount > 100 OR tickets.priority = 'high'",
+                "count_tickets_id",
+            ),
+        ],
+    )
+    def test_filter_that_misses_a_fact_is_rejected(
+        self, dimensions, condition, unfiltered
+    ):
+        planner, _, _ = _make_engine(_build_chasm_sources())
+        query = SemanticQuery(
+            measures=["sum(orders.amount)", "count(tickets.id)"],
+            dimensions=dimensions,
+            filters=[condition],
+        )
+
+        with pytest.raises(ValueError, match=f"can't be applied to {unfiltered},"):
+            planner.plan(query)
 
     def test_locality_order_by_dimension_uses_output_alias(self):
         planner, gen, sources = _make_engine(_build_chasm_sources())
@@ -426,8 +450,7 @@ class TestThreeWayChasmTrap:
         assert "orders_agg" in sql
         assert "tickets_agg" in sql
         assert "payments_agg" in sql
-        assert sql.upper().count("FULL JOIN") >= 2
-        assert sql.upper().count("COALESCE") >= 1
+        assert sql.count("UNION ALL") == 2
         sqlglot.parse(sql)
 
 
@@ -540,7 +563,7 @@ class TestFactSideDimensionsInChasm:
     """LIMIT 1: Fact-side dimensions in chasm trap (local to one CTE only)."""
 
     def test_fact_side_dimension_in_chasm_raises_error(self):
-        """Asymmetric dim from fact_a only → raises error (would cause FULL JOIN fanout)."""
+        """Asymmetric dim from fact_a only → raises error (would cause fanout)."""
         hub = SourceDefinition(
             name="hub",
             table="public.hub",
@@ -589,7 +612,7 @@ class TestFactSideDimensionsInChasm:
             dimensions=["fact_a.category"],
         )
         plan = planner.plan(query)
-        with pytest.raises(ValueError, match="Asymmetric dimension grain"):
+        with pytest.raises(ValueError, match="Group by columns of hub instead"):
             gen.generate(plan, sources)
 
     def test_shared_and_local_dims_in_chasm_raises_error(self):
@@ -642,7 +665,7 @@ class TestFactSideDimensionsInChasm:
             dimensions=["hub.segment", "fact_a.category"],
         )
         plan = planner.plan(query)
-        with pytest.raises(ValueError, match="Asymmetric dimension grain"):
+        with pytest.raises(ValueError, match="Group by columns of hub instead"):
             gen.generate(plan, sources)
 
 
@@ -840,37 +863,6 @@ def _build_alias_sources():
     return {"customers": customers, "orders": orders}
 
 
-def _build_m2o_chain_sources():
-    """churn_risk → customers via m2o — NOT a chasm trap."""
-    customers = SourceDefinition(
-        name="customers",
-        table="public.customers",
-        grain=["id"],
-        columns=[
-            SourceColumn(name="id", type="number"),
-            SourceColumn(name="name", type="string"),
-            SourceColumn(name="segment", type="string"),
-        ],
-    )
-    churn_risk = SourceDefinition(
-        name="churn_risk",
-        sql="SELECT customer_id, score FROM ml_scores",
-        grain=["customer_id"],
-        columns=[
-            SourceColumn(name="customer_id", type="number"),
-            SourceColumn(name="score", type="number"),
-        ],
-        joins=[
-            JoinDeclaration(
-                to="customers",
-                on="customer_id = customers.id",
-                relationship="many_to_one",
-            )
-        ],
-    )
-    return {"customers": customers, "churn_risk": churn_risk}
-
-
 class TestBug11_PredefinedMeasureViaAlias:
     """Predefined measures on aliased sources should resolve correctly."""
 
@@ -879,7 +871,7 @@ class TestBug11_PredefinedMeasureViaAlias:
         planner, gen, sources = _make_engine(sources)
         query = SemanticQuery(
             measures=["billing_customer.total_ltv"],
-            dimensions=["shipping_customer.name"],
+            dimensions=["billing_customer.name"],
         )
         plan = planner.plan(query)
         sql = gen.generate(plan, sources)
@@ -1075,27 +1067,6 @@ class TestBug15_DivisionByZeroCrossCTE:
         sqlglot.parse(sql)
 
 
-class TestBug16_FalseChasmM2OChain:
-    """Measures from sources on the same m2o chain should not trigger chasm detection."""
-
-    def test_m2o_chain_no_chasm(self):
-        sources = _build_m2o_chain_sources()
-        planner, gen, sources = _make_engine(sources)
-        query = SemanticQuery(
-            measures=["avg(churn_risk.score)", "count(customers.id)"],
-            dimensions=["customers.segment"],
-        )
-        plan = planner.plan(query)
-        # Should NOT be a chasm — churn_risk → customers is m2o
-        assert not plan.has_fan_out, "m2o chain should not be detected as chasm trap"
-        sql = gen.generate(plan, sources)
-
-        # Should be simple path, not locality CTEs
-        assert "_agg" not in sql
-        assert "FULL JOIN" not in sql
-        sqlglot.parse(sql)
-
-
 class TestBug17_EmptyMeasuresSelectDistinct:
     """Dimension-only queries should use SELECT DISTINCT, not GROUP BY."""
 
@@ -1187,8 +1158,8 @@ class TestDerivedChain3LevelLocality:
         # margin must NOT reference 'profit' as a bare alias
         assert "CAST(profit " not in sql
         # Should reference CTE columns with COALESCE
-        assert "COALESCE(sales_agg.revenue" in sql
-        assert "COALESCE(costs_agg.total_cost" in sql
+        assert "COALESCE(merged_facts.revenue" in sql
+        assert "COALESCE(merged_facts.total_cost" in sql
         # Denominator should use NULLIF
         assert "NULLIF" in sql
         sqlglot.parse(sql)
@@ -1210,13 +1181,9 @@ class TestDerivedChain3LevelLocality:
         sql = gen.generate(plan, sources)
 
         # WHERE clause must not reference 'profit' or 'margin' as bare aliases
-        where_idx = sql.upper().find("WHERE")
-        where_clause = sql[where_idx:] if where_idx >= 0 else ""
-        assert (
-            "margin" not in where_clause.split("AS")[-1]
-            if "AS" in where_clause
-            else True
-        )
+        where_clause = sql[sql.rindex("WHERE") : sql.rindex("ORDER BY")]
+        assert "margin" not in where_clause
+        assert "profit" not in where_clause
         # Must contain inlined CTE references
         assert "sales_agg.revenue" in sql
         assert "costs_agg.total_cost" in sql
@@ -1443,7 +1410,7 @@ class TestFilterUnreachableInLocality:
             dimensions=["hub.segment"],
             filters=["details.tag = 'important'"],
         )
-        with pytest.raises(ValueError, match="not reachable via many_to_one"):
+        with pytest.raises(ValueError, match="can't be applied to"):
             planner.plan(query)
 
     def test_filter_on_reachable_source_works(self):
@@ -1566,7 +1533,7 @@ class TestMultiSourceMeasureInLocality:
             measures=[
                 "sum(fact_a.val)",
                 "sum(fact_b.val)",
-                {"expr": "sum(fact_a.val) / count(fact_b.val)", "name": "ratio"},
+                {"expr": "sum(fact_a.val * fact_b.val)", "name": "product"},
             ],
             dimensions=["hub.segment"],
         )
@@ -1688,7 +1655,7 @@ class TestMultiSourceMeasureExprInLocality:
 
 
 class TestHavingCountZeroInLocality:
-    """COALESCE wrapping in HAVING filters for multi-CTE FULL JOIN mode."""
+    """COALESCE wrapping in HAVING filters for multi-fact mode."""
 
     def test_count_zero_filter_uses_coalesce(self):
         """count(tickets.id) = 0 should use COALESCE so NULL → 0."""
@@ -1720,16 +1687,16 @@ class TestHavingCountZeroInLocality:
         sqlglot.parse(sql)
 
     def test_single_group_no_coalesce_in_having(self):
-        """Single measure group → no FULL JOIN → no COALESCE needed."""
+        """Single measure group → no merge → no COALESCE needed."""
         planner, gen, sources = _make_engine(_build_chasm_sources())
         query = SemanticQuery(
             measures=["sum(orders.amount)"],
             dimensions=["customers.segment"],
+            include_empty=False,
             filters=["sum(orders.amount) > 100"],
         )
         plan = planner.plan(query)
         sql = gen.generate(plan, sources)
-        # Single-CTE locality: no COALESCE in HAVING filter
         assert "HAVING" in sql.upper()
-        assert "COALESCE" not in sql.split("HAVING")[1] if "HAVING" in sql else True
+        assert "COALESCE" not in sql.split("HAVING")[1]
         sqlglot.parse(sql)

@@ -17,7 +17,7 @@ export interface LocalKtxRelationshipCandidateTablesInput {
 }
 
 const DEFAULT_MAX_PARENT_TABLES = 20;
-const RELATIONSHIP_SUFFIX_TOKENS = new Set(['id', 'ids', 'key', 'keys', 'code', 'codes', 'uuid', 'uuids']);
+export const RELATIONSHIP_SUFFIX_TOKENS = new Set(['id', 'ids', 'key', 'keys', 'code', 'codes', 'uuid', 'uuids']);
 const normalizedTokenVariantsCache = new Map<string, string[]>();
 
 function roundedScore(value: number): number {

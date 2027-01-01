@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { parse as parseYaml } from 'yaml';
 import { type KtxLogger, noopLogger } from '../../../../context/core/config.js';
 import { resolveJinjaVariables } from '../../dbt-shared/project-vars.js';
+import { dbtTableName } from '../../dbt-shared/refs.js';
 
 interface DbtParsedColumn {
   name: string;
@@ -450,7 +451,7 @@ class DbtSchemaParser {
       return null;
     }
 
-    const toTable = this.parseRef(toRef);
+    const toTable = dbtTableName(toRef);
     if (!toTable) {
       this.logger.debug(`Could not parse ref: ${toRef}`);
       return null;
@@ -463,20 +464,6 @@ class DbtSchemaParser {
       toColumn,
       ...(fromSchema ? { fromSchema } : {}),
     };
-  }
-
-  private parseRef(refString: string): string | null {
-    const refMatch = refString.match(/ref\s*\(\s*['"]([^'"]+)['"]\s*\)/);
-    if (refMatch) {
-      return refMatch[1];
-    }
-
-    const sourceMatch = refString.match(/source\s*\(\s*['"][^'"]+['"]\s*,\s*['"]([^'"]+)['"]\s*\)/);
-    if (sourceMatch) {
-      return sourceMatch[1];
-    }
-
-    return null;
   }
 
   private normalizeDescription(description: string | undefined): string | null {

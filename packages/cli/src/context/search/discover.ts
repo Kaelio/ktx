@@ -1,14 +1,17 @@
 import type { KtxEmbeddingPort } from '../../context/core/embedding.js';
+import { buildTableRef } from '../../context/ingest/adapters/live-database/manifest.js';
 import type { KtxLocalProject } from '../../context/project/project.js';
-import type { KtxScanReport, KtxSchemaColumn, KtxSchemaTable, KtxTableRef } from '../../context/scan/types.js';
+import { scannedColumnSimilarities } from '../../context/scan/column-similarity.js';
+import { columnId } from '../../context/scan/local-enrichment.js';
+import type { KtxScanReport, KtxSchemaTable, KtxTableRef } from '../../context/scan/types.js';
 import { DEFAULT_PRIORITY, resolveDescription } from '../../context/sl/descriptions.js';
-import { loadLocalSlSourceRecords } from '../../context/sl/local-sl.js';
+import { loadLocalSlSourceRecords, localSlSourceSimilarities } from '../../context/sl/local-sl.js';
+import { manifestColumnRenames } from '../../context/sl/semantic-layer.service.js';
+import { loadTableDescriptions, type TableDescriptions } from '../../context/sl/table-descriptions.js';
 import { readLocalKnowledgePage, searchLocalKnowledgePages } from '../wiki/local-knowledge.js';
-import { HybridSearchCore } from '../../context/search/hybrid-search-core.js';
-import type { FusedSearchCandidate, SearchCandidateGenerator } from '../../context/search/types.js';
 
 type KtxDiscoverDataKind = 'wiki' | 'sl_source' | 'sl_measure' | 'sl_dimension' | 'table' | 'column';
-type KtxDiscoverDataMatchedOn = 'name' | 'display' | 'description' | 'comment' | 'expr' | 'sample_value' | 'body';
+type KtxDiscoverDataMatchedOn = 'name' | 'display' | 'description' | 'comment' | 'expr' | 'body';
 
 export interface KtxDiscoverDataInput {
   query: string;
@@ -36,21 +39,50 @@ export interface KtxDiscoverDataServiceOptions {
   embeddingService?: KtxEmbeddingPort | null;
 }
 
-interface CandidateRecord {
-  ref: Omit<KtxDiscoverDataRef, 'score'>;
-  rankScore: number;
+interface TextField {
+  matchedOn: KtxDiscoverDataMatchedOn;
+  text: string | null | undefined;
+  weight: number;
 }
 
-type RawTable = KtxSchemaTable & {
-  descriptions?: Record<string, string>;
-  columns: Array<KtxSchemaColumn & { descriptions?: Record<string, string>; sampleValues?: unknown[] }>;
-};
+interface FieldMatch {
+  matchedOn: KtxDiscoverDataMatchedOn;
+  text: string | null;
+}
+
+interface Item {
+  kind: KtxDiscoverDataKind;
+  /** Names that identify the item: a page's key and title, a table, or a column or measure with its table. */
+  names: string[];
+  /** A column or measure name without its table, which other tables may carry too. */
+  bareName?: string;
+  /** Set when the item stands for a scanned table or column; equal across the semantic layer and the raw schema. */
+  physicalKey?: string;
+  fields: TextField[];
+  /** Embedding similarity to the query. A table, a measure or a column without its own takes that of its source. */
+  similarity?: number;
+  /** The similarity is the item's own, so it can bring the item in without a word in common. */
+  ownSimilarity?: boolean;
+  physical?: Pick<KtxDiscoverDataRef, 'tableRef' | 'columnName'>;
+  ref(match: FieldMatch): Omit<KtxDiscoverDataRef, 'score' | 'kind' | 'matchedOn'>;
+}
 
 interface LatestScan {
   report: KtxScanReport;
   rawSourcesDir: string;
-  tables: RawTable[];
+  tables: KtxSchemaTable[];
+  /** Path of the scan's column embeddings, when it has any. */
+  embeddingsPath: string | null;
+  descriptions: TableDescriptions;
 }
+
+const PROSE: ReadonlySet<KtxDiscoverDataMatchedOn> = new Set(['description', 'comment', 'expr', 'body']);
+
+// A page has far more words for a question to match than a table or column has.
+const PAGE_WORDS_WEIGHT = 0.8;
+
+// Questions often use other words than the schema does, so meaning counts twice as much as shared words.
+const SIMILARITY_WEIGHT = 2 / 3;
 
 const ALL_KINDS: KtxDiscoverDataKind[] = ['wiki', 'sl_source', 'sl_measure', 'sl_dimension', 'table', 'column'];
 
@@ -100,10 +132,77 @@ function textScore(value: string | null | undefined, terms: readonly string[]): 
   return matched / terms.length;
 }
 
-function bestField(
-  fields: Array<{ matchedOn: KtxDiscoverDataMatchedOn; text: string | null | undefined; weight: number }>,
-  terms: readonly string[],
-): { matchedOn: KtxDiscoverDataMatchedOn; score: number; text: string | null } | null {
+function wordsOf(value: string | null | undefined): string[] {
+  return (value ?? '')
+    .replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2')
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean)
+    .map((word) => word.replace(/ies$/, 'y').replace(/(ch|sh|s|x)es$/, '$1').replace(/s$/, ''));
+}
+
+/**
+ * Share of the query taken up by a name that it spells out in full, per item.
+ * A bare name that several items of a kind carry (`status`, `id`) singles none of
+ * them out, so it doesn't count.
+ */
+function namedShares(queryWords: ReadonlySet<string>, items: readonly Item[]): Map<Item, number> {
+  const shareOf = (name: string): number => {
+    const words = new Set(wordsOf(name));
+    return [...words].every((word) => queryWords.has(word)) ? words.size / queryWords.size : 0;
+  };
+  const bareKey = ({ kind, bareName }: Item) => JSON.stringify([kind, wordsOf(bareName)]);
+  const bareCounts = new Map<string, number>();
+  for (const item of items) {
+    bareCounts.set(bareKey(item), (bareCounts.get(bareKey(item)) ?? 0) + 1);
+  }
+  return new Map(
+    items.map((item) => {
+      const singled = item.bareName !== undefined && bareCounts.get(bareKey(item)) === 1;
+      return [item, Math.max(...[...item.names, ...(singled ? [item.bareName!] : [])].map(shareOf))];
+    }),
+  );
+}
+
+/** Okapi BM25 over all items as one corpus, so that scores of different kinds compare. Names count twice. */
+function wordRelevance(queryWords: ReadonlySet<string>, items: readonly Item[]): Map<Item, number> {
+  const k1 = 1.2;
+  const b = 0.75;
+  const documents = items.map((item) => {
+    const names = new Set(item.names.flatMap(wordsOf));
+    const texts = new Map(item.fields.map((field) => [field.text, field.matchedOn]));
+    const rest = [...texts].flatMap(([text, matchedOn]) =>
+      wordsOf(text).filter((word) => PROSE.has(matchedOn) || !names.has(word)),
+    );
+    const counts = new Map<string, number>();
+    for (const word of [...names, ...names, ...rest]) {
+      if (queryWords.has(word)) {
+        counts.set(word, (counts.get(word) ?? 0) + 1);
+      }
+    }
+    return { item, counts, length: names.size * 2 + rest.length };
+  });
+  const averageLength = documents.reduce((sum, { length }) => sum + length, 0) / Math.max(1, documents.length);
+  const rarity = new Map(
+    [...queryWords].map((word) => {
+      const holders = documents.filter(({ counts }) => counts.has(word)).length;
+      return [word, Math.log(1 + (documents.length - holders + 0.5) / (holders + 0.5))];
+    }),
+  );
+  return new Map(
+    documents.map(({ item, counts, length }) => {
+      const norm = k1 * (1 - b + (b * length) / averageLength);
+      const score = [...counts].reduce((sum, [word, n]) => sum + (rarity.get(word)! * n * (k1 + 1)) / (n + norm), 0);
+      return [item, score];
+    }),
+  );
+}
+
+function pageTitle(content: string): string | null {
+  return content.match(/^#\s+(.+)$/m)?.[1] ?? null;
+}
+
+function bestField(fields: readonly TextField[], terms: readonly string[]): FieldMatch | null {
   const scored = fields
     .map((field) => ({
       matchedOn: field.matchedOn,
@@ -115,12 +214,25 @@ function bestField(
   return scored[0] ?? null;
 }
 
+function proseField(fields: readonly TextField[]): FieldMatch {
+  const { matchedOn, text } = fields.find((field) => field.text && PROSE.has(field.matchedOn)) ?? fields[0]!;
+  return { matchedOn, text: text ?? null };
+}
+
 function displayForTable(table: KtxTableRef): string {
   return [table.catalog, table.db, table.name].filter((part): part is string => Boolean(part)).join('.');
 }
 
 function tableRef(table: KtxSchemaTable): KtxTableRef {
   return { catalog: table.catalog, db: table.db, name: table.name };
+}
+
+function physicalKey(connectionId: string, table: string, column?: string): string {
+  return JSON.stringify([connectionId, table, column ?? null]);
+}
+
+function withoutQuotes(table: string): string {
+  return table.replace(/(^|\.)["`[](.+?)["`\]](?=\.|$)/g, '$1$2');
 }
 
 async function readJson<T>(project: KtxLocalProject, path: string): Promise<T> {
@@ -146,286 +258,348 @@ async function latestScan(project: KtxLocalProject, connectionId: string): Promi
   const report = await readJson<KtxScanReport>(project, reportPath);
   const rawSourcesDir = report.artifactPaths.rawSourcesDir ?? reportPath.slice(0, -'/scan-report.json'.length);
   const listedTables = await project.fileStore.listFiles(`${rawSourcesDir}/tables`);
-  const tables: RawTable[] = [];
+  const tables: KtxSchemaTable[] = [];
   for (const path of listedTables.files.filter((file) => file.endsWith('.json')).sort()) {
-    tables.push(await readJson<RawTable>(project, path));
+    tables.push(await readJson<KtxSchemaTable>(project, path));
   }
-  return { report, rawSourcesDir, tables };
+  const embeddingsPath = `${rawSourcesDir}/enrichment/embeddings.json`;
+  return {
+    report,
+    rawSourcesDir,
+    tables,
+    embeddingsPath: files.includes(embeddingsPath) ? embeddingsPath : null,
+    descriptions: await loadTableDescriptions(project.fileStore, connectionId),
+  };
+}
+
+/** Pages and sources are compared with the same query, so the provider embeds it once. */
+function embeddingOnce(service: KtxEmbeddingPort, query: string): KtxEmbeddingPort {
+  let embedding: Promise<number[]> | undefined;
+  return {
+    maxBatchSize: service.maxBatchSize,
+    computeEmbedding: (text) =>
+      text === query ? (embedding ??= service.computeEmbedding(query)) : service.computeEmbedding(text),
+    computeEmbeddingsBulk: (texts) => service.computeEmbeddingsBulk(texts),
+  };
 }
 
 function configuredConnectionIds(project: KtxLocalProject, connectionId?: string): string[] {
   return connectionId ? [connectionId] : Object.keys(project.config.connections).sort();
 }
 
-async function wikiCandidates(
+async function wikiItems(
   project: KtxLocalProject,
   input: KtxDiscoverDataInput,
   options: KtxDiscoverDataServiceOptions,
   terms: readonly string[],
-): Promise<CandidateRecord[]> {
-  const searchResults = await searchLocalKnowledgePages(project, {
+): Promise<Item[]> {
+  const results = await searchLocalKnowledgePages(project, {
     query: input.query,
     userId: options.userId,
+    connectionId: input.connectionId,
     embeddingService: options.embeddingService ?? null,
-    limit: Math.max(input.limit ?? 10, 25),
   });
-  const records: CandidateRecord[] = [];
-  for (const result of searchResults) {
+  const items: Item[] = [];
+  for (const result of results) {
     const page = await readLocalKnowledgePage(project, { key: result.key, userId: options.userId });
     const content = page?.content ?? '';
-    const matched = bestField(
-      [
+    const title = pageTitle(content);
+    items.push({
+      kind: 'wiki',
+      names: title ? [result.key, title] : [result.key],
+      similarity: result.similarity,
+      ownSimilarity: true,
+      fields: [
         { matchedOn: 'name', text: result.key, weight: 1.1 },
+        { matchedOn: 'name', text: title, weight: 1.1 },
         { matchedOn: 'description', text: result.summary, weight: 1 },
         { matchedOn: 'body', text: content, weight: 0.8 },
       ],
-      terms,
-    );
-    records.push({
-      rankScore: result.score + (matched?.score ?? 0),
-      ref: {
-        kind: 'wiki',
+      ref: () => ({
         id: result.key,
         summary: result.summary || null,
         snippet: snippetAround(content, terms),
-        matchedOn: matched?.matchedOn ?? 'body',
-      },
+      }),
     });
   }
-  return records.sort((left, right) => right.rankScore - left.rankScore || left.ref.id.localeCompare(right.ref.id));
+  return items;
 }
 
-async function slCandidates(
+async function slItems(
   project: KtxLocalProject,
   input: KtxDiscoverDataInput,
+  options: KtxDiscoverDataServiceOptions,
   kinds: ReadonlySet<KtxDiscoverDataKind>,
   terms: readonly string[],
-): Promise<CandidateRecord[]> {
-  const records: CandidateRecord[] = [];
+): Promise<Item[]> {
+  const items: Item[] = [];
+  const embeddingService = options.embeddingService ?? null;
+  const queryEmbedding = await embeddingService?.computeEmbedding(input.query).catch(() => null);
   for (const connectionId of configuredConnectionIds(project, input.connectionId)) {
-    const sources = await loadLocalSlSourceRecords(project, { connectionId }).catch(() => []);
-    for (const sourceRecord of sources) {
-      const source = sourceRecord.source;
+    const records = await loadLocalSlSourceRecords(project, { connectionId });
+    const similarities =
+      embeddingService && queryEmbedding
+        ? await localSlSourceSimilarities(project, { queryEmbedding, records, embeddingService })
+        : null;
+    for (const record of records) {
+      const { source } = record;
+      const table = source.table && withoutQuotes(source.table);
+      const similarity = similarities?.get(record);
       if (hasKind(kinds, 'sl_source')) {
         const description = resolveDescription(source.descriptions, { priority: DEFAULT_PRIORITY });
-        const matched = bestField(
-          [
+        items.push({
+          kind: 'sl_source',
+          names: [source.name],
+          similarity,
+          ...(table ? { physicalKey: physicalKey(connectionId, table) } : {}),
+          fields: [
             { matchedOn: 'name', text: source.name, weight: 1.2 },
             { matchedOn: 'description', text: description, weight: 1 },
             { matchedOn: 'display', text: source.table ?? source.sql ?? null, weight: 0.8 },
           ],
-          terms,
-        );
-        if (matched) {
-          records.push({
-            rankScore: matched.score,
-            ref: {
-              kind: 'sl_source',
-              id: source.name,
-              connectionId,
-              summary: description,
-              snippet:
-                matched.matchedOn === 'description'
-                  ? snippetAround(description, terms)
-                  : cap200(
-                      `${source.name}: ${[
-                        ...source.measures.map((measure) => measure.name),
-                        ...source.columns.map((column) => column.name),
-                      ]
-                        .slice(0, 3)
-                        .join(', ')}`,
-                    ),
-              matchedOn: matched.matchedOn,
-            },
-          });
-        }
+          ref: (match) => ({
+            id: source.name,
+            connectionId,
+            summary: description,
+            snippet:
+              match.matchedOn === 'description'
+                ? snippetAround(description, terms)
+                : cap200(
+                    `${source.name}: ${[
+                      ...source.measures.map((measure) => measure.name),
+                      ...source.columns.map((column) => column.name),
+                    ]
+                      .slice(0, 3)
+                      .join(', ')}`,
+                  ),
+          }),
+        });
       }
 
       if (hasKind(kinds, 'sl_measure')) {
         for (const measure of source.measures) {
-          const matched = bestField(
-            [
+          items.push({
+            kind: 'sl_measure',
+            names: [`${source.name}.${measure.name}`],
+            bareName: measure.name,
+            similarity,
+            fields: [
               { matchedOn: 'name', text: measure.name, weight: 1.2 },
               { matchedOn: 'description', text: measure.description, weight: 1 },
               { matchedOn: 'expr', text: measure.expr, weight: 0.9 },
             ],
-            terms,
-          );
-          if (matched) {
-            records.push({
-              rankScore: matched.score,
-              ref: {
-                kind: 'sl_measure',
-                id: `${source.name}.${measure.name}`,
-                connectionId,
-                summary: measure.description ?? null,
-                snippet: cap200(measure.expr),
-                matchedOn: matched.matchedOn,
-              },
-            });
-          }
+            ref: () => ({
+              id: `${source.name}.${measure.name}`,
+              connectionId,
+              summary: measure.description ?? null,
+              snippet: cap200(measure.expr),
+            }),
+          });
         }
       }
 
       if (hasKind(kinds, 'sl_dimension')) {
         for (const column of source.columns) {
           const description = resolveDescription(column.descriptions, { priority: DEFAULT_PRIORITY });
-          const matched = bestField(
-            [
+          items.push({
+            kind: 'sl_dimension',
+            names: [`${source.name}.${column.name}`],
+            bareName: column.name,
+            similarity,
+            ...(table ? { physicalKey: physicalKey(connectionId, table, column.name) } : {}),
+            fields: [
               { matchedOn: 'name', text: column.name, weight: 1.2 },
               { matchedOn: 'display', text: `${source.name}.${column.name}`, weight: 1.1 },
               { matchedOn: 'description', text: description, weight: 1 },
               { matchedOn: 'expr', text: column.expr, weight: 0.9 },
             ],
-            terms,
-          );
-          if (matched) {
-            records.push({
-              rankScore: matched.score,
-              ref: {
-                kind: 'sl_dimension',
-                id: `${source.name}.${column.name}`,
-                connectionId,
-                summary: description,
-                snippet: cap200(`${column.name} (${column.type})`),
-                matchedOn: matched.matchedOn,
-              },
-            });
-          }
+            ref: () => ({
+              id: `${source.name}.${column.name}`,
+              connectionId,
+              summary: description,
+              snippet: cap200(`${column.name} (${column.type})`),
+            }),
+          });
         }
       }
     }
   }
-  return records.sort((left, right) => right.rankScore - left.rankScore || left.ref.id.localeCompare(right.ref.id));
+  return items;
 }
 
-async function rawCandidates(
+async function rawItems(
   project: KtxLocalProject,
   input: KtxDiscoverDataInput,
+  options: KtxDiscoverDataServiceOptions,
   kinds: ReadonlySet<KtxDiscoverDataKind>,
   terms: readonly string[],
-): Promise<CandidateRecord[]> {
-  const records: CandidateRecord[] = [];
+): Promise<Item[]> {
+  const items: Item[] = [];
+  const proseSnippet = (match: FieldMatch, otherwise: string) =>
+    match.matchedOn === 'description' || match.matchedOn === 'comment'
+      ? snippetAround(match.text, terms)
+      : cap200(otherwise);
   for (const connectionId of configuredConnectionIds(project, input.connectionId)) {
     const scan = await latestScan(project, connectionId);
     if (!scan) {
       continue;
     }
+    const queryEmbedding =
+      scan.embeddingsPath && hasKind(kinds, 'column')
+        ? await options.embeddingService?.computeEmbedding(input.query).catch(() => null)
+        : null;
+    const similarities = queryEmbedding
+      ? await scannedColumnSimilarities(project, {
+          connectionId,
+          runId: scan.report.runId,
+          artifactPath: scan.embeddingsPath!,
+          queryEmbedding,
+        })
+      : null;
     for (const table of scan.tables) {
       const ref = tableRef(table);
       const display = displayForTable(ref);
-      const tableDescription = resolveDescription(table.descriptions, { priority: DEFAULT_PRIORITY }) ?? table.comment;
       if (hasKind(kinds, 'table')) {
-        const matched = bestField(
-          [
+        const description = scan.descriptions.table(ref);
+        items.push({
+          kind: 'table',
+          names: [table.name, display],
+          physicalKey: physicalKey(connectionId, buildTableRef(ref.name, ref.catalog, ref.db)),
+          physical: { tableRef: ref },
+          fields: [
             { matchedOn: 'name', text: table.name, weight: 1.2 },
             { matchedOn: 'display', text: display, weight: 1.1 },
-            { matchedOn: 'description', text: tableDescription, weight: 1 },
+            { matchedOn: 'description', text: description, weight: 1 },
             { matchedOn: 'comment', text: table.comment, weight: 1 },
           ],
-          terms,
-        );
-        if (matched) {
-          records.push({
-            rankScore: matched.score,
-            ref: {
-              kind: 'table',
-              id: display,
-              connectionId,
-              tableRef: ref,
-              summary: tableDescription,
-              snippet:
-                matched.matchedOn === 'description' || matched.matchedOn === 'comment'
-                  ? snippetAround(matched.text, terms)
-                  : cap200(table.columns.slice(0, 5).map((column) => column.name).join(', ')),
-              matchedOn: matched.matchedOn,
-            },
-          });
-        }
+          ref: (match) => ({
+            id: display,
+            connectionId,
+            summary: description ?? table.comment,
+            snippet: proseSnippet(match, table.columns.slice(0, 5).map((column) => column.name).join(', ')),
+          }),
+        });
       }
 
       if (hasKind(kinds, 'column')) {
+        const aliases = manifestColumnRenames(table.columns.map((column) => column.name));
         for (const column of table.columns) {
-          const columnDescription = resolveDescription(column.descriptions, { priority: DEFAULT_PRIORITY }) ?? column.comment;
-          const samples = (column.sampleValues ?? []).map((value) => String(value)).slice(0, 5);
-          const matched = bestField(
-            [
+          const description = scan.descriptions.column(ref, column.name);
+          const similarity = similarities?.get(columnId(table, column));
+          items.push({
+            kind: 'column',
+            names: [`${table.name}.${column.name}`, `${display}.${column.name}`],
+            bareName: column.name,
+            similarity,
+            ownSimilarity: similarity !== undefined && similarity > 0,
+            physicalKey: physicalKey(
+              connectionId,
+              buildTableRef(ref.name, ref.catalog, ref.db),
+              aliases.get(column.name) ?? column.name,
+            ),
+            physical: { tableRef: ref, columnName: column.name },
+            fields: [
               { matchedOn: 'name', text: column.name, weight: 1.2 },
               { matchedOn: 'display', text: `${display}.${column.name}`, weight: 1.1 },
-              { matchedOn: 'description', text: columnDescription, weight: 1 },
+              { matchedOn: 'description', text: description, weight: 1 },
               { matchedOn: 'comment', text: column.comment, weight: 1 },
-              { matchedOn: 'sample_value', text: samples.join(' '), weight: 1.3 },
             ],
-            terms,
-          );
-          if (matched) {
-            records.push({
-              rankScore: matched.score,
-              ref: {
-                kind: 'column',
-                id: `${display}.${column.name}`,
-                connectionId,
-                tableRef: ref,
-                columnName: column.name,
-                summary: columnDescription,
-                snippet:
-                  matched.matchedOn === 'sample_value'
-                    ? cap200(`${column.nativeType} - samples: ${samples.join(', ')}`)
-                    : matched.matchedOn === 'description' || matched.matchedOn === 'comment'
-                      ? snippetAround(matched.text, terms)
-                      : cap200(column.nativeType),
-                matchedOn: matched.matchedOn,
-              },
-            });
-          }
+            ref: (match) => ({
+              id: `${display}.${column.name}`,
+              connectionId,
+              summary: description ?? column.comment,
+              snippet: proseSnippet(match, column.nativeType),
+            }),
+          });
         }
       }
     }
   }
-  return records.sort((left, right) => right.rankScore - left.rankScore || left.ref.id.localeCompare(right.ref.id));
+  return items;
 }
 
-function generator(
-  name: string,
-  candidates: CandidateRecord[],
-  refsByKey: Map<string, Omit<KtxDiscoverDataRef, 'score'>>,
-): SearchCandidateGenerator {
-  candidates.forEach((candidate) =>
-    refsByKey.set(`${candidate.ref.kind}:${candidate.ref.connectionId ?? ''}:${candidate.ref.id}`, candidate.ref),
-  );
-  return {
-    lane: name,
-    weight: 1,
-    async generate() {
-      return {
-        candidates: candidates.map((candidate, index) => ({
-          id: `${candidate.ref.kind}:${candidate.ref.connectionId ?? ''}:${candidate.ref.id}`,
-          rank: index + 1,
-          rawScore: candidate.rankScore,
-        })),
-      };
-    },
-  };
+/** Lists each table and column once: where the semantic layer covers a raw item, its item takes over the raw text and names. */
+function mergePhysical(semanticLayer: readonly Item[], rawSchema: readonly Item[]): Item[] {
+  const rawByKey = new Map(rawSchema.map((item) => [item.physicalKey, item]));
+  const covered = new Set<Item>();
+  const merged = semanticLayer.map((item) => {
+    const raw = item.physicalKey === undefined ? undefined : rawByKey.get(item.physicalKey);
+    if (!raw) {
+      return item;
+    }
+    covered.add(raw);
+    return {
+      ...item,
+      names: [...item.names, ...raw.names],
+      fields: [...item.fields, ...raw.fields],
+      similarity: raw.similarity ?? item.similarity,
+      ownSimilarity: raw.ownSimilarity,
+      physical: raw.physical,
+    };
+  });
+  return [...merged, ...rawSchema.filter((item) => !covered.has(item))];
 }
 
-function hydrate(
-  fused: FusedSearchCandidate[],
-  refsByKey: Map<string, Omit<KtxDiscoverDataRef, 'score'>>,
-): KtxDiscoverDataRef[] {
-  const maxScore = Math.max(...fused.map((candidate) => candidate.score), 0);
-  return fused
-    .map((candidate) => {
-      const ref = refsByKey.get(candidate.id);
-      if (!ref) {
-        return null;
+interface RankedRef {
+  ref: Omit<KtxDiscoverDataRef, 'score'>;
+  share: number;
+  score: number;
+}
+
+/**
+ * Keeps many pages on one subject from burying the table that answers, and the other
+ * way round: while both are left, at most two of one side follow each other.
+ */
+function mixSides(ranked: readonly RankedRef[]): RankedRef[] {
+  const pages = ranked.filter(({ ref }) => ref.kind === 'wiki');
+  const data = ranked.filter(({ ref }) => ref.kind !== 'wiki');
+  const mixed: RankedRef[] = [];
+  while (pages.length > 0 && data.length > 0) {
+    const better = pages[0]!.score > data[0]!.score ? pages : data;
+    const lastTwo = mixed.slice(-2).map(({ ref }) => (ref.kind === 'wiki' ? pages : data));
+    const repeated = lastTwo.length === 2 && lastTwo.every((side) => side === better);
+    const side = repeated ? (better === pages ? data : pages) : better;
+    mixed.push(side.shift()!);
+  }
+  return [...mixed, ...pages, ...data];
+}
+
+function rankItems(query: string, terms: readonly string[], items: readonly Item[]): KtxDiscoverDataRef[] {
+  const queryWords = new Set(wordsOf(query));
+  const relevance = wordRelevance(queryWords, items);
+  const shares = namedShares(queryWords, items);
+  const topRelevance = [...relevance.values()].reduce((top, value) => Math.max(top, value), 0) || 1;
+  const topSimilarity = items.reduce((top, item) => Math.max(top, item.similarity ?? 0), 0) || 1;
+
+  const ranked = items
+    .flatMap((item): RankedRef[] => {
+      // Without a word in common, only an item's own similarity counts: its table's would bring in every column.
+      const match = bestField(item.fields, terms) ?? (item.ownSimilarity ? proseField(item.fields) : null);
+      if (!match) {
+        return [];
       }
-      return {
-        ...ref,
-        // 3 decimals is plenty for a relative-rank hint; 6 just spent bytes on noise.
-        score: maxScore > 0 ? Number((candidate.score / maxScore).toFixed(3)) : 0,
-      };
+      const words = ((relevance.get(item) ?? 0) / topRelevance) * (item.kind === 'wiki' ? PAGE_WORDS_WEIGHT : 1);
+      const relevant =
+        item.similarity === undefined
+          ? words
+          : words * (1 - SIMILARITY_WEIGHT) + (Math.max(0, item.similarity) / topSimilarity) * SIMILARITY_WEIGHT;
+      const share = shares.get(item) ?? 0;
+      // A name that makes up half the query goes first; one mentioned in a longer question only settles ties.
+      const score = share >= 0.5 ? 1 + share : relevant;
+      return [{ ref: { kind: item.kind, ...item.ref(match), matchedOn: match.matchedOn, ...item.physical }, share, score }];
     })
-    .filter((result): result is KtxDiscoverDataRef => result !== null);
+    .sort(
+      (left, right) =>
+        right.score - left.score || right.share - left.share || left.ref.id.localeCompare(right.ref.id),
+    );
+  const topScore = ranked[0]?.score || 1;
+  const named = ranked.filter(({ score }) => score > 1);
+  let ceiling = 1;
+  return [...named, ...mixSides(ranked.slice(named.length))].map(({ ref, score }) => {
+    ceiling = Math.min(ceiling, score / topScore);
+    // 3 decimals is plenty for a relative-rank hint; 6 just spent bytes on noise.
+    return { ...ref, score: Number(ceiling.toFixed(3)) };
+  });
 }
 
 export function createKtxDiscoverDataService(
@@ -441,29 +615,17 @@ export function createKtxDiscoverDataService(
       }
       const kinds = new Set(input.kinds ?? ALL_KINDS);
       const terms = queryTerms(query);
-      const refsByKey = new Map<string, Omit<KtxDiscoverDataRef, 'score'>>();
-      const generators: SearchCandidateGenerator[] = [];
-
-      if (hasKind(kinds, 'wiki')) {
-        generators.push(generator('wiki', await wikiCandidates(project, { ...input, limit }, options, terms), refsByKey));
-      }
-      if (hasKind(kinds, 'sl_source') || hasKind(kinds, 'sl_measure') || hasKind(kinds, 'sl_dimension')) {
-        generators.push(generator('semantic_layer', await slCandidates(project, { ...input, limit }, kinds, terms), refsByKey));
-      }
-      if (hasKind(kinds, 'table') || hasKind(kinds, 'column')) {
-        generators.push(generator('raw_schema', await rawCandidates(project, { ...input, limit }, kinds, terms), refsByKey));
-      }
-      if (generators.length === 0) {
-        return [];
-      }
-
-      const result = await new HybridSearchCore().search({
-        queryText: query,
-        limit,
-        generators,
-        laneWeights: { wiki: 1, semantic_layer: 1, raw_schema: 1 },
-      });
-      return hydrate(result.results, refsByKey);
+      const scope = { ...input, query };
+      const { userId, embeddingService } = options;
+      const lookup = { userId, embeddingService: embeddingService ? embeddingOnce(embeddingService, query) : null };
+      const wiki = hasKind(kinds, 'wiki') ? await wikiItems(project, scope, lookup, terms) : [];
+      const semanticLayer =
+        hasKind(kinds, 'sl_source') || hasKind(kinds, 'sl_measure') || hasKind(kinds, 'sl_dimension')
+          ? await slItems(project, scope, lookup, kinds, terms)
+          : [];
+      const rawSchema =
+        hasKind(kinds, 'table') || hasKind(kinds, 'column') ? await rawItems(project, scope, lookup, kinds, terms) : [];
+      return rankItems(query, terms, [...wiki, ...mergePhysical(semanticLayer, rawSchema)]).slice(0, limit);
     },
   };
 }

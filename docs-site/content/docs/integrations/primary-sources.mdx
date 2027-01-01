@@ -36,7 +36,7 @@ Agents should prefer environment or file references over literal secrets.
 | `path` | Yes for path-style SQLite/DuckDB | SQLite, DuckDB | Local SQLite or DuckDB database path or `env:NAME` reference |
 | `max_bytes_billed` | No | BigQuery | Maximum bytes billed per query job |
 | `query_timeout_ms` | No | all warehouses | Maximum execution time for a single read-only query, in milliseconds (default 30000). A query exceeding it is cancelled server-side (or, for SQLite, by terminating the off-process executor) and returns a `query exceeded Ns` error so the agent can revise. |
-| `project_id` | No | BigQuery | Optional local descriptor and mapping metadata; not used for BigQuery authentication |
+| `project_id` | Without `credentials_json` | BigQuery | Google Cloud project that queries run in and bill to when **ktx** signs in with Application Default Credentials. With `credentials_json`, it is only mapping metadata |
 | `region` | Yes | Athena | AWS region where the Athena workgroup and Glue catalog reside (e.g. `us-east-1`) |
 | `s3_staging_dir` | Yes | Athena | S3 URI for Athena query result storage (e.g. `s3://my-bucket/athena-results/`) |
 | `workgroup` | No | Athena | Athena workgroup name (default `primary`) |
@@ -87,8 +87,8 @@ connections:
 
 | Feature | Supported | Notes |
 |---------|-----------|-------|
-| Tables & views | Yes | Via `pg_catalog` |
-| Primary keys | Yes | Via `information_schema.table_constraints` |
+| Tables & views | Yes | Via `pg_catalog`, including partitioned tables, materialized views, and foreign tables. Individual partitions are skipped unless `enabled_tables` names them |
+| Primary keys | Yes | Via `pg_constraint` |
 | Foreign keys | Yes | Full constraint detection |
 | Row count estimates | Yes | Via `pg_class.reltuples` |
 | Column statistics | Yes | Requires `pg_read_all_stats` role |
@@ -121,12 +121,13 @@ This helps **ktx** understand how your team actually queries the data.
 - Named parameters converted to positional (`$1`, `$2`, ...)
 - Supports `COUNT(*) FILTER (WHERE ...)` for null analysis
 - Full support for PostgreSQL types: `uuid`, `jsonb`, `timestamptz`, `numeric`, `text[]`, etc.
+- `date` and `timestamp` values are returned as PostgreSQL shows them, whatever the time zone of the machine that runs **ktx**; `timestamptz` is returned in UTC
 
 ---
 
 ## Snowflake
 
-Connects via the Snowflake SDK. Supports multi-schema scanning, RSA key authentication, and query-history configuration for Snowflake query history.
+Connects via the Snowflake SDK. Supports multi-schema scanning, password, RSA key pair, OAuth token, programmatic access token, and browser-based SSO authentication, and query-history configuration for Snowflake query history.
 
 ### Connection config
 
@@ -154,8 +155,29 @@ single schema, `schema_name: PUBLIC` is accepted as an equivalent shorthand.
 
 | Method | Config |
 |--------|--------|
-| Password | `password: env:SNOWFLAKE_PASSWORD` |
+| Password (default) | `password: env:SNOWFLAKE_PASSWORD` |
 | RSA key pair | `authMethod: rsa`, `privateKey: file:~/.ssh/snowflake_key.pem`, optional `passphrase` |
+| OAuth token | `authMethod: oauth`, `token: env:SNOWFLAKE_OAUTH_TOKEN` |
+| Programmatic access token | `authMethod: pat`, `token: env:SNOWFLAKE_PAT` |
+| Browser SSO | `authMethod: externalbrowser` — opens a browser window for SSO/MFA login |
+
+For `oauth`, `pat`, and `externalbrowser`, `username` is optional — identity is carried by the token or resolved by the IDP.
+
+```yaml title="ktx.yaml — OAuth example"
+connections:
+  my-snowflake:
+    driver: snowflake
+    authMethod: oauth
+    account: xy12345
+    warehouse: ANALYTICS_WH
+    database: PROD
+    token: env:SNOWFLAKE_OAUTH_TOKEN
+    role: ANALYST
+```
+
+`token` accepts the same references as other secrets. `env:VAR` reads from an environment variable, `file:/path/to/token` reads from a file, and a literal value also works.
+
+Browser SSO authentication is interactive — running `ktx connection test` or `ktx setup` will open a browser window to complete the Snowflake SSO flow. Not suitable for headless or CI environments. `ktx setup`'s Snowflake wizard supports all five auth methods, both when creating a new connection and when editing an existing one.
 
 ### Features
 
@@ -200,7 +222,7 @@ artifact shape as Postgres and BigQuery.
 
 ## BigQuery
 
-Authenticates via GCP service account credentials. Supports multi-dataset scanning and query-history configuration for `INFORMATION_SCHEMA.JOBS_BY_PROJECT`.
+Authenticates with Google's Application Default Credentials or a service account key. Supports multi-dataset scanning and query-history configuration for `INFORMATION_SCHEMA.JOBS_BY_PROJECT`.
 
 ### Connection config
 
@@ -208,7 +230,7 @@ Authenticates via GCP service account credentials. Supports multi-dataset scanni
 connections:
   my-bigquery:
     driver: bigquery
-    credentials_json: file:~/.config/gcloud/bq-service-account.json
+    project_id: my-gcp-project
     dataset_id: analytics
     location: US
 ```
@@ -237,7 +259,7 @@ as `project.dataset`:
 connections:
   public-bq:
     driver: bigquery
-    credentials_json: file:~/.config/gcloud/bq-service-account.json
+    project_id: my-gcp-project
     location: US
     dataset_ids:
       - bigquery-public-data.austin_311
@@ -246,7 +268,7 @@ connections:
 ```
 
 **ktx** introspects each dataset in its host project while every query job still
-bills to the `project_id` inside your `credentials_json`. A bare `dataset` entry
+bills to the connection's own project. A bare `dataset` entry
 (no prefix) is scanned in your own project, exactly as before. A single
 connection may mix datasets from several projects, and two projects may host
 datasets with the same name without colliding.
@@ -261,13 +283,22 @@ cross-project dataset regardless of region.
 
 | Method | Config |
 |--------|--------|
+| Application Default Credentials | `project_id: my-gcp-project`, without `credentials_json` |
 | Service account JSON | `credentials_json: file:/path/to/key.json` |
 | Environment variable | `credentials_json: env:BIGQUERY_CREDENTIALS_JSON` |
 
-The project ID is extracted automatically from the service account JSON file.
-If you set `project_id` in `ktx.yaml`, **ktx** treats it as local descriptor and
-mapping metadata. The BigQuery connector still authenticates with the
-`project_id` inside `credentials_json`.
+With Application Default Credentials, no key is stored in your project. Google's
+client library uses the first of these it finds:
+
+- the credential file named by `GOOGLE_APPLICATION_CREDENTIALS`
+- your own login, after `gcloud auth application-default login`
+- the service account attached to the machine or workload on Google Cloud
+
+Set `project_id` to the project that queries should run in and bill to.
+
+With `credentials_json`, **ktx** uses only that service account key, and queries
+run in the `project_id` inside it. A `project_id` in `ktx.yaml` is then only
+mapping metadata.
 
 ### Features
 
@@ -305,6 +336,9 @@ staged artifact shape as Postgres and Snowflake.
 
 - Parameter binding uses named `@param` syntax
 - Arrays flattened to comma-separated strings in results
+- Relationship profiling records scalar `BYTES` samples as hex and measures
+  their length in bytes. It compares binary keys directly and skips repeated
+  fields when looking for keys.
 - Location specified at query execution time
 - Supports the `max_bytes_billed` limit from `ktx.yaml`; the shared `query_timeout_ms` field maps to the query job's `jobTimeoutMs`
 
@@ -437,6 +471,7 @@ connections:
 - Uses `LIMIT X OFFSET Y` for pagination
 - Multi-database scanning uses `schemas` as the selected database list
 - Supports 20+ MySQL types including `enum`, `json`, `datetime`, `decimal`
+- `DATE`, `DATETIME`, and `TIMESTAMP` values are returned as MySQL shows them, whatever the time zone of the machine that runs **ktx**
 - Table comments extracted with InnoDB metadata prefix stripping
 
 ---
@@ -474,6 +509,15 @@ selected scan scope is stored in `connections.<id>.databases`. The single
 |--------|--------|
 | URL | `url: env:CLICKHOUSE_DATABASE_URL` |
 | Password | `password: env:CLICKHOUSE_PASSWORD` or `password: file:/path/to/secret` |
+
+If the user is read-only, set `readonly = 2`. It still blocks writes, but lets
+**ktx** set the query timeout and result format. `readonly = 1` refuses those
+settings, so queries fail:
+
+```sql
+CREATE USER ktx_reader IDENTIFIED BY 'your-password' SETTINGS readonly = 2;
+GRANT SELECT ON analytics.* TO ktx_reader;
+```
 
 ### Features
 
@@ -657,6 +701,7 @@ No authentication required — DuckDB is file-based. The `.duckdb` file must be 
 
 - Introspection scans the `main` schema only
 - Execution is read-only; **ktx** opens the file without write access
+- Queries can only read the database file itself. Functions such as `read_csv` and `read_parquet`, URLs, and views over files outside the database are refused; load that data into tables first
 - Parameter binding uses positional `?` placeholders
 - Uses `LIMIT X OFFSET Y` for pagination
 - Database file must exist before `ktx connection test` or ingest runs

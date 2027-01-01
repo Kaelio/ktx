@@ -1,3 +1,5 @@
+import { incompatibleBigQueryKeyTypes } from '../connections/bigquery-types.js';
+import type { KtxConnectionDriver } from './types.js';
 import type {
   KtxEnrichedColumn,
   KtxEnrichedSchema,
@@ -5,6 +7,7 @@ import type {
   KtxRelationshipEndpoint,
   KtxRelationshipType,
 } from './enrichment-types.js';
+import { keyIdentity } from './relationship-key-format.js';
 import { localCandidateTables } from './relationship-locality.js';
 import {
   type KtxRelationshipNormalizedName,
@@ -13,12 +16,13 @@ import {
   singularizeKtxRelationshipToken,
 } from './relationship-name-similarity.js';
 export { normalizeKtxRelationshipName } from './relationship-name-similarity.js';
-import type { KtxRelationshipProfileArtifact } from './relationship-profiling.js';
+import { columnProfile, type KtxRelationshipProfileArtifact, profiledRowCount } from './relationship-profiling.js';
 import {
   scoreKtxRelationshipCandidate,
   type KtxRelationshipScoreBreakdown,
   type KtxRelationshipSignalVector,
 } from './relationship-scoring.js';
+import { ktxBaseType } from './type-normalization.js';
 
 type KtxRelationshipDiscoveryCandidateSource =
   | 'exact_column_match'
@@ -87,8 +91,33 @@ interface KtxRelationshipTargetKeyEvidence {
   reasons: string[];
 }
 
-const INTEGER_TYPES = new Set(['integer', 'int', 'bigint', 'smallint', 'tinyint', 'int4', 'int8', 'number']);
-const STRING_TYPES = new Set(['text', 'varchar', 'character varying', 'char', 'character', 'string']);
+// Databases compare any two number types with each other, whatever their width or scale.
+// Booleans stay out: Postgres won't compare bool to int, and MySQL's BOOLEAN has base type tinyint.
+const NUMBER_TYPE =
+  /^(?:u?(?:tiny|small|medium|big|huge)?int(?:eger)?\d*(?: unsigned)?|number|numeric|bignumeric|decimal|dec|fixed|money|smallmoney|float\d*|double(?: precision)?|real)$/;
+const STRING_TYPES = new Set([
+  'text',
+  'tinytext',
+  'mediumtext',
+  'longtext',
+  'ntext',
+  'varchar',
+  'varchar2',
+  'nvarchar',
+  'nvarchar2',
+  'character varying',
+  'char',
+  'nchar',
+  'character',
+  'bpchar',
+  'string',
+  'fixedstring',
+  'citext',
+  'enum',
+  'set',
+  'clob',
+  'nclob',
+]);
 const UUID_TYPES = new Set(['uuid', 'uniqueidentifier']);
 const SELF_REFERENCE_NAMES = new Set(['parent_id', 'manager_id', 'reported_to_id', 'supervisor_id', 'reports_to_id']);
 const REFERENCE_SUFFIXES: Array<{ suffix: string; reason: string }> = [
@@ -126,18 +155,16 @@ function columnSuffixMatchesTarget(input: { fromColumn: KtxEnrichedColumn; toCol
   return source !== target && target.length > 0 && source.endsWith(`_${target}`);
 }
 
-function normalizeType(column: KtxEnrichedColumn): string {
-  const rawType = (column.normalizedType || column.nativeType || '').toLowerCase().trim();
-  return rawType.includes('(') ? (rawType.split('(')[0] ?? '') : rawType;
-}
-
-function typesCompatible(left: KtxEnrichedColumn, right: KtxEnrichedColumn): boolean {
-  const leftType = normalizeType(left);
-  const rightType = normalizeType(right);
+export function typesCompatible(left: KtxEnrichedColumn, right: KtxEnrichedColumn, driver?: KtxConnectionDriver): boolean {
+  if (incompatibleBigQueryKeyTypes(driver, left.nativeType, right.nativeType)) {
+    return false;
+  }
+  const leftType = ktxBaseType(left.normalizedType || left.nativeType);
+  const rightType = ktxBaseType(right.normalizedType || right.nativeType);
   if (leftType === rightType) {
     return true;
   }
-  if (INTEGER_TYPES.has(leftType) && INTEGER_TYPES.has(rightType)) {
+  if (NUMBER_TYPE.test(leftType) && NUMBER_TYPE.test(rightType)) {
     return true;
   }
   if (STRING_TYPES.has(leftType) && STRING_TYPES.has(rightType)) {
@@ -243,10 +270,15 @@ function parentTableNameAliases(table: KtxEnrichedTable): Set<string> {
   return aliases;
 }
 
+/** One column of a multi-column primary key can repeat and can reference another table. */
+export function isWholePrimaryKey(table: KtxEnrichedTable, column: KtxEnrichedColumn): boolean {
+  return column.primaryKey && table.columns.every((other) => other === column || !other.primaryKey);
+}
+
 function targetKeyScore(table: KtxEnrichedTable, column: KtxEnrichedColumn): number {
   const columnName = normalizedColumnName(column).normalized;
   const tableKeyBases = parentTableNameAliases(table);
-  if (column.primaryKey) {
+  if (isWholePrimaryKey(table, column)) {
     return 1;
   }
   if (columnName === 'id') {
@@ -264,14 +296,6 @@ function targetKeyScore(table: KtxEnrichedTable, column: KtxEnrichedColumn): num
   return 0;
 }
 
-function profileColumn(
-  profiles: KtxRelationshipProfileArtifact | undefined,
-  tableName: string,
-  columnName: string,
-) {
-  return profiles?.columns[`${tableName}.${columnName}`] ?? null;
-}
-
 function profileSampleOverlap(input: {
   profiles: KtxRelationshipProfileArtifact | undefined;
   fromTable: KtxEnrichedTable;
@@ -279,18 +303,14 @@ function profileSampleOverlap(input: {
   toTable: KtxEnrichedTable;
   toColumn: KtxEnrichedColumn;
 }): number {
-  const source = profileColumn(input.profiles, input.fromTable.ref.name, input.fromColumn.name);
-  const target = profileColumn(input.profiles, input.toTable.ref.name, input.toColumn.name);
+  const source = input.profiles && columnProfile(input.profiles, input.fromTable.ref, input.fromColumn.name);
+  const target = input.profiles && columnProfile(input.profiles, input.toTable.ref, input.toColumn.name);
   if (!source || !target || source.sampleValues.length === 0 || target.sampleValues.length === 0) {
     return 0;
   }
-  const targetValues = new Set(target.sampleValues.map((value) => value.toLowerCase()));
-  const overlap = source.sampleValues.filter((value) => targetValues.has(value.toLowerCase())).length;
+  const targetValues = new Set(target.sampleValues.map(keyIdentity));
+  const overlap = source.sampleValues.filter((value) => targetValues.has(keyIdentity(value))).length;
   return overlap / source.sampleValues.length;
-}
-
-function tableProfileRowCount(profiles: KtxRelationshipProfileArtifact | undefined, tableName: string): number | null {
-  return profiles?.tables.find((table) => table.table.name === tableName)?.rowCount ?? null;
 }
 
 function structuralPriorScore(input: {
@@ -302,8 +322,8 @@ function structuralPriorScore(input: {
     return 0.72;
   }
 
-  const sourceRows = tableProfileRowCount(input.profiles, input.fromTable.ref.name);
-  const targetRows = tableProfileRowCount(input.profiles, input.toTable.ref.name);
+  const sourceRows = input.profiles ? profiledRowCount(input.profiles, input.fromTable.ref) : null;
+  const targetRows = input.profiles ? profiledRowCount(input.profiles, input.toTable.ref) : null;
   if (sourceRows === null || targetRows === null || sourceRows <= 0 || targetRows <= 0) {
     return 0.5;
   }
@@ -326,14 +346,14 @@ function candidateSignalVector(input: {
   valueOverlap: number;
   embeddingSimilarity?: number;
 }): KtxRelationshipSignalVector {
-  const sourceProfile = profileColumn(input.profiles, input.fromTable.ref.name, input.fromColumn.name);
-  const targetProfile = profileColumn(input.profiles, input.toTable.ref.name, input.toColumn.name);
+  const sourceProfile = input.profiles && columnProfile(input.profiles, input.fromTable.ref, input.fromColumn.name);
+  const targetProfile = input.profiles && columnProfile(input.profiles, input.toTable.ref, input.toColumn.name);
   const targetUniqueness = targetProfile?.uniquenessRatio ?? input.targetKeyScore;
   const sourceNonNullness = sourceProfile ? 1 - sourceProfile.nullRate : 0.5;
 
   return {
     nameSimilarity: input.nameScore,
-    typeCompatibility: typesCompatible(input.fromColumn, input.toColumn) ? 1 : 0,
+    typeCompatibility: typesCompatible(input.fromColumn, input.toColumn, input.profiles?.driver) ? 1 : 0,
     valueOverlap: input.valueOverlap,
     embeddingSimilarity: input.embeddingSimilarity ?? 0,
     profileUniqueness: targetUniqueness,
@@ -385,7 +405,7 @@ function targetKeyEvidence(
     return { score: deterministicScore, reasons: ['target_key_like'] };
   }
 
-  const profile = profileColumn(profiles, table.ref.name, column.name);
+  const profile = profiles && columnProfile(profiles, table.ref, column.name);
   if (!profile || profile.uniquenessRatio < 0.98 || profile.nullRate > 0.05) {
     return { score: 0, reasons: [] };
   }
@@ -554,7 +574,7 @@ function generateKtxEmbeddingRelationshipCandidates(
 
   for (const fromTable of tables) {
     for (const fromColumn of fromTable.columns) {
-      if (fromColumn.primaryKey || !hasUsableEmbedding(fromColumn)) {
+      if (isWholePrimaryKey(fromTable, fromColumn) || !hasUsableEmbedding(fromColumn)) {
         continue;
       }
 
@@ -565,7 +585,7 @@ function generateKtxEmbeddingRelationshipCandidates(
         }
 
         for (const toColumn of toTable.columns) {
-          if (!hasUsableEmbedding(toColumn) || !typesCompatible(fromColumn, toColumn)) {
+          if (!hasUsableEmbedding(toColumn) || !typesCompatible(fromColumn, toColumn, options.profiles?.driver)) {
             continue;
           }
 
@@ -629,7 +649,7 @@ export function generateKtxRelationshipDiscoveryCandidates(
 
   for (const fromTable of tables) {
     for (const fromColumn of fromTable.columns) {
-      if (fromColumn.primaryKey) {
+      if (isWholePrimaryKey(fromTable, fromColumn)) {
         continue;
       }
       const sourceReference = sourceColumnReference(fromColumn);
@@ -651,7 +671,7 @@ export function generateKtxRelationshipDiscoveryCandidates(
 
         for (const toColumn of toTable.columns) {
           const keyEvidence = targetKeyEvidence(toTable, toColumn, options.profiles);
-          if (keyEvidence.score === 0 || !typesCompatible(fromColumn, toColumn)) {
+          if (keyEvidence.score === 0 || !typesCompatible(fromColumn, toColumn, options.profiles?.driver)) {
             continue;
           }
 
@@ -765,7 +785,7 @@ export function inferKtxRelationshipTargetPks(
   const incoming = new Map<string, { table: string; column: string; scores: number[] }>();
   for (const candidate of candidates) {
     const toColumn = singleRelationshipColumn(candidate.to);
-    const key = `${candidate.to.table.name}.${toColumn}`;
+    const key = `${candidate.to.tableId}.${toColumn}`;
     const item = incoming.get(key) ?? { table: candidate.to.table.name, column: toColumn, scores: [] };
     item.scores.push(candidate.confidence);
     incoming.set(key, item);

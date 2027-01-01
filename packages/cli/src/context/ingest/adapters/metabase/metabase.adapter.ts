@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ChunkResult, DiffSet, FetchContext, ScopeDescriptor, SourceAdapter } from '../../types.js';
-import { chunkMetabaseStagedDir } from './chunk.js';
+import { chunkMetabaseStagedDir, loadUnresolvedCards } from './chunk.js';
 import type { MetabaseClientFactory } from './client-port.js';
 import { detectMetabaseStagedDir } from './detect.js';
 import { fetchMetabaseBundle, type MetabaseFetchLogger } from './fetch.js';
@@ -45,9 +45,12 @@ export class MetabaseSourceAdapter implements SourceAdapter {
     const syncConfig = stagedSyncConfigSchema.parse(JSON.parse(body));
     const scope = computeFetchScope(syncConfig);
     const fingerprint = hashScope(scope);
+    // An unresolved card has no staged file but still exists in Metabase, so its missing file is not a deletion.
+    const unresolvedCards = (await loadUnresolvedCards(stagedDir)) ?? [];
+    const unresolvedPaths = new Set(unresolvedCards.map((card) => `${STAGED_FILES.cardsDir}/${card.cardId}.json`));
     return {
       fingerprint,
-      isPathInScope: (p) => isPathInMetabaseScope(p, scope),
+      isPathInScope: (p) => isPathInMetabaseScope(p, scope) && !unresolvedPaths.has(p),
     };
   }
 }

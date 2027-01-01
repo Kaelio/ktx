@@ -28,6 +28,7 @@ import {
 } from '../../context/scan/types.js';
 import sql from 'mssql';
 import { resolveStringReference } from '../shared/string-reference.js';
+import { KtxQueryError } from '../../errors.js';
 
 export interface KtxSqlServerConnectionConfig {
   driver?: string;
@@ -277,6 +278,12 @@ function isSqlServerTimeoutError(error: unknown): boolean {
   return Boolean(error) && typeof error === 'object' && (error as { code?: unknown }).code === 'ETIMEOUT';
 }
 
+// Severity 11, 15 and 16 are errors in the statement. 13 is a deadlock, 14 a missing permission, 17 and up
+// a server problem, and a lost connection has no severity.
+function isSqlServerRejectedQuery(error: unknown): boolean {
+  return [11, 15, 16].includes(Number((error as { class?: unknown } | null)?.class));
+}
+
 function limitSqlForSqlServerExecution(sqlText: string, maxRows: number | undefined): string {
   const trimmed = stripTrailingSqlNoise(assertReadOnlySql(sqlText));
   if (!maxRows) {
@@ -364,7 +371,7 @@ export class KtxSqlServerScanConnector implements KtxScanConnector {
   private readonly now: () => Date;
   private readonly deadlineMs: number;
   private readonly dialect = getSqlDialectForDriver('sqlserver');
-  private pool: KtxSqlServerPool | null = null;
+  private pool: Promise<KtxSqlServerPool> | null = null;
   private resolvedEndpoint: KtxSqlServerResolvedEndpoint | null = null;
 
   constructor(options: KtxSqlServerScanConnectorOptions) {
@@ -540,10 +547,9 @@ export class KtxSqlServerScanConnector implements KtxScanConnector {
   }
 
   async cleanup(): Promise<void> {
-    if (this.pool) {
-      await this.pool.close();
-      this.pool = null;
-    }
+    const pool = this.pool;
+    this.pool = null;
+    await (await pool)?.close();
     if (this.resolvedEndpoint?.close) {
       await this.resolvedEndpoint.close();
       this.resolvedEndpoint = null;
@@ -778,21 +784,27 @@ export class KtxSqlServerScanConnector implements KtxScanConnector {
     };
   }
 
-  private async poolForQuery(): Promise<KtxSqlServerPool> {
-    if (!this.pool) {
-      const config = { ...this.poolConfig };
-      if (this.endpointResolver) {
-        this.resolvedEndpoint = await this.endpointResolver.resolve({
-          host: config.server,
-          port: config.port,
-          connection: this.connection,
-        });
-        config.server = this.resolvedEndpoint.host;
-        config.port = this.resolvedEndpoint.port;
-      }
-      this.pool = await this.poolFactory.createPool(config);
-    }
+  /** Queries run in parallel, so they share the pending pool. A failed attempt is retried by the next query. */
+  private poolForQuery(): Promise<KtxSqlServerPool> {
+    this.pool ??= this.createPool().catch((error: unknown) => {
+      this.pool = null;
+      throw error;
+    });
     return this.pool;
+  }
+
+  private async createPool(): Promise<KtxSqlServerPool> {
+    const config = { ...this.poolConfig };
+    if (this.endpointResolver) {
+      this.resolvedEndpoint = await this.endpointResolver.resolve({
+        host: config.server,
+        port: config.port,
+        connection: this.connection,
+      });
+      config.server = this.resolvedEndpoint.host;
+      config.port = this.resolvedEndpoint.port;
+    }
+    return this.poolFactory.createPool(config);
   }
 
   private async queryRaw<T extends Record<string, unknown>>(query: string, params?: Record<string, unknown>): Promise<T[]> {
@@ -821,6 +833,9 @@ export class KtxSqlServerScanConnector implements KtxScanConnector {
     } catch (error) {
       if (isSqlServerTimeoutError(error)) {
         throw queryDeadlineExceededError(this.deadlineMs, { cause: error });
+      }
+      if (error instanceof Error && isSqlServerRejectedQuery(error)) {
+        throw new KtxQueryError(error.message, { cause: error });
       }
       throw error;
     }

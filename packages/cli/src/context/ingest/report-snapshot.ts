@@ -84,6 +84,7 @@ const provenanceDetailSchema = z.object({
     'merged',
     'subsumed',
     'wiki_written',
+    'evicted',
     'skipped',
   ]),
 });

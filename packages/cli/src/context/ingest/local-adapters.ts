@@ -127,6 +127,7 @@ export function createDefaultLocalIngestAdapters(
       targetConnectionIds: primaryWarehouseConnectionIds(project),
     }),
     new NotionSourceAdapter({
+      projectDir: project.projectDir,
       targetConnectionIds: primaryWarehouseConnectionIds(project),
       onPullSucceeded: async ({ connectionId, nextSuccessfulCursor }) => {
         await localNotionRuntimeStore(project).setCursor(connectionId, nextSuccessfulCursor);

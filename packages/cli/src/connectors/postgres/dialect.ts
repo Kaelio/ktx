@@ -13,6 +13,7 @@ type PostgresTableNameRef = Pick<KtxTableRef, 'name'> & Partial<Pick<KtxTableRef
 /** @internal */
 export class KtxPostgresDialect implements KtxSqlDialect {
   readonly type = 'postgres' as const;
+  readonly unquotedNameCase = 'lower';
 
   private readonly typeMappings: Record<string, KtxSchemaDimensionType> = {
     timestamp: 'time',

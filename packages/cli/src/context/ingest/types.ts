@@ -35,7 +35,7 @@ export interface EvictionUnit {
 export interface UnresolvedCardInfo {
   cardId: number;
   name?: string;
-  reason: 'cycle' | 'missing_native' | 'api_500' | 'unknown';
+  reason: 'cycle' | 'missing_native' | 'api_500' | 'load_failed' | 'unknown';
   errorMessage?: string;
 }
 

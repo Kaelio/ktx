@@ -4,8 +4,9 @@ import type {
   KtxEnrichedTable,
   KtxRelationshipEndpoint,
 } from './enrichment-types.js';
-import { normalizeKtxRelationshipName } from './relationship-candidates.js';
-import type { KtxRelationshipProfileArtifact } from './relationship-profiling.js';
+import { isWholePrimaryKey, normalizeKtxRelationshipName } from './relationship-candidates.js';
+import { columnProfile, type KtxRelationshipProfileArtifact } from './relationship-profiling.js';
+import type { KtxTableRef } from './types.js';
 import { scoreKtxRelationshipCandidate } from './relationship-scoring.js';
 import type { KtxValidatedRelationshipDiscoveryCandidate } from './relationship-validation.js';
 
@@ -82,10 +83,6 @@ function roundScore(value: number): number {
 }
 
 function endpointKey(endpoint: KtxRelationshipEndpoint): string {
-  return `${endpoint.table.name}.${singleRelationshipColumn(endpoint)}`;
-}
-
-function sourceKey(endpoint: KtxRelationshipEndpoint): string {
   return `${endpoint.tableId}:${endpoint.columnIds.join(',')}`;
 }
 
@@ -95,6 +92,10 @@ function singleRelationshipColumn(endpoint: KtxRelationshipEndpoint): string {
     throw new Error(`Expected relationship endpoint ${endpoint.table.name} to contain one column`);
   }
   return column;
+}
+
+function targetKey(tableId: string, columnName: string): string {
+  return `${tableId}.(${columnName})`;
 }
 
 function pkKey(pk: Pick<KtxResolvedRelationshipPk, 'table' | 'columns'>): string {
@@ -130,11 +131,11 @@ function candidateIsValidationUnavailable(candidate: KtxValidatedRelationshipDis
   );
 }
 
-function declaredPrimaryKeys(schema: KtxEnrichedSchema): KtxResolvedRelationshipPk[] {
-  const pks: KtxResolvedRelationshipPk[] = [];
+function declaredPrimaryKeys(schema: KtxEnrichedSchema): Map<string, KtxResolvedRelationshipPk> {
+  const pks = new Map<string, KtxResolvedRelationshipPk>();
   for (const table of schema.tables.filter((candidate) => candidate.enabled)) {
-    for (const column of table.columns.filter((candidate) => candidate.primaryKey)) {
-      pks.push({
+    for (const column of table.columns.filter((candidate) => isWholePrimaryKey(table, candidate))) {
+      pks.set(targetKey(table.id, column.name), {
         table: table.ref.name,
         columns: [column.name],
         pkScore: 1,
@@ -157,18 +158,6 @@ function schemaTargetColumns(schema: KtxEnrichedSchema): Array<{ table: KtxEnric
   return schema.tables
     .filter((table) => table.enabled)
     .flatMap((table) => table.columns.map((column) => ({ table, column })));
-}
-
-function profileUniqueness(profiles: KtxRelationshipProfileArtifact, tableName: string, columnName: string): number {
-  return profiles.columns[`${tableName}.${columnName}`]?.uniquenessRatio ?? 0;
-}
-
-function profileNullRate(profiles: KtxRelationshipProfileArtifact, tableName: string, columnName: string): number {
-  return profiles.columns[`${tableName}.${columnName}`]?.nullRate ?? 1;
-}
-
-function profileColumnExists(profiles: KtxRelationshipProfileArtifact, tableName: string, columnName: string): boolean {
-  return Boolean(profiles.columns[`${tableName}.${columnName}`]);
 }
 
 function profileOnlyPkNameScore(tableName: string, columnName: string): number {
@@ -196,15 +185,15 @@ function profileOnlyPkTypeCompatibility(columnName: string): number {
 
 function profileOnlyPkEvidence(input: {
   profiles: KtxRelationshipProfileArtifact;
-  tableName: string;
+  table: KtxTableRef;
   columnName: string;
 }): { nameScore: number; nullRate: number; uniqueness: number; pkScore: number; weakName: boolean } | null {
-  if (!profileColumnExists(input.profiles, input.tableName, input.columnName)) {
+  const profile = columnProfile(input.profiles, input.table, input.columnName);
+  if (!profile) {
     return null;
   }
-  const uniqueness = profileUniqueness(input.profiles, input.tableName, input.columnName);
-  const nullRate = profileNullRate(input.profiles, input.tableName, input.columnName);
-  const nameScore = profileOnlyPkNameScore(input.tableName, input.columnName);
+  const { uniquenessRatio: uniqueness, nullRate } = profile;
+  const nameScore = profileOnlyPkNameScore(input.table.name, input.columnName);
   if (uniqueness < 0.98 || nullRate > 0.05) {
     return null;
   }
@@ -238,7 +227,7 @@ function profileOnlyPkEvidence(input: {
 }
 
 function resolveTargetPk(input: {
-  table: string;
+  table: KtxTableRef;
   column: string;
   declared: KtxResolvedRelationshipPk | undefined;
   profiles: KtxRelationshipProfileArtifact;
@@ -250,7 +239,7 @@ function resolveTargetPk(input: {
     return input.declared;
   }
 
-  const targetUniqueness = profileUniqueness(input.profiles, input.table, input.column);
+  const targetUniqueness = columnProfile(input.profiles, input.table, input.column)?.uniquenessRatio ?? 0;
   const incomingAccepted = input.incoming.filter((candidate) => candidate.status === 'accepted');
   const incomingReview = input.incoming.filter((candidate) => candidate.status === 'review');
   const incomingQuality = Math.max(0, ...input.incoming.map((candidate) => candidate.score));
@@ -283,7 +272,7 @@ function resolveTargetPk(input: {
     }
     const pkScore = input.profileOnly.pkScore;
     return {
-      table: input.table,
+      table: input.table.name,
       columns: [input.column],
       pkScore,
       status: statusForScore(pkScore, input.settings, !input.profileOnly.weakName),
@@ -306,7 +295,7 @@ function resolveTargetPk(input: {
       : statusForScore(pkScore, input.settings, acceptedAllowed);
 
   return {
-    table: input.table,
+    table: input.table.name,
     columns: [input.column],
     pkScore,
     status,
@@ -392,10 +381,21 @@ function relationshipRank(
 ): number {
   return (
     right.fkScore - left.fkScore ||
+    Number(left.keyFormat !== undefined) - Number(right.keyFormat !== undefined) ||
     right.validation.sourceCoverage - left.validation.sourceCoverage ||
     right.pkScore - left.pkScore ||
     candidateSortKey(left).localeCompare(candidateSortKey(right))
   );
+}
+
+// A parent that has all of the keys wins over one that lacks some, such as an old copy of the same table.
+function sourceConflictRank(
+  left: KtxResolvedRelationshipDiscoveryCandidate,
+  right: KtxResolvedRelationshipDiscoveryCandidate,
+): number {
+  const lacksKeys = (candidate: KtxResolvedRelationshipDiscoveryCandidate) =>
+    Number(candidate.validation.reasons.includes('few_unmatched_rows'));
+  return lacksKeys(left) - lacksKeys(right) || relationshipRank(left, right);
 }
 
 function applySourceConflicts(
@@ -403,13 +403,13 @@ function applySourceConflicts(
 ): KtxResolvedRelationshipDiscoveryCandidate[] {
   const bySource = new Map<string, KtxResolvedRelationshipDiscoveryCandidate[]>();
   for (const relationship of relationships) {
-    const key = sourceKey(relationship.from);
+    const key = endpointKey(relationship.from);
     bySource.set(key, [...(bySource.get(key) ?? []), relationship]);
   }
 
   const resolved: KtxResolvedRelationshipDiscoveryCandidate[] = [];
   for (const group of bySource.values()) {
-    const ranked = [...group].sort(relationshipRank);
+    const ranked = [...group].sort(sourceConflictRank);
     let acceptedSeen = false;
     ranked.forEach((relationship, index) => {
       const conflictRank = index + 1;
@@ -445,34 +445,34 @@ export function resolveKtxRelationshipGraph(
   input: ResolveKtxRelationshipGraphInput,
 ): KtxRelationshipGraphResolutionResult {
   const settings = mergeSettings(input.settings);
-  const declared = declaredPrimaryKeys(input.schema);
-  const declaredByKey = new Map(declared.map((pk) => [pkKey(pk), pk]));
+  const declaredByKey = declaredPrimaryKeys(input.schema);
   const incomingByTarget = new Map<string, KtxValidatedRelationshipDiscoveryCandidate[]>();
 
   for (const candidate of input.candidates) {
-    const key = endpointKey(candidate.to);
+    const key = targetKey(candidate.to.tableId, singleRelationshipColumn(candidate.to));
     incomingByTarget.set(key, [...(incomingByTarget.get(key) ?? []), candidate]);
   }
 
   const pkCandidates = new Map<string, KtxResolvedRelationshipPk>();
   for (const item of schemaTargetColumns(input.schema)) {
-    const key = `${item.table.ref.name}.(${item.column.name})`;
-    const incoming = incomingByTarget.get(`${item.table.ref.name}.${item.column.name}`) ?? [];
+    const key = targetKey(item.table.id, item.column.name);
+    const incoming = incomingByTarget.get(key) ?? [];
+    const declared = declaredByKey.get(key);
     const profileOnly =
-      incoming.length === 0 && !item.column.primaryKey
+      incoming.length === 0 && !declared
         ? profileOnlyPkEvidence({
             profiles: input.profiles,
-            tableName: item.table.ref.name,
+            table: item.table.ref,
             columnName: item.column.name,
           })
         : null;
-    if (incoming.length === 0 && !item.column.primaryKey && !profileOnly) {
+    if (incoming.length === 0 && !declared && !profileOnly) {
       continue;
     }
     const pk = resolveTargetPk({
-      table: item.table.ref.name,
+      table: item.table.ref,
       column: item.column.name,
-      declared: declaredByKey.get(key),
+      declared,
       profiles: input.profiles,
       incoming,
       settings,
@@ -483,15 +483,15 @@ export function resolveKtxRelationshipGraph(
 
   const relationships = input.candidates.map((candidate) => {
     const toColumn = singleRelationshipColumn(candidate.to);
-    const key = `${candidate.to.table.name}.(${toColumn})`;
+    const key = targetKey(candidate.to.tableId, toColumn);
     const pk =
       pkCandidates.get(key) ??
       resolveTargetPk({
-        table: candidate.to.table.name,
+        table: candidate.to.table,
         column: toColumn,
         declared: undefined,
         profiles: input.profiles,
-        incoming: incomingByTarget.get(endpointKey(candidate.to)) ?? [],
+        incoming: incomingByTarget.get(key) ?? [],
         settings,
         profileOnly: null,
       });
