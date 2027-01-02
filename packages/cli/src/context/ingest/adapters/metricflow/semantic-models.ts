@@ -109,6 +109,25 @@ export function resolveMetricflowSemanticModelSourceName(
   return toSnakeCaseIdentifier(bare) || toSnakeCaseIdentifier(model.modelRef);
 }
 
+/** One model for a source that several semantic models describe. dbt has no two measures with the same name. */
+export function mergeMetricflowSemanticModels(
+  first: ParsedSemanticModel,
+  second: ParsedSemanticModel,
+): ParsedSemanticModel {
+  const columns = new Set(first.dimensions.map((dimension) => dimension.column.toLowerCase()));
+  const descriptions = new Set([first.description, second.description].filter((description) => description));
+  return {
+    ...first,
+    description: [...descriptions].join('\n\n') || null,
+    dimensions: [
+      ...first.dimensions,
+      ...second.dimensions.filter((dimension) => !columns.has(dimension.column.toLowerCase())),
+    ],
+    measures: [...first.measures, ...second.measures],
+    entities: [...first.entities, ...second.entities],
+  };
+}
+
 export function buildMetricflowJoinsForModel(
   model: ParsedSemanticModel,
   relationships: ParsedMetricflowRelationship[],
