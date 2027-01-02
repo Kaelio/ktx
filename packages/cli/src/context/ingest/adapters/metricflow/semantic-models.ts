@@ -55,22 +55,7 @@ export function mapSemanticModelToSource(model: ParsedSemanticModel, tableRef?: 
       type: d.type,
       ...(d.description ? { description: d.description } : {}),
     })),
-    measures: model.measures.map((m) => {
-      if (m.type === 'simple') {
-        return {
-          name: m.name,
-          expr: simpleMeasureExpr(m),
-          ...(m.description ? { description: m.description } : {}),
-          ...(m.filter ? { filter: m.filter } : {}),
-        };
-      }
-      return {
-        name: m.name,
-        expr: m.expr,
-        ...(m.description ? { description: m.description } : {}),
-        ...(m.filter ? { filter: m.filter } : {}),
-      };
-    }),
+    measures: buildMetricflowMeasures(model),
     joins: [],
     descriptions: { dbt: model.description ?? model.modelRef },
   };
@@ -180,6 +165,7 @@ function buildMetricflowMeasures(model: ParsedSemanticModel): SemanticLayerSourc
         expr: simpleMeasureExpr(measure),
         ...(measure.description ? { description: measure.description } : {}),
         ...(measure.filter ? { filter: measure.filter } : {}),
+        ...measure.window,
       };
     }
     return {

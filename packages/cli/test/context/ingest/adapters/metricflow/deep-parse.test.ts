@@ -1391,27 +1391,6 @@ metrics:
       description: 'Revenue',
     };
 
-    it.each([
-      ['', 'order_total'],
-      ['with a filter', '{ name: order_total }\n    filter: "status = \'paid\'"'],
-    ])('does not import a cumulative metric as a plain total %s', (_case, measure) => {
-      const result = parseOne(
-        orders +
-          yaml`
-  - name: revenue_to_date
-    label: Revenue to Date
-    description: Revenue so far this month
-    type: cumulative
-    type_params:
-      cumulative_type_params: { grain_to_date: month }
-      measure: ${measure}
-`,
-      );
-
-      expect(result.semanticModels[0].measures).toEqual([orderTotal]);
-      expect(result.warnings).toEqual(["Metric 'revenue_to_date': cumulative metrics are not yet supported, skipped"]);
-    });
-
     it.each(['offset_window: 1 month', 'offset_to_grain: month'])('does not compare a period with itself for %s', (offset) => {
       const result = parseOne(
         orders +
@@ -1459,9 +1438,200 @@ metrics:
 
       expect(result.semanticModels[0].measures.map((measure) => measure.name)).toEqual(['order_total', 'revenue_net']);
       expect(result.warnings).toEqual([
-        "Metric 'revenue_to_date': cumulative metrics are not yet supported, skipped",
+        "Metric 'revenue_to_date': a running total without a window is not supported, skipped",
         "Metric 'revenue_to_date_net': it uses 'revenue_to_date', which is not supported, skipped",
         "Metric 'share_of_target': it uses 'revenue_to_date_net', which is not supported, skipped",
+      ]);
+    });
+  });
+
+  describe('parseFiles — cumulative metrics', () => {
+    const parseMetrics = (metrics: string) =>
+      parseOne(`
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    defaults: { agg_time_dimension: ordered_at }
+    entities:
+      - { name: order, type: primary, expr: order_id }
+    dimensions:
+      - { name: status, type: categorical }
+      - { name: region, type: categorical }
+      - { name: ordered_at, type: time, expr: created, type_params: { time_granularity: day } }
+      - { name: shipped_at, type: time, type_params: { time_granularity: hour } }
+      - { name: paid_at, type: time, expr: "date_trunc('day', paid)", type_params: { time_granularity: day } }
+      - { name: week, type: time, type_params: { time_granularity: week } }
+      - { name: month, type: time, type_params: { time_granularity: month } }
+    measures:
+      - { name: order_total, agg: sum, expr: amount, description: Revenue }
+      - { name: order_count, agg: count, expr: order_id }
+      - { name: shipped_total, agg: sum, expr: amount, agg_time_dimension: shipped_at }
+      - { name: paid_total, agg: sum, expr: amount, agg_time_dimension: paid_at }
+      - { name: weekly_total, agg: sum, expr: amount, agg_time_dimension: week }
+      - { name: monthly_total, agg: sum, expr: amount, agg_time_dimension: month }
+metrics:
+  - { name: revenue, type: simple, type_params: { measure: order_total } }
+  - { name: revenue_7d, type: cumulative, type_params: { measure: order_total, cumulative_type_params: { window: 7 days } } }
+  - { name: orders_7d, type: cumulative, type_params: { measure: order_count, cumulative_type_params: { window: 7 days } } }
+${metrics}`);
+    const added = (metrics: string) => parseMetrics(metrics).semanticModels[0].measures.slice(8);
+    const sum7d = {
+      type: 'simple',
+      column: 'amount',
+      aggregation: 'sum',
+      window: { time_column: 'created', window: '7 days' },
+    };
+
+    it('imports the window, the time column and the filters', () => {
+      const result = parseMetrics(`
+  - name: paid_mtd
+    label: Paid MTD
+    type: cumulative
+    filter: "{{ Dimension('order__status') }} = 'paid'"
+    type_params:
+      measure: { name: shipped_total, filter: "{{ Dimension('order__region') }} = 'EU' or amount > 5" }
+      cumulative_type_params: { grain_to_date: Month, period_agg: last }
+  - { name: legacy, type: cumulative, type_params: { measure: order_total, window: 1 Month } }
+`);
+
+      expect(result.warnings).toEqual([]);
+      expect(result.semanticModels[0].measures.slice(6)).toEqual([
+        { ...sum7d, name: 'revenue_7d', label: 'Revenue 7d', description: 'Revenue' },
+        expect.objectContaining({ name: 'orders_7d', aggregation: 'count', window: sum7d.window }),
+        {
+          type: 'simple',
+          name: 'paid_mtd',
+          column: 'amount',
+          aggregation: 'sum',
+          label: 'Paid MTD',
+          filter: "(region = 'EU' or amount > 5) AND status = 'paid'",
+          window: { time_column: 'shipped_at', grain_to_date: 'month' },
+        },
+        expect.objectContaining({ name: 'legacy', window: { time_column: 'created', window: '1 month' } }),
+      ]);
+      // The measure and the metrics on it keep their value.
+      expect(result.semanticModels[0].measures[0]).not.toHaveProperty('window');
+    });
+
+    it.each([
+      ['order_total', '{}', 'a running total without a window is not supported'],
+      ['order_total', '{ window: 7 days, period_agg: first }', '`period_agg: first` is not supported'],
+      ['order_total', '{ window: 7 days, period_agg: average }', '`period_agg: average` is not supported'],
+      ['order_total', '{ window: 24 hours }', 'its window of 24 hours is not supported'],
+      ['order_total', '{ window: 3 fiscal_weeks }', 'its window of 3 fiscal_weeks is not supported'],
+      ['order_total', '{ grain_to_date: hour }', "its grain_to_date 'hour' is not supported"],
+      ['paid_total', '{ window: 7 days }', "its time dimension 'paid_at' is an expression, which is not supported"],
+      ['monthly_total', '{ window: 40 days }', 'its window of 40 days is not supported with one date per month'],
+      ['weekly_total', '{ grain_to_date: month }', "its grain_to_date 'month' is not supported with one date per week"],
+    ])('skips one on %s with %s', (measure, params, reason) => {
+      const result = parseMetrics(`
+  - { name: skipped, type: cumulative, type_params: { measure: ${measure}, cumulative_type_params: ${params} } }
+  - { name: share, type: ratio, type_params: { numerator: skipped, denominator: revenue } }
+`);
+
+      expect(result.semanticModels[0].measures).toHaveLength(8);
+      expect(result.warnings).toEqual([
+        `Metric 'skipped': ${reason}, skipped`,
+        "Metric 'share': it uses 'skipped', which is not supported, skipped",
+      ]);
+    });
+
+    it.each([
+      ['weekly_total', '{ window: 2 weeks }', { time_column: 'week', window: '2 weeks' }],
+      ['monthly_total', '{ window: 3 months }', { time_column: 'month', window: '3 months' }],
+      ['monthly_total', '{ grain_to_date: year }', { time_column: 'month', grain_to_date: 'year' }],
+    ])('imports one on %s with %s', (measure, params, window) => {
+      expect(
+        added(`  - { name: m, type: cumulative, type_params: { measure: ${measure}, cumulative_type_params: ${params} } }`),
+      ).toMatchObject([{ name: 'm', window }]);
+    });
+
+    // dbt shows the days that pass, each with its whole window. A measure's filter would cut the window.
+    it.each([
+      "{{ TimeDimension('metric_time', 'day') }}",
+      "{{ Dimension('metric_time__day') }}",
+      "{{ Dimension('order__ordered_at') }}",
+      "{{ TimeDimension('order__ordered_at', 'month') }}",
+    ])('skips one with %s in a filter', (template) => {
+      const filter = `filter: "${template} >= '2026-02-01'"`;
+      const result = parseMetrics(`
+  - { name: own, type: cumulative, ${filter}, type_params: { measure: order_total, window: 7 days } }
+  - { name: on_measure, type: cumulative, type_params: { measure: { name: order_total, ${filter} }, window: 7 days } }
+  - { name: on_ratio, type: ratio, ${filter}, type_params: { numerator: revenue_7d, denominator: orders_7d } }
+  - { name: on_input, type: ratio, type_params: { numerator: { name: aov_7d, ${filter} }, denominator: revenue } }
+  - { name: aov_7d, type: ratio, type_params: { numerator: revenue_7d, denominator: orders_7d } }
+  - { name: plain, type: ratio, ${filter}, type_params: { numerator: revenue, denominator: order_count } }
+`);
+
+      expect(result.semanticModels[0].measures.slice(8).map(({ name }) => name)).toEqual(['aov_7d', 'plain']);
+      expect(result.warnings).toEqual(
+        ['own', 'on_measure', 'on_ratio', 'on_input'].map(
+          (name) => `Metric '${name}': \`${template}\` in its filter chooses the days to show, which is not supported, skipped`,
+        ),
+      );
+    });
+
+    it('imports a filter on another time dimension', () => {
+      expect(
+        added(`
+  - { name: shipped_7d, type: cumulative, filter: "{{ Dimension('order__shipped_at') }} is not null", type_params: { measure: order_total, window: 7 days } }
+`),
+      ).toMatchObject([{ name: 'shipped_7d', filter: 'shipped_at is not null', window: sum7d.window }]);
+    });
+
+    it('imports ratio and derived metrics that use one, in any order', () => {
+      expect(
+        added(`
+  - { name: double, type: derived, type_params: { expr: aov * 2, metrics: [{ name: aov_7d, alias: aov }] } }
+  - { name: aov_7d, type: ratio, type_params: { numerator: revenue_7d, denominator: orders_7d } }
+  - { name: share, type: ratio, type_params: { numerator: revenue, denominator: revenue_7d } }
+`),
+      ).toMatchObject([
+        { name: 'aov_7d', expr: 'revenue_7d / NULLIF(orders_7d, 0)' },
+        { name: 'share', expr: 'order_total / NULLIF(revenue_7d, 0)' },
+        { name: 'double', expr: 'aov_7d * 2' },
+      ]);
+    });
+
+    it('filters the rows of a window, not its value', () => {
+      const eu = `filter: "{{ Dimension('order__region') }} = 'EU'"`;
+      const paid = `filter: "{{ Dimension('order__status') }} = 'paid'"`;
+      const measures = added(`
+  - { name: eu_share, type: ratio, ${paid}, type_params: { numerator: { name: revenue_7d, ${eu} }, denominator: revenue_7d } }
+  - { name: aov_7d, type: ratio, type_params: { numerator: revenue_7d, denominator: orders_7d } }
+  - { name: eu_aov, type: derived, type_params: { expr: aov * 2, metrics: [{ name: aov_7d, alias: aov, ${eu} }] } }
+  - { name: week_rate, type: ratio, ${eu}, type_params: { numerator: revenue_7d, denominator: revenue } }
+`);
+
+      expect(measures).toMatchObject([
+        { ...sum7d, name: 'eu_share__numerator', filter: "region = 'EU' AND status = 'paid'" },
+        { ...sum7d, name: 'eu_share__denominator', filter: "status = 'paid'" },
+        { name: 'eu_share', expr: 'eu_share__numerator / NULLIF(eu_share__denominator, 0)' },
+        { name: 'aov_7d', expr: 'revenue_7d / NULLIF(orders_7d, 0)' },
+        { ...sum7d, name: 'eu_aov__aov__revenue_7d', filter: "region = 'EU'" },
+        { name: 'eu_aov__aov__orders_7d', filter: "region = 'EU'", window: sum7d.window },
+        { name: 'eu_aov__aov', expr: 'eu_aov__aov__revenue_7d / NULLIF(eu_aov__aov__orders_7d, 0)' },
+        { name: 'eu_aov', expr: 'eu_aov__aov * 2' },
+        { ...sum7d, name: 'week_rate__numerator', filter: "region = 'EU'" },
+        { name: 'week_rate__denominator', expr: 'order_total', filter: "region = 'EU'" },
+        { name: 'week_rate', expr: 'week_rate__numerator / NULLIF(week_rate__denominator, 0)' },
+      ]);
+      // A filter here as well would be one on the value of a window.
+      for (const measure of measures.filter(({ name }) => /^(eu_share|eu_aov|eu_aov__aov|week_rate)$/.test(name))) {
+        expect(measure).not.toHaveProperty('filter');
+      }
+    });
+
+    it('keeps the measure of the same name for other metrics', () => {
+      const result = parseMetrics(`
+  - { name: shipped_total, type: cumulative, type_params: { measure: shipped_total, window: 7 days } }
+  - { name: shipped_mtd, type: cumulative, type_params: { measure: shipped_total, grain_to_date: month } }
+`);
+
+      expect(result.semanticModels[0].measures.filter(({ name }) => name.startsWith('shipped'))).toMatchObject([
+        { name: 'shipped_total__unfiltered', column: 'amount' },
+        { name: 'shipped_total', column: 'amount', window: { window: '7 days' } },
+        { name: 'shipped_mtd', column: 'amount', window: { grain_to_date: 'month' } },
       ]);
     });
   });
