@@ -264,4 +264,16 @@ describe('stripTrailingSqlNoise', () => {
     expect(stripTrailingSqlNoise('select 1 /* a;b */ + 2')).toBe('select 1 /* a;b */ + 2');
     expect(stripTrailingSqlNoise('select ";" from "t;u"')).toBe('select ";" from "t;u"');
   });
+
+  it('reads backtick identifiers as quoted names', () => {
+    expect(stripTrailingSqlNoise('select `a--b` from t')).toBe('select `a--b` from t');
+    expect(stripTrailingSqlNoise("select `Owner's name` from t; -- done")).toBe("select `Owner's name` from t");
+    expect(limitSqlForExecution('with x as (select `a)b` from t) select * from x', 10)).toBe(
+      'with x as (select `a)b` from t) select * from (select * from x) as ktx_query_result limit 10',
+    );
+  });
+
+  it('treats a backtick that is never closed as an ordinary character', () => {
+    expect(stripTrailingSqlNoise('select `a from t; -- done')).toBe('select `a from t');
+  });
 });

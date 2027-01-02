@@ -174,6 +174,17 @@ function skipBacktickIdentifier(sql: string, index: number): number {
   return -1;
 }
 
+// skipQuotedOrComment plus backtick identifiers, for rewriting SQL that already
+// passed the gate. A backtick that is never closed is an ordinary character, so
+// the database reports the error for the query as it was written.
+function skipQuotedCommentOrBacktick(sql: string, index: number): number {
+  if (sql[index] === '`') {
+    const end = skipBacktickIdentifier(sql, index);
+    return end < 0 ? index : end;
+  }
+  return skipQuotedOrComment(sql, index);
+}
+
 function skipIdentifier(sql: string, index: number): number {
   if (sql[index] === '"') {
     const skipped = skipQuotedOrComment(sql, index);
@@ -200,7 +211,7 @@ function skipBalancedParentheses(sql: string, index: number): number {
   let current = index;
   let depth = 0;
   while (current < sql.length) {
-    const skipped = skipQuotedOrComment(sql, current);
+    const skipped = skipQuotedCommentOrBacktick(sql, current);
     if (skipped > current) {
       current = skipped;
       continue;
@@ -291,7 +302,7 @@ export function stripTrailingSqlNoise(sql: string): string {
       index = skipQuotedOrComment(sql, index);
       continue;
     }
-    const afterQuoted = skipQuotedOrComment(sql, index);
+    const afterQuoted = skipQuotedCommentOrBacktick(sql, index);
     if (afterQuoted > index) {
       meaningfulEnd = afterQuoted;
       index = afterQuoted;
