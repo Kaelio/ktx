@@ -4,16 +4,19 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { projectSigmaDataModels } from '../../../../../src/context/ingest/adapters/sigma/project.js';
 import type { DeterministicProjectionContext } from '../../../../../src/context/ingest/types.js';
-import type { SemanticLayerService } from '../../../../../src/context/sl/semantic-layer.service.js';
+import { initKtxProject } from '../../../../../src/context/project/project.js';
+import { SemanticLayerService } from '../../../../../src/context/sl/semantic-layer.service.js';
 import type { SemanticLayerSource } from '../../../../../src/context/sl/types.js';
 
 function makeCtx(
   stagedDir: string,
   writeSource: (connectionId: string, source: SemanticLayerSource, ...rest: string[]) => Promise<{ warnings: string[] }>,
 ): DeterministicProjectionContext {
+  const findManifestEntryByTableRef = () => Promise.resolve(null);
   const svc = {
     writeSource,
-    forWorktree: () => ({ writeSource }),
+    findManifestEntryByTableRef,
+    forWorktree: () => ({ writeSource, findManifestEntryByTableRef }),
   } as unknown as SemanticLayerService;
 
   return {
@@ -297,5 +300,140 @@ describe('projectSigmaDataModels', () => {
     const writeSource = vi.fn().mockResolvedValue({ warnings: ['schema: some warning'] });
     const result = await projectSigmaDataModels(makeCtx(stagedDir, writeSource), makeCtx(stagedDir, writeSource).semanticLayerService as never);
     expect(result.warnings).toContain('schema: some warning');
+  });
+});
+
+// Column ids as Sigma's API returns them for a warehouse table.
+const inode = (column: string) => `inode-4exq8bsACBpDyQUvKGGTO0/${column}`;
+
+const SCANNED_ORDERS = `tables:
+  ORDERS:
+    table: DB.SALES.ORDERS
+    columns:
+      - { name: ORDER_NUMBER, type: number, pk: true }
+      - { name: PRICE, type: number }
+      - { name: COST, type: number }
+      - { name: ORDER_DATE, type: time }
+      - { name: storeRegion, type: string }
+`;
+
+describe('sources from Sigma in the semantic layer', () => {
+  let tempDir: string;
+  let service: SemanticLayerService;
+  let addScan: (content: string) => Promise<unknown>;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'sigma-sources-'));
+    const { fileStore } = await initKtxProject({ projectDir: join(tempDir, 'project') });
+    const warehouse = { id: 'warehouse-main', name: 'warehouse-main', connectionType: 'SNOWFLAKE' };
+    service = new SemanticLayerService(
+      fileStore,
+      {
+        listEnabledConnections: vi.fn().mockResolvedValue([warehouse]),
+        getConnectionById: vi.fn().mockResolvedValue(warehouse),
+        executeQuery: vi.fn(),
+      },
+      { validateSources: vi.fn(), query: vi.fn() },
+    );
+    addScan = (content) =>
+      fileStore.writeFile('semantic-layer/warehouse-main/_schema/sales.yaml', content, 'ktx', 'ktx@example.com', 'Scan');
+    await mkdir(join(tempDir, 'staged', 'data-models'), { recursive: true });
+    await writeProjectionConfig(join(tempDir, 'staged'), ['c']);
+  });
+
+  afterEach(async () => {
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  async function importColumns(columns: unknown[]) {
+    const stagedDir = join(tempDir, 'staged');
+    const source = { kind: 'warehouse-table', connectionId: 'c', path: ['DB', 'SALES', 'ORDERS'] };
+    const spec = makeSpec([{ id: 'e1', kind: 'table', source, columns }]);
+    await writeFile(join(stagedDir, 'data-models', 'dm-1.json'), makeStagedModel('dm-1', 'Orders Model', spec));
+    const result = await projectSigmaDataModels({ ...makeCtx(stagedDir, vi.fn()), semanticLayerService: service }, service);
+    const { sources, loadErrors } = await service.loadAllSources('warehouse-main');
+    expect(loadErrors).toEqual([]);
+    return { result, source: sources.find((s) => s.name === 'orders_model') };
+  }
+
+  it('takes the names, types and grain of the scanned table', async () => {
+    await addScan(SCANNED_ORDERS);
+    const { result, source } = await importColumns([
+      { id: inode('ORDER_NUMBER'), formula: '[ORDERS/Order Number]' },
+      { id: inode('PRICE'), formula: '[ORDERS/Price]', name: 'List Price', description: 'Before discounts' },
+      { id: inode('ORDER_DATE'), formula: '[ORDERS/Order Date]' },
+      { id: inode('storeRegion'), formula: '[ORDERS/Store Region]' },
+    ]);
+    expect(result.warnings).toEqual([]);
+    expect(source?.grain).toEqual(['ORDER_NUMBER']);
+    expect(source?.columns).toEqual([
+      { name: 'ORDER_NUMBER', type: 'number' },
+      { name: 'list_price', type: 'number', expr: 'PRICE', descriptions: { user: 'Before discounts' } },
+      { name: 'ORDER_DATE', type: 'time' },
+      { name: 'storeRegion', type: 'string', expr: '"storeRegion"' },
+    ]);
+  });
+
+  it('adds a key that Sigma hides as a hidden column', async () => {
+    await addScan(SCANNED_ORDERS);
+    const { source } = await importColumns([
+      { id: inode('ORDER_NUMBER'), formula: '[ORDERS/Order Number]', hidden: true },
+      { id: inode('PRICE'), formula: '[ORDERS/Price]' },
+    ]);
+    expect(source?.grain).toEqual(['ORDER_NUMBER']);
+    expect(source?.columns).toEqual([
+      { name: 'PRICE', type: 'number' },
+      { name: 'ORDER_NUMBER', type: 'number', visibility: 'hidden' },
+    ]);
+  });
+
+  it('leaves out calculated columns, also if the table has a column with that name', async () => {
+    await addScan(SCANNED_ORDERS);
+    const { source } = await importColumns([
+      { id: inode('ORDER_NUMBER'), formula: '[ORDERS/Order Number]' },
+      { id: 'a1', formula: '[Price] - [Cost]', name: 'Profit' },
+      { id: 'a2', formula: '[Cost] * 1.2', name: 'Cost' },
+      { id: 'a3', formula: '[Trips to Stores/Name]', name: 'Store' },
+    ]);
+    expect(source?.columns.map((c) => c.name)).toEqual(['ORDER_NUMBER']);
+  });
+
+  it('keeps the warehouse name if the new one belongs to another column', async () => {
+    await addScan(SCANNED_ORDERS);
+    const { source } = await importColumns([
+      { id: inode('ORDER_NUMBER'), formula: '[ORDERS/Order Number]' },
+      { id: inode('PRICE'), formula: '[ORDERS/Price]', name: 'Cost' },
+    ]);
+    expect(source?.columns.map((c) => c.name)).toEqual(['ORDER_NUMBER', 'PRICE']);
+  });
+
+  it('names the columns that the scanned table no longer has', async () => {
+    await addScan(SCANNED_ORDERS);
+    const { result, source } = await importColumns([
+      { id: inode('ORDER_NUMBER'), formula: '[ORDERS/Order Number]' },
+      { id: inode('COUPON'), formula: '[ORDERS/Coupon]' },
+    ]);
+    expect(source?.columns.map((c) => c.name)).toEqual(['ORDER_NUMBER']);
+    expect(result.warnings).toEqual([expect.stringContaining("DB.SALES.ORDERS doesn't have: COUPON")]);
+  });
+
+  it('can be loaded without a scan of the table', async () => {
+    const { source } = await importColumns([
+      { id: inode('ORDER_NUMBER'), formula: '[ORDERS/Order Number]', format: { kind: 'number' } },
+      { id: inode('PRICE'), formula: '[ORDERS/Price]', name: 'List Price', format: { kind: 'number' } },
+      { id: 'a1', formula: '[ORDERS/Order Date]', format: { kind: 'datetime' } },
+    ]);
+    expect(source?.grain).toEqual(['ORDER_NUMBER', 'list_price', 'order_date']);
+    expect(source?.columns).toEqual([
+      { name: 'ORDER_NUMBER', type: 'number' },
+      { name: 'list_price', type: 'number', expr: 'PRICE' },
+      { name: 'order_date', type: 'time' },
+    ]);
+  });
+
+  it('skips an element that shows only calculated columns', async () => {
+    const { result, source } = await importColumns([{ id: 'a1', formula: 'Sum([Price])', name: 'Sales' }]);
+    expect(source).toBeUndefined();
+    expect(result.warnings).toEqual([expect.stringContaining('it shows no columns of DB.SALES.ORDERS')]);
   });
 });

@@ -63,10 +63,21 @@ const sigmaSpecSchema = z
 
 type SpecColumn = z.infer<typeof specColumnSchema>;
 
-/** Extract the column name from a bracket formula like `[TABLE/Column Name]` or `[Column]`. */
-function extractColumnName(formula: string): string | null {
-  const match = /\[(?:[^\]/]+\/)?([^\]]+)\]/.exec(formula.trim());
-  return match?.[1] ?? null;
+type SlColumn = SemanticLayerSource['columns'][number];
+
+/**
+ * The warehouse column that a Sigma column shows, or null if it is calculated.
+ *
+ * Sigma keeps the warehouse name in the id (`inode-4exq8bs/ORDER_NUMBER`) and a display
+ * name in the formula (`[ORDERS/Order Number]`). Columns added through Sigma's API can
+ * have any id, so their name is derived from the formula.
+ */
+function warehouseColumnName(col: SpecColumn, table: string): string | null {
+  const [, prefix, displayName] = /^\[(?:([^\]/]+)\/)?([^\]]+)\]$/.exec(col.formula?.trim() ?? '') ?? [];
+  if (!displayName) return null;
+  const physicalName = /^inode-[^/]+\/(.+)$/.exec(col.id)?.[1];
+  if (physicalName) return physicalName;
+  return prefix && slugify(prefix) === slugify(table) ? slugify(displayName) : null;
 }
 
 function slugify(value: string): string {
@@ -83,60 +94,72 @@ function inferColumnType(col: SpecColumn): string {
   return 'string';
 }
 
-function buildSourceFromElement(
-  dataModelName: string,
-  elementName: string | undefined,
-  elementId: string,
-  warehousePath: string[],
+/** Columns of the source: under their warehouse name, or under the name given in Sigma with that one as `expr`. */
+function buildColumns(
   columns: SpecColumn[],
-): SemanticLayerSource | null {
-  const table = warehousePath.join('.');
-  if (!table) return null;
+  table: string,
+  scanned: SemanticLayerSource | null,
+): { columns: SlColumn[]; missing: string[] } {
+  const scannedByName = new Map(scanned?.columns.map((column) => [slugify(column.name), column]));
+  const shown = columns.flatMap((col) => {
+    const warehouseName = col.hidden ? null : warehouseColumnName(col, table);
+    return warehouseName ? [{ col, warehouseName }] : [];
+  });
+  const warehouseNames = new Set([...scannedByName.keys(), ...shown.map(({ warehouseName }) => slugify(warehouseName))]);
 
-  const modelSlug = slugify(dataModelName || elementId);
-  const elemSlug = elementName ? slugify(elementName) : '';
-  const sourceName = elemSlug && elemSlug !== modelSlug ? `${modelSlug}_${elemSlug}` : modelSlug;
-  if (!sourceName) return null;
-
-  const slColumns: SemanticLayerSource['columns'] = [];
-
-  for (const col of columns) {
-    if (col.hidden) continue;
-    if (!col.formula) continue;
-    // Aggregation formulas (Sum, Count, etc.) are Sigma-specific expressions that don't map to
-    // warehouse columns — skip them silently. The sigma_ingest skill surfaces them as wiki candidates.
-    if (/^[A-Za-z]+\(/.test(col.formula.trim())) continue;
-
-    const displayName = col.name ?? extractColumnName(col.formula);
-    if (!displayName) continue;
-    const colSlug = slugify(displayName);
-    if (!colSlug) continue;
-
-    slColumns.push({
-      name: colSlug,
-      type: inferColumnType(col),
+  const result = new Map<string, SlColumn>();
+  const missing: string[] = [];
+  for (const { col, warehouseName } of shown) {
+    const match =
+      scanned?.columns.find((column) => column.name === warehouseName) ?? scannedByName.get(slugify(warehouseName));
+    if (scanned && !match) {
+      missing.push(warehouseName);
+      continue;
+    }
+    const name = match?.name ?? warehouseName;
+    const expr = match?.expr ?? name;
+    const sigmaName = slugify(col.name ?? '');
+    // A name that another warehouse column has would be read as that column.
+    const renamed = sigmaName !== '' && !warehouseNames.has(sigmaName) && (match?.expr || /^\w+$/.test(name));
+    const column: SlColumn = {
+      name: renamed ? sigmaName : name,
+      type: match?.type ?? inferColumnType(col),
+      ...(renamed || match?.expr ? { expr } : {}),
       ...(col.description ? { descriptions: { user: col.description } } : {}),
-    });
+    };
+    if (!result.has(column.name)) result.set(column.name, column);
   }
-
-  const source: SemanticLayerSource = {
-    name: sourceName,
-    table,
-    grain: [],
-    columns: slColumns,
-    joins: [],
-    measures: [],
-  };
-
-  if (dataModelName) {
-    source.descriptions = { user: dataModelName };
-  }
-
-  return source;
+  return { columns: [...result.values()], missing };
 }
 
-type SlService = Pick<SemanticLayerService, 'writeSource'> & {
-  forWorktree(workdir: string): Pick<SemanticLayerService, 'writeSource'>;
+/** The grain of the scanned table. Its columns that Sigma doesn't show are added as hidden. */
+function applyGrain(columns: SlColumn[], scanned: SemanticLayerSource | null): string[] {
+  if (!scanned) return columns.map((column) => column.name);
+  return scanned.grain.map((name) => {
+    const scannedColumn = scanned.columns.find((column) => column.name === name);
+    const reads = scannedColumn?.expr ?? name;
+    const shown = columns.find((column) => (column.expr ?? column.name) === reads);
+    if (shown) return shown.name;
+    columns.push({
+      name,
+      type: scannedColumn?.type ?? 'string',
+      visibility: 'hidden',
+      ...(scannedColumn?.expr ? { expr: scannedColumn.expr } : {}),
+    });
+    return name;
+  });
+}
+
+function sourceNameFor(dataModelName: string, elementName: string | undefined, elementId: string): string {
+  const modelSlug = slugify(dataModelName || elementId);
+  const elemSlug = elementName ? slugify(elementName) : '';
+  return elemSlug && elemSlug !== modelSlug ? `${modelSlug}_${elemSlug}` : modelSlug;
+}
+
+type SlWriter = Pick<SemanticLayerService, 'findManifestEntryByTableRef' | 'writeSource'>;
+
+type SlService = SlWriter & {
+  forWorktree(workdir: string): SlWriter;
 };
 
 /** @internal */
@@ -188,14 +211,9 @@ export async function projectSigmaDataModels(
         const warehouseSource = warehouseTableSourceSchema.safeParse(element.source);
         if (!warehouseSource.success) continue;
 
-        const source = buildSourceFromElement(
-          stagedFile.name,
-          element.name,
-          element.id,
-          warehouseSource.data.path,
-          element.columns ?? [],
-        );
-        if (!source) continue;
+        const table = warehouseSource.data.path.join('.');
+        const sourceName = sourceNameFor(stagedFile.name, element.name, element.id);
+        if (!table || !sourceName) continue;
 
         // Only write SL sources for elements whose Sigma connection is mapped to a warehouse connection.
         // Writing under an unmapped connection produces gate failures because the Sigma connection
@@ -211,6 +229,27 @@ export async function projectSigmaDataModels(
         }
 
         try {
+          const scanned = await svc.findManifestEntryByTableRef(targetConnectionId, table);
+          const tableName = warehouseSource.data.path.at(-1) ?? table;
+          const { columns, missing } = buildColumns(element.columns ?? [], tableName, scanned);
+          const label = `"${stagedFile.name}" / "${element.name ?? element.id}"`;
+          if (missing.length > 0) {
+            warnings.push(`${label}: left out columns that ${table} doesn't have: ${missing.join(', ')}.`);
+          }
+          if (columns.length === 0) {
+            warnings.push(`Skipping SL source for ${label}: it shows no columns of ${table}.`);
+            continue;
+          }
+          const grain = applyGrain(columns, scanned);
+          const source: SemanticLayerSource = {
+            name: sourceName,
+            table: scanned?.table ?? table,
+            grain,
+            columns,
+            joins: [],
+            measures: [],
+            ...(stagedFile.name ? { descriptions: { user: stagedFile.name } } : {}),
+          };
           const result = await svc.writeSource(
             targetConnectionId,
             source,
@@ -221,7 +260,7 @@ export async function projectSigmaDataModels(
           touchedSources.push({ connectionId: targetConnectionId, sourceName: source.name });
           warnings.push(...result.warnings);
         } catch (err) {
-          errors.push(`Failed to write source "${source.name}": ${err instanceof Error ? err.message : String(err)}`);
+          errors.push(`Failed to write source "${sourceName}": ${err instanceof Error ? err.message : String(err)}`);
         }
       }
     }
