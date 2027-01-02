@@ -143,7 +143,7 @@ The import skips these with a warning, and the metrics that use them:
 - No `window` and no `grain_to_date`: a running total since the start.
 - A window in hours or in a custom granularity.
 - `period_agg: first` or `period_agg: average`.
-- A time dimension whose `expr` is not a column.
+- A time dimension whose `expr` is not a column, or whose column is missing in the scanned table or wasn't scanned as `time`, such as a date stored as text.
 - A window in a shorter unit than the grain of the time dimension, such as 40 days of monthly rows.
 - A filter on the metric's own time dimension or `metric_time`. dbt uses it to choose the days to show, each with its whole window. In a measure's `filter:` it would leave rows out of the window.
 

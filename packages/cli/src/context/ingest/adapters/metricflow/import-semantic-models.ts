@@ -10,6 +10,7 @@ import {
   findMatchingMetricflowTable,
   getMetricflowAvailableColumnNames,
   resolveMetricflowSemanticModelSourceName,
+  useScannedTimeColumns,
   type MetricflowHostTable,
   type MetricflowSemanticModelImportContext,
 } from './semantic-models.js';
@@ -71,6 +72,7 @@ export async function importMetricflowSemanticModels(
   const sourceNameByModelRef = new Map<string, string>();
   const sourceNameByManifestName = new Map<string, string>();
   const availableColumnNamesByModelRef = new Map<string, Set<string>>();
+  const skippedMeasures = new Set<string>();
 
   for (const semanticModel of input.parseResult.semanticModels) {
     const matchedTable = findMatchingMetricflowTable(semanticModel.modelRef, input.hostTables, input.targetSchema);
@@ -82,8 +84,18 @@ export async function importMetricflowSemanticModels(
     }
     const manifestSource =
       renamedSource ?? (await resolveManifestSource(semanticLayerService, input.connectionId, sourceName, matchedTable));
+    const { model, skipped } = manifestSource
+      ? useScannedTimeColumns(semanticModel, manifestSource.columns)
+      : { model: semanticModel, skipped: new Map<string, string>() };
+    for (const [name, reason] of skipped) {
+      skippedMeasures.add(name);
+      // The parser adds measures with double underscores, which are part of another metric.
+      if (!name.includes('__')) {
+        warnings.push(`Metric '${name}': ${reason}, skipped`);
+      }
+    }
     const context = {
-      model: semanticModel,
+      model,
       matchedTable,
       sourceName,
       manifestSource,
@@ -94,6 +106,11 @@ export async function importMetricflowSemanticModels(
 
   // Cross-model metrics were skipped at parse time; name their inputs by the real source names.
   for (const skip of input.parseResult.crossModelSkips) {
+    const missing = skip.inputs.find(({ measure }) => skippedMeasures.has(measure));
+    if (missing) {
+      warnings.push(`Metric '${skip.name}': it uses '${missing.measure}', which is not supported, skipped`);
+      continue;
+    }
     const named = skip.inputs
       .map(({ modelRef, measure }) => `${sourceNameByModelRef.get(modelRef) ?? modelRef}.${measure}`)
       .join(', ');

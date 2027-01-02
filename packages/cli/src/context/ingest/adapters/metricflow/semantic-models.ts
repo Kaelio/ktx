@@ -177,6 +177,50 @@ function buildMetricflowMeasures(model: ParsedSemanticModel): SemanticLayerSourc
   });
 }
 
+/**
+ * Give the windows of a model's measures the time column as the scan names it, such as `ORDERED_AT`
+ * on Snowflake. Measures whose column the scan doesn't have as a time are left out, and so are the
+ * ones that use them. Returns the reasons by measure name.
+ */
+export function useScannedTimeColumns(
+  model: ParsedSemanticModel,
+  scanned: SemanticLayerSource['columns'],
+): { model: ParsedSemanticModel; skipped: Map<string, string> } {
+  const findColumn = (name: string) =>
+    scanned.find((column) => column.name === name) ??
+    scanned.find((column) => column.name.toLowerCase() === name.toLowerCase());
+  const measuresByName = new Map(model.measures.map((measure) => [measure.name, measure]));
+  const findProblem = (measure: ParsedSemanticModel['measures'][number] | undefined): string | undefined => {
+    if (measure?.type === 'derived') {
+      return (measure.dependsOn ?? []).map((input) => findProblem(measuresByName.get(input))).find(Boolean);
+    }
+    if (!measure?.window) {
+      return undefined;
+    }
+    const name = measure.window.time_column;
+    const column = findColumn(name);
+    if (!column) {
+      return `its time column '${name}' is not in the scanned table`;
+    }
+    return column.type === 'time' ? undefined : `its time column '${name}' was scanned as ${column.type}, not as time`;
+  };
+
+  const measures: ParsedSemanticModel['measures'] = [];
+  const skipped = new Map<string, string>();
+  for (const measure of model.measures) {
+    const problem = findProblem(measure);
+    if (problem) {
+      skipped.set(measure.name, problem);
+    } else if (measure.type === 'simple' && measure.window) {
+      const column = findColumn(measure.window.time_column)?.name ?? measure.window.time_column;
+      measures.push({ ...measure, window: { ...measure.window, time_column: column } });
+    } else {
+      measures.push(measure);
+    }
+  }
+  return { model: { ...model, measures }, skipped };
+}
+
 /** @internal */
 export function buildMetricflowColumns(model: ParsedSemanticModel): SemanticLayerSource['columns'] {
   const columns: SemanticLayerSource['columns'] = model.dimensions.map((dimension) => ({
