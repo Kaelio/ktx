@@ -21,7 +21,7 @@ A MetricFlow `semantic_model` maps to an SL source; MetricFlow `measures` map to
 | `entities: [{ name, type: foreign }]` | `joins:` entry joining to the primary-entity's semantic_model | Only when a matching primary is discoverable. |
 | `metrics: [{ type: simple, type_params: { measure: X } }]` | If the base measure is labeled/described by the metric: in-place edit to the existing measure. Otherwise leave as-is. | Same-name metrics can absorb metadata. |
 | `metrics: [{ type: simple, filter: <jinja> }]` | **New measure** on the same source, with the filter translated to SQL and attached via `filter:` | Translate Jinja `{{ Dimension('x__y') }}` to the column name `y`. `metric_time` is the `agg_time_dimension` of the measure, or else of its semantic model. `.grain('month')` is `DATE_TRUNC('month', y)`. |
-| `metrics: [{ type: derived, type_params: { expr, metrics } }]` | **Derived measure** on the source that owns the referenced measures, with `expr:` referencing measure names | All inputs must resolve to ONE semantic model. If they span models, ktx import skips the metric with a warning; write a standalone SQL source instead (Example 3), never a derived measure on one source. |
+| `metrics: [{ type: derived, type_params: { expr, metrics } }]` | **Derived measure** on the source that owns the referenced measures, with `expr:` referencing measure names | All inputs must resolve to ONE semantic model. If they span models, ktx import skips the metric with a warning; write it on the source of the first input and name the others as `source.measure` (Example 3). |
 | `metrics: [{ type: ratio, type_params: { numerator, denominator } }]` | Same as derived; `expr: "numerator / NULLIF(denominator, 0)"` if no explicit expr | Safe-division by default. |
 | `filter:` on an input (`numerator: { name, filter }`, `metrics: [{ name, filter }]`) | **Extra measure** `<metric>__<numerator\|denominator\|alias>` with `expr: <input measure>` and `filter:`; the metric's `expr:` uses it | Without it, a filtered share reads 100%. If the input is a cumulative metric, the extra measure is a copy of it with the filter added, because ktx can't filter a measure that has a window. The import already writes these; keep them. |
 | `filter:` on a derived or ratio metric | `filter:` on the derived measure | It applies to every input. If one is a cumulative metric, put the filter on an extra measure for each input instead. |
@@ -305,30 +305,24 @@ metrics:
       metrics: [{name: revenue}, {name: cost}]
 ```
 
-Cross-source references aren't native in ktx SL: a bare `other_source.measure` in a measure `expr` does not resolve and produces invalid SQL, so never write the metric as a derived measure on one of the two sources. (ktx's dbt import skips such a metric with a warning for the same reason.) Instead, emit ONE standalone SQL source that aggregates each table to the shared grain in its own subquery first, then joins the pre-aggregated results, so a one-to-many join cannot fan out and double-count:
+ktx's dbt import skips such a metric with a warning. Write it as a measure on the source of its first input, and name the inputs of other sources as `source.measure`:
 
 ```yaml
-# <connId>/margin.yaml - standalone because it spans two tables
+# <connId>/sales.yaml
 # <!-- from: .../models/sales.yml#L1-8 -->
-# <!-- from: .../models/costs.yml#L1-8 -->
 # <!-- from: .../metrics/margin.yml#L1-8 -->
-name: margin
-source_type: sql
-sql: |
-  SELECT s.period_id, s.revenue_cents, COALESCE(c.cost_cents, 0) AS cost_cents
-  FROM (SELECT period_id, SUM(revenue_cents) AS revenue_cents FROM analytics.sales GROUP BY period_id) s
-  LEFT JOIN (SELECT period_id, SUM(cost_cents) AS cost_cents FROM analytics.costs GROUP BY period_id) c
-    ON c.period_id = s.period_id
-grain: [period_id]
-columns:
-  - {name: period_id, type: string}
-  - {name: revenue_cents, type: number}
-  - {name: cost_cents, type: number}
 measures:
   - {name: revenue, expr: "sum(revenue_cents)"}
+  - {name: margin, expr: "revenue - costs.cost"}
+# <connId>/costs.yaml
+# <!-- from: .../models/costs.yml#L1-8 -->
+measures:
   - {name: cost, expr: "sum(cost_cents)"}
-  - {name: margin, expr: "sum(revenue_cents) - sum(cost_cents)"}
 ```
+
+ktx adds up each source on its own, so neither side repeats the rows of the other. The metric can be grouped by the columns that both sources can reach: declare the `joins:` to the source they share, such as `customers`. If they only share a plain column, such as a date or a `period_id` without a table of its own, write a standalone SQL source instead that aggregates each table to that column in its own subquery before joining them.
+
+A `filter:` on the metric goes on an extra measure for each input, because a measure of two sources can't have a filter itself.
 
 Also write a wiki page at `wiki/global/margin-metric.md` explaining the cross-source origin.
 
