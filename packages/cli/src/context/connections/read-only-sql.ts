@@ -305,6 +305,37 @@ export function stripTrailingSqlNoise(sql: string): string {
   return sql.slice(0, meaningfulEnd);
 }
 
+const ROW_BOUNDING_KEYWORDS = ['order', 'limit', 'offset', 'fetch'] as const;
+
+// Trino/Athena drop ORDER BY inside a subquery, so a sorted query must not be
+// wrapped. Only depth-0 clauses count; ones inside parentheses (CTE bodies,
+// window or aggregate ORDER BY) belong to nested expressions.
+function topLevelRowBoundingKeywords(sql: string): Set<string> {
+  const found = new Set<string>();
+  let depth = 0;
+  let index = 0;
+  while (index < sql.length) {
+    const skipped = skipQuotedOrComment(sql, index);
+    if (skipped > index) {
+      index = skipped;
+      continue;
+    }
+    if (sql[index] === '(') {
+      depth += 1;
+    } else if (sql[index] === ')') {
+      depth -= 1;
+    } else if (depth === 0) {
+      for (const keyword of ROW_BOUNDING_KEYWORDS) {
+        if (keywordAt(sql, index, keyword)) {
+          found.add(keyword);
+        }
+      }
+    }
+    index += 1;
+  }
+  return found;
+}
+
 export function limitSqlForExecution(sql: string, maxRows: number | undefined): string {
   const trimmed = stripTrailingSqlNoise(assertReadOnlySql(sql));
   if (!maxRows) {
@@ -312,6 +343,10 @@ export function limitSqlForExecution(sql: string, maxRows: number | undefined): 
   }
   if (!Number.isInteger(maxRows) || maxRows <= 0) {
     throw new KtxQueryError('maxRows must be a positive integer.');
+  }
+  const keywords = topLevelRowBoundingKeywords(trimmed);
+  if (keywords.has('order') && !keywords.has('limit') && !keywords.has('offset') && !keywords.has('fetch')) {
+    return `${trimmed} limit ${maxRows}`;
   }
   const { withPrefix, body } = hoistLeadingCte(trimmed);
   return `${withPrefix}select * from (${body}) as ktx_query_result limit ${maxRows}`;

@@ -218,6 +218,24 @@ describe('limitSqlForExecution', () => {
   it('drops a trailing line comment with no semicolon before wrapping', () => {
     expect(limitSqlForExecution('select 1 -- done', 5)).toBe('select * from (select 1) as ktx_query_result limit 5');
   });
+
+  it('appends the row limit to a top-level ORDER BY instead of wrapping it', () => {
+    expect(limitSqlForExecution('select id from public.orders order by id; ', 3)).toBe(
+      'select id from public.orders order by id limit 3',
+    );
+  });
+
+  it('keeps wrapping when ORDER BY only appears inside parentheses', () => {
+    expect(limitSqlForExecution('select rank() over (order by id) as r from orders', 3)).toBe(
+      'select * from (select rank() over (order by id) as r from orders) as ktx_query_result limit 3',
+    );
+  });
+
+  it('keeps wrapping a sorted query that already has its own limit', () => {
+    expect(limitSqlForExecution('select id from orders order by id limit 10', 3)).toBe(
+      'select * from (select id from orders order by id limit 10) as ktx_query_result limit 3',
+    );
+  });
 });
 
 describe('assertNoMysqlExecutableComment', () => {
