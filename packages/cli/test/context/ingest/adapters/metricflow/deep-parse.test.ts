@@ -1391,7 +1391,10 @@ metrics:
       description: 'Revenue',
     };
 
-    it.each(['offset_window: 1 month', 'offset_to_grain: month'])('does not compare a period with itself for %s', (offset) => {
+    it.each([
+      ['offset_window: 1 month', 'its time dimension is not known'],
+      ['offset_to_grain: month', "the time offset of 'revenue' is not supported"],
+    ])('does not compare a period with itself for %s', (offset, reason) => {
       const result = parseOne(
         orders +
           yaml`
@@ -1406,9 +1409,7 @@ metrics:
       );
 
       expect(result.semanticModels[0].measures).toEqual([orderTotal]);
-      expect(result.warnings).toEqual([
-        "Metric 'revenue_growth': the time offset of 'revenue' is not yet supported, skipped",
-      ]);
+      expect(result.warnings).toEqual([`Metric 'revenue_growth': ${reason}, skipped`]);
     });
 
     it('skips every metric built on one, in any order, and keeps the others', () => {
@@ -1620,6 +1621,125 @@ ${metrics}`);
       for (const measure of measures.filter(({ name }) => /^(eu_share|eu_aov|eu_aov__aov|week_rate)$/.test(name))) {
         expect(measure).not.toHaveProperty('filter');
       }
+    });
+
+    describe('with a time offset', () => {
+      const growth = (input: string, metric = '') =>
+        `  - { name: growth, type: derived, ${metric} type_params: { expr: now / prior - 1, metrics: [{ name: revenue, alias: now }, { alias: prior, ${input} }] } }\n`;
+      const earlier = { time_column: 'created', offset: '1 month' };
+      const eu = `filter: "{{ Dimension('order__region') }} = 'EU'"`;
+
+      it('imports an earlier copy of the input', () => {
+        expect(parseMetrics(growth('name: revenue, offset_window: 1 Month')).warnings).toEqual([]);
+        expect(added(growth('name: revenue, offset_window: 1 Month'))).toMatchObject([
+          { name: 'growth__prior', expr: 'order_total', window: earlier, description: 'revenue 1 month earlier' },
+          { name: 'growth', expr: 'order_total / growth__prior - 1' },
+        ]);
+      });
+
+      it('filters the earlier rows too', () => {
+        expect(added(growth(`name: revenue, offset_window: 1 month, ${eu}`))).toMatchObject([
+          { name: 'growth__prior', expr: 'order_total', filter: "region = 'EU'", window: earlier },
+          { name: 'growth' },
+        ]);
+        const measures = added(growth('name: revenue, offset_window: 1 month', `${eu},`));
+        expect(measures).toMatchObject([
+          { name: 'growth__now', expr: 'order_total', filter: "region = 'EU'" },
+          { name: 'growth__prior', expr: 'order_total', filter: "region = 'EU'", window: earlier },
+          { name: 'growth', expr: 'growth__now / growth__prior - 1' },
+        ]);
+        expect(measures[2]).not.toHaveProperty('filter');
+      });
+
+      it('moves the window of a cumulative metric', () => {
+        expect(added(growth(`name: revenue_7d, offset_window: 1 month, ${eu}`))).toMatchObject([
+          { ...sum7d, name: 'growth__prior', filter: "region = 'EU'", window: { ...sum7d.window, offset: '1 month' } },
+          { name: 'growth' },
+        ]);
+      });
+
+      it('moves every measure of a formula with a window, and a plain formula as a whole', () => {
+        const formulas = `
+  - { name: aov, type: ratio, type_params: { numerator: revenue, denominator: order_count } }
+  - { name: aov_7d, type: ratio, type_params: { numerator: revenue_7d, denominator: order_count } }
+`;
+        expect(added(formulas + growth('name: aov, offset_window: 1 month')).slice(2)).toMatchObject([
+          { name: 'growth__prior', expr: 'aov', window: earlier },
+          { name: 'growth' },
+        ]);
+        expect(added(formulas + growth('name: aov_7d, offset_window: 1 month')).slice(2)).toMatchObject([
+          { ...sum7d, name: 'growth__prior__revenue_7d', window: { ...sum7d.window, offset: '1 month' } },
+          { name: 'growth__prior__order_count', expr: 'order_count', window: earlier },
+          { name: 'growth__prior', expr: 'growth__prior__revenue_7d / NULLIF(growth__prior__order_count, 0)' },
+          { name: 'growth' },
+        ]);
+      });
+
+      it('imports metrics that use and filter one that has an offset', () => {
+        const measures = added(
+          `${growth('name: revenue, offset_window: 1 month')}
+  - { name: eu_growth, type: derived, type_params: { expr: g * 100, metrics: [{ name: growth, alias: g, ${eu} }] } }
+`,
+        );
+        expect(measures.slice(2)).toMatchObject([
+          { name: 'eu_growth__g__order_total', expr: 'order_total', filter: "region = 'EU'" },
+          { name: 'eu_growth__g__growth__prior', expr: 'order_total', filter: "region = 'EU'", window: earlier },
+          { name: 'eu_growth__g', expr: 'eu_growth__g__order_total / eu_growth__g__growth__prior - 1' },
+          { name: 'eu_growth', expr: 'eu_growth__g * 100' },
+        ]);
+      });
+
+      it.each([
+        ['name: revenue, offset_to_grain: month', "the time offset of 'revenue' is not supported"],
+        ['name: revenue, offset_window: 24 hours', "the time offset of 'revenue' is not supported"],
+        ['name: paid, offset_window: 1 month', "its time dimension 'paid_at' is an expression, which is not supported"],
+        ['name: monthly, offset_window: 7 days', "the time offset of 'monthly' is not supported with one date per month"],
+        ['name: earlier, offset_window: 1 month', "a second time offset for 'earlier' is not supported"],
+        [
+          `name: revenue, offset_window: 1 month, filter: "{{ TimeDimension('metric_time', 'day') }} > '2026-02-01'"`,
+          "`{{ TimeDimension('metric_time', 'day') }}` in its filter chooses the days to show, which is not supported",
+        ],
+      ])('skips one with %s', (input, reason) => {
+        const result = parseMetrics(`
+  - { name: paid, type: simple, type_params: { measure: paid_total } }
+  - { name: monthly, type: simple, type_params: { measure: monthly_total } }
+  - { name: earlier, type: derived, type_params: { expr: x, metrics: [{ name: revenue, alias: x, offset_window: 1 month }] } }
+${growth(input)}`);
+
+        expect(result.semanticModels[0].measures.map(({ name }) => name)).not.toContain('growth');
+        expect(result.warnings).toEqual([`Metric 'growth': ${reason}, skipped`]);
+      });
+
+      // dbt applies the filter of a simple metric to the days that it shows, and not to the earlier rows.
+      it.each([
+        ['metric', (filter: string) => `${filter}, type_params: { measure: order_total }`],
+        ['measure input', (filter: string) => `type_params: { measure: { name: order_total, ${filter} } }`],
+      ])('skips one on a simple metric with a time filter on its %s', (_place, settings) => {
+        const template = "{{ TimeDimension('metric_time', 'day') }}";
+        const result = parseMetrics(`
+  - { name: late, type: simple, ${settings(`filter: "${template} >= '2026-01-10'"`)} }
+  - { name: late_aov, type: ratio, type_params: { numerator: late, denominator: order_count } }
+  - { name: aov_earlier, type: derived, type_params: { expr: x, metrics: [{ name: late_aov, alias: x, offset_window: 1 month }] } }
+${growth('name: late, offset_window: 1 month')}`);
+
+        expect(result.warnings).toEqual([
+          `Metric 'growth': \`${template}\` in its filter chooses the days to show, which is not supported, skipped`,
+        ]);
+        // The earlier rows of a formula are filtered, as in dbt.
+        expect(result.semanticModels[0].measures.slice(8)).toMatchObject([
+          { name: 'late', filter: "DATE_TRUNC('day', created) >= '2026-01-10'" },
+          { name: 'late_aov' },
+          { name: 'aov_earlier__x', expr: 'late_aov', window: earlier },
+          { name: 'aov_earlier' },
+        ]);
+      });
+
+      it('skips one with a filter on the time of the metric', () => {
+        const filter = `filter: "{{ Dimension('order__ordered_at') }} > '2026-02-01'",`;
+        expect(parseMetrics(growth('name: revenue, offset_window: 1 month', filter)).warnings).toEqual([
+          "Metric 'growth': `{{ Dimension('order__ordered_at') }}` in its filter chooses the days to show, which is not supported, skipped",
+        ]);
+      });
     });
 
     it('keeps the measure of the same name for other metrics', () => {
