@@ -5,6 +5,7 @@ import type { SemanticLayerService } from '../../../../context/sl/semantic-layer
 import type { SemanticLayerSource } from '../../../../context/sl/types.js';
 import { findScannedTable } from '../../scanned-table.js';
 import type { DeterministicProjectionContext, ProjectionResult } from '../../types.js';
+import { measuresFor } from './metrics.js';
 import { sigmaProjectionConfigSchema, stagedDataModelFileSchema, STAGED_FILES } from './types.js';
 
 async function readProjectionConfig(stagedDir: string): Promise<Record<string, string>> {
@@ -42,6 +43,14 @@ const specRelationshipSchema = z.object({
   keys: z.array(z.object({ sourceColumnId: z.string(), targetColumnId: z.string() })).min(1),
 });
 
+const specMetricSchema = z.object({
+  name: z.string().optional(),
+  formula: z.string(),
+  description: z.string().optional(),
+});
+
+const disabledFilterSchema = z.object({ state: z.literal('disabled') });
+
 const specElementSchema = z
   .object({
     id: z.string(),
@@ -51,6 +60,8 @@ const specElementSchema = z
     source: z.object({ kind: z.string() }).passthrough().optional(),
     columns: z.array(specColumnSchema).optional(),
     relationships: z.array(z.unknown()).optional(),
+    metrics: z.array(z.unknown()).optional(),
+    filters: z.array(z.unknown()).optional(),
   })
   .passthrough();
 
@@ -77,6 +88,12 @@ type SlColumn = SemanticLayerSource['columns'][number];
 
 type IdentifierQuoter = Awaited<ReturnType<SemanticLayerService['manifestQuoterFor']>>;
 
+/** The parts of a formula that only names a column, such as `[ORDERS/Order Number]`. */
+function warehouseReference(col: SpecColumn): { prefix?: string; displayName: string } | null {
+  const [, prefix, displayName] = /^\[(?:([^\]/]+)\/)?([^\]]+)\]$/.exec(col.formula?.trim() ?? '') ?? [];
+  return displayName ? { displayName, ...(prefix === undefined ? {} : { prefix }) } : null;
+}
+
 /**
  * The warehouse column that a Sigma column shows, or null if it is calculated.
  *
@@ -85,8 +102,9 @@ type IdentifierQuoter = Awaited<ReturnType<SemanticLayerService['manifestQuoterF
  * have any id, so their name is derived from the formula and may not be exact.
  */
 function warehouseColumn(col: SpecColumn, table: string): { name: string; isExact: boolean } | null {
-  const [, prefix, displayName] = /^\[(?:([^\]/]+)\/)?([^\]]+)\]$/.exec(col.formula?.trim() ?? '') ?? [];
-  if (!displayName) return null;
+  const reference = warehouseReference(col);
+  if (!reference) return null;
+  const { prefix, displayName } = reference;
   const exactName = /^inode-[^/]+\/(.+)$/.exec(col.id)?.[1];
   if (exactName) return { name: exactName, isExact: true };
   const isFromTable = prefix !== undefined && slugify(prefix) === slugify(table);
@@ -173,25 +191,25 @@ interface ImportedElement {
   quoter: IdentifierQuoter;
   columns: ImportedColumn[];
   columnsById: Map<string, ImportedColumn>;
-  /** Columns that joins compare. They stay in the source if Sigma hides them. */
-  joinKeys: Set<ImportedColumn>;
+  /** Columns that joins and measures read. They stay in the source if Sigma hides them. */
+  usedColumns: Set<ImportedColumn>;
 }
 
 /**
- * The grain of the scanned table, or else every column. Columns of the grain and of joins
- * that Sigma doesn't show are added as hidden.
+ * The grain of the scanned table, or else every column. Columns that Sigma
+ * doesn't show are added as hidden if the grain, a join or a measure needs them.
  */
 function columnsAndGrain({
   columns: imported,
   scanned,
-  joinKeys,
+  usedColumns,
 }: ImportedElement): Pick<SemanticLayerSource, 'columns' | 'grain'> {
   if (!scanned) {
     const columns = imported.map(({ column }) => column);
     return { columns, grain: columns.map((column) => column.name) };
   }
   const columns = imported
-    .filter((candidate) => candidate.column.visibility !== 'hidden' || joinKeys.has(candidate))
+    .filter((candidate) => candidate.column.visibility !== 'hidden' || usedColumns.has(candidate))
     .map(({ column }) => column);
   const grain = scanned.grain.map((name) => {
     const shown = imported.find((candidate) => candidate.warehouseName === name)?.column;
@@ -201,6 +219,58 @@ function columnsAndGrain({
     return name;
   });
   return { columns, grain };
+}
+
+/** The measures of a table, from its metrics in Sigma. */
+function measuresOf(source: ImportedElement): { measures: SemanticLayerSource['measures']; warnings: string[] } {
+  const { metrics = [], filters = [], columns: specColumns = [] } = source.element;
+  if (metrics.length === 0) return { measures: [], warnings: [] };
+  if (filters.some((filter) => !disabledFilterSchema.safeParse(filter).success)) {
+    // The source has all rows of the table, so its totals would be higher than in Sigma.
+    return { measures: [], warnings: [`${source.label}: left out its metrics, because the table has a filter in Sigma.`] };
+  }
+
+  const warnings: string[] = [];
+  const readable = metrics.flatMap((entry, index) => {
+    const metric = specMetricSchema.safeParse(entry);
+    if (metric.success) return [metric.data];
+    warnings.push(`left out metric ${index + 1}, because it has no formula.`);
+    return [];
+  });
+  const displayName = (col: SpecColumn) => col.name ?? warehouseReference(col)?.displayName;
+  const tableName = source.table.split('.').at(-1) ?? '';
+  const taken = new Set<string>();
+  const { measures, warnings: metricWarnings } = measuresFor(readable, {
+    // A name can't start with a digit in SQL, as in `2026 Sales`.
+    nameFor: (name) => uniqueName(slugify(name).replace(/^(?=\d|$)/, 'metric_').replace(/_$/, ''), taken),
+    findColumn: (path) => {
+      const isNamed = (name: string | undefined) => name?.toLowerCase() === path.toLowerCase();
+      const col =
+        specColumns.find((candidate) => isNamed(displayName(candidate))) ??
+        specColumns.find((candidate) => {
+          const reference = warehouseReference(candidate);
+          return reference && isNamed(`${reference.prefix ?? tableName}/${reference.displayName}`);
+        });
+      const imported = col && source.columnsById.get(col.id);
+      if (imported) {
+        source.usedColumns.add(imported);
+        return {
+          sql: quoteName(imported.column.name, source.quoter),
+          // Without a scan it's a guess from the format.
+          ...(source.scanned ? { type: imported.column.type } : {}),
+        };
+      }
+      // One that names a warehouse column isn't in the scan. Others are calculated.
+      const isMissing = col && warehouseReference(col)?.prefix !== undefined;
+      return col?.formula && !isMissing ? { formula: col.formula } : undefined;
+    },
+  });
+  warnings.push(...metricWarnings);
+  return { measures, warnings: warnings.map((warning) => `${source.label}: ${warning}`) };
+}
+
+function quoteName(name: string, quoter: IdentifierQuoter): string {
+  return /^[a-z_]\w*$/i.test(name) ? name : (quoter?.quote(name) ?? name);
 }
 
 /** An unnamed element goes by its table, as in Sigma. */
@@ -273,15 +343,14 @@ function joinsFor(
 
   const joins = resolved.map(({ name, target, keys }) => {
     for (const [from, to] of keys) {
-      source.joinKeys.add(from);
-      target.joinKeys.add(to);
+      source.usedColumns.add(from);
+      target.usedColumns.add(to);
     }
     // Two joins to one table, or a table joined to itself, need names to tell them apart.
     // All sources of a connection share their aliases, so it starts with the name of this one.
     const needsAlias = target === source || resolved.filter((other) => other.target === target).length > 1;
     const alias = needsAlias ? uniqueName(`${source.sourceName}_${slugify(name)}`, takenNames) : undefined;
-    const quote = (identifier: string) =>
-      /^[a-z_]\w*$/i.test(identifier) ? identifier : (source.quoter?.quote(identifier) ?? identifier);
+    const quote = (identifier: string) => quoteName(identifier, source.quoter);
     const on = keys.map(
       ([from, to]) =>
         `${quote(source.sourceName)}.${quote(from.column.name)} = ` +
@@ -398,7 +467,7 @@ export async function projectSigmaDataModels(
           quoter,
           columns: imported,
           columnsById: byId,
-          joinKeys: new Set(),
+          usedColumns: new Set(),
         });
       } catch (err) {
         errors.push(`Failed to import ${label}: ${err instanceof Error ? err.message : String(err)}`);
@@ -408,13 +477,14 @@ export async function projectSigmaDataModels(
     // Before any source is built, because a join can need a hidden column of its target.
     const joins = new Map([...elements.values()].map((element) => [element, joinsFor(element, elements, takenNames)]));
     for (const [element, { joins: elementJoins, warnings: joinWarnings }] of joins) {
-      warnings.push(...joinWarnings);
+      const { measures, warnings: metricWarnings } = measuresOf(element);
+      warnings.push(...joinWarnings, ...metricWarnings);
       const source: SemanticLayerSource = {
         name: element.sourceName,
         table: element.table,
         ...columnsAndGrain(element),
         joins: elementJoins,
-        measures: [],
+        measures,
         ...(stagedFile.name ? { descriptions: { user: stagedFile.name } } : {}),
       };
       try {

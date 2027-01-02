@@ -482,7 +482,8 @@ Generate a client in Sigma: **Administration → Developer Access → Add New Cl
 ### What gets ingested
 
 - Active data model specs, organized by folder into work units
-- Columns that show a warehouse column, with the type and grain of the scanned table. A column renamed in Sigma keeps its new name. Calculated columns are left out, and so are hidden ones, unless the grain needs them. Those are marked as hidden.
+- Columns that show a warehouse column, with the type and grain of the scanned table. A column renamed in Sigma keeps its new name. Calculated columns are left out, and so are hidden ones, unless the grain, a join or a measure needs them. Those are marked as hidden.
+- Metrics of these tables, as measures
 - Workbook metadata (name, path, description, version) — archived and exploration workbooks excluded by default
 - Models backed by CSV uploads or unsupported connector subtypes are listed in the manifest but skipped during spec fetch (a Sigma API limitation)
 
@@ -533,6 +534,9 @@ connections:
 - A relationship between two imported tables becomes a `many_to_one` join, from the table that has the relationship. It's left out with a warning if the target isn't scanned, or if its keys aren't the primary key in the scan, because the join could repeat rows then
 - Two relationships to the same table get an `alias` each, made of the source and the relationship: `bikes_trip_start_station`
 - `Lookup()` formulas don't become joins. They are captured as wiki knowledge
+- A metric of an imported table becomes a measure: `Sum([Price]) / [Metrics/Orders]` is `sum(price) / orders`. Calculated columns that it uses are written out
+- Supported in metrics are `Sum`, `Avg`, `Min`, `Max`, `Median`, `Count`, `CountDistinct` and their `If` versions, `If`, `In`, `IsNull`, `IsNotNull`, `Coalesce`, `Zn`, arithmetic, comparisons and `And`, `Or` and `Not`. A metric with anything else is left out with a warning
+- A table with a filter in Sigma is imported without its metrics, because the source has all rows
 
 ---
 
