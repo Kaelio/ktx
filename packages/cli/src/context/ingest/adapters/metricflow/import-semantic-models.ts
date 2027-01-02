@@ -9,6 +9,7 @@ import {
   filterValidMetricflowRelationships,
   findMatchingMetricflowTable,
   getMetricflowAvailableColumnNames,
+  mergeMetricflowSemanticModels,
   resolveMetricflowSemanticModelSourceName,
   useScannedTimeColumns,
   type MetricflowHostTable,
@@ -73,7 +74,9 @@ export async function importMetricflowSemanticModels(
 
   const preexistingSources = (await semanticLayerService.loadAllSources(input.connectionId)).sources;
   const preexistingSourceNames = new Set(preexistingSources.map((source) => source.name));
-  const modelContexts: MetricflowSemanticModelImportContext[] = [];
+  // Semantic models of one table share a source, so they share its context.
+  const contextBySourceName = new Map<string, MetricflowSemanticModelImportContext>();
+  const contextByModelName = new Map<string, MetricflowSemanticModelImportContext>();
   const sourceNameByModelRef = new Map<string, string>();
   const sourceNameByManifestName = new Map<string, string>();
   const availableColumnNamesByModelRef = new Map<string, Set<string>>();
@@ -97,18 +100,30 @@ export async function importMetricflowSemanticModels(
         warnings.push(`Metric '${name}': ${reason}, skipped`);
       }
     }
-    const context = {
-      model,
-      matchedTable,
-      sourceName,
-      manifestSource,
-    };
-    availableColumnNamesByModelRef.set(semanticModel.modelRef, getMetricflowAvailableColumnNames(context));
-    modelContexts.push(context);
+    const shared = contextBySourceName.get(sourceName);
+    const context = shared ?? { model, matchedTable, sourceName, manifestSource };
+    if (shared) {
+      shared.model = mergeMetricflowSemanticModels(shared.model, model);
+    }
+    contextBySourceName.set(sourceName, context);
+    contextByModelName.set(model.name, context);
   }
 
+  const modelContexts = [...contextBySourceName.values()];
+  for (const context of modelContexts) {
+    availableColumnNamesByModelRef.set(context.model.modelRef, getMetricflowAvailableColumnNames(context));
+  }
+  // A table can also be named in two ways, such as `ref('orders')` and `analytics.orders`.
+  const sharedModelRef = (modelRef: string) =>
+    contextBySourceName.get(sourceNameByModelRef.get(modelRef) ?? '')?.model.modelRef ?? modelRef;
   const validRelationships = filterValidMetricflowRelationships(
-    input.parseResult.relationships,
+    input.parseResult.relationships
+      .map((relationship) => ({
+        ...relationship,
+        fromTable: sharedModelRef(relationship.fromTable),
+        toTable: sharedModelRef(relationship.toTable),
+      }))
+      .filter((relationship) => relationship.fromTable !== relationship.toTable),
     availableColumnNamesByModelRef,
   );
   if (input.parseResult.crossModelMetrics.length > 0) {
@@ -126,7 +141,7 @@ export async function importMetricflowSemanticModels(
     warnings.push(
       ...addCrossModelMetrics({
         metrics: input.parseResult.crossModelMetrics,
-        contexts: modelContexts,
+        contextByModelName,
         joins,
         quoter: await semanticLayerService.manifestQuoterFor(input.connectionId),
       }),
@@ -222,23 +237,22 @@ export async function importMetricflowSemanticModels(
  */
 function addCrossModelMetrics({
   metrics,
-  contexts,
+  contextByModelName,
   joins,
   quoter,
 }: {
   metrics: CrossModelMetric[];
-  contexts: MetricflowSemanticModelImportContext[];
+  contextByModelName: Map<string, MetricflowSemanticModelImportContext>;
   joins: string[][];
   quoter: Awaited<ReturnType<SemanticLayerService['manifestQuoterFor']>>;
 }): string[] {
   const warnings: string[] = [];
   const skipped = new Set<string>();
-  const contextFor = (model: string) => contexts.find((context) => context.model.name === model);
   const quote = (name: string) => (/^\w+$/.test(name) ? name : (quoter?.quote(name) ?? name));
 
   for (const metric of metrics) {
     const inputs = metric.inputs.flatMap(({ model, measure }) => {
-      const context = contextFor(model);
+      const context = contextByModelName.get(model);
       return context ? [{ context, measure }] : [];
     });
     const [owner] = inputs;
@@ -255,7 +269,7 @@ function addCrossModelMetrics({
       skipped.add(metric.name);
       warnings.push(`Metric '${metric.name}': ${reason}, skipped`);
       for (const { model, measure } of metric.ownMeasures) {
-        const context = contextFor(model);
+        const context = contextByModelName.get(model);
         if (context) {
           context.model = { ...context.model, measures: context.model.measures.filter(({ name }) => name !== measure) };
         }

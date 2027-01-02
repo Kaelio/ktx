@@ -87,7 +87,7 @@ describe('importMetricflowSemanticModels', () => {
     });
   });
 
-  describe('metrics across semantic models', () => {
+  describe('several semantic models', () => {
     const SCANNED: Record<string, string[]> = {
       customers: ['customer_id', 'region'],
       fct_orders: ['order_id', 'customer_id', 'ordered_at', 'amount', 'channel'],
@@ -123,7 +123,7 @@ metrics:
   - { name: pages, type: simple, type_params: { measure: pages } }
 `;
 
-    async function importMetrics(metrics: string) {
+    async function importMetrics(metrics: string, models = MODELS) {
       const manifest = Object.entries(SCANNED).map(([name, columns]) => ({
         name,
         grain: [columns[0]],
@@ -146,7 +146,7 @@ metrics:
         { semanticLayerService },
         {
           connectionId: 'warehouse-1',
-          parseResult: parseMetricflowFiles([{ path: 'shop.yml', content: `${MODELS}${metrics}` }]),
+          parseResult: parseMetricflowFiles([{ path: 'shop.yml', content: `${models}${metrics}` }]),
           hostTables: Object.keys(SCANNED).map((name) => ({ id: name, name, catalog: null, db: null, columns: [] })),
         },
       );
@@ -159,8 +159,52 @@ metrics:
           ]),
         ),
       );
-      return { warnings, measures };
+      const source = (name: string) =>
+        semanticLayerService.writeSource.mock.calls.filter(([, written]) => written.name === name).map(([, written]) => written);
+      return { warnings, measures, source };
     }
+
+    it.each(["ref('fct_orders')", 'analytics.fct_orders'])('keeps the measures of every model of a table, %s', async (table) => {
+      const { warnings, measures, source } = await importMetrics(
+        '',
+        yaml`
+semantic_models:
+  - name: orders
+    description: One row per order
+    model: ref('fct_orders')
+    entities: [{ name: order, type: primary, expr: order_id }]
+    dimensions: [{ name: size, type: categorical, expr: amount > 50 }]
+    measures: [{ name: revenue, agg: sum, expr: amount }]
+  - name: order_counts
+    description: Counts of orders
+    model: ${table}
+    entities: [{ name: placed, type: primary, expr: order_id }, { name: customer, type: foreign, expr: customer_id }]
+    dimensions: [{ name: size, type: categorical, expr: amount > 20 }]
+    measures: [{ name: order_count, agg: count, expr: order_id }]
+  - name: customers
+    model: ref('customers')
+    entities: [{ name: customer, type: primary, expr: customer_id }]
+metrics:
+  - { name: big_revenue, type: simple, filter: "{{ Dimension('order__size') }}", type_params: { measure: revenue } }
+  - { name: big_orders, type: simple, filter: "{{ Dimension('placed__size') }}", type_params: { measure: order_count } }
+  - { name: average, type: ratio, type_params: { numerator: big_revenue, denominator: big_orders } }
+`,
+      );
+      expect(warnings).toEqual([]);
+      expect(measures).toEqual({
+        'fct_orders.revenue': 'sum(amount)',
+        'fct_orders.order_count': 'count(order_id)',
+        'fct_orders.big_revenue': ['sum(amount)', '(amount > 50)'],
+        'fct_orders.big_orders': ['count(order_id)', '(amount > 20)'],
+        'fct_orders.average': 'big_revenue / NULLIF(big_orders, 0)',
+      });
+      expect(source('fct_orders')).toMatchObject([
+        {
+          descriptions: { dbt: 'One row per order\n\nCounts of orders' },
+          joins: [{ to: 'customers', on: 'fct_orders.customer_id = customers.customer_id' }],
+        },
+      ]);
+    });
 
     it('writes the metric to the source of its first input', async () => {
       const { warnings, measures } = await importMetrics(`
