@@ -202,7 +202,7 @@ const TIME_GRAINS = new Set([
 ]);
 
 /** `{{ Dimension('order__status') }}`, with its arguments and any `.grain('month')` after it. */
-const FILTER_TEMPLATE = /\{\{\s*(Dimension|TimeDimension|Entity|Metric)\s*\(([^)]*)\)\s*([^}]*?)\s*\}\}/g;
+const FILTER_TEMPLATE = /\{\{\s*(Dimension|TimeDimension|Entity)\s*\(([^)]*)\)\s*([^}]*?)\s*\}\}/g;
 
 /** What the names in a filter refer to. */
 interface FilterScope {
@@ -911,9 +911,6 @@ class MetricflowDeepParser {
         const name = /^\s*(?:\w+\s*=\s*)?(['"])(.+?)\1/.exec(args);
         if (!name) {
           return template;
-        }
-        if (kind === 'Metric') {
-          return modifier ? template : name[2];
         }
         return this.translateReference(name[2], kind, args.slice(name[0].length), modifier, scope) ?? template;
       })

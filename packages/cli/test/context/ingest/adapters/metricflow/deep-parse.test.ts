@@ -382,22 +382,6 @@ semantic_models:
       );
     });
 
-    it('translates Metric with array params', () => {
-      expect(translateMetricflowJinjaFilter("{{ Metric('total_revenue', ['product_category']) }} > 100")).toBe(
-        'total_revenue > 100',
-      );
-    });
-
-    it('translates Metric with object params', () => {
-      expect(translateMetricflowJinjaFilter("{{ Metric('total_revenue', {'group': true}) }} > 100")).toBe(
-        'total_revenue > 100',
-      );
-    });
-
-    it('translates Metric without params', () => {
-      expect(translateMetricflowJinjaFilter("{{ Metric('total_revenue') }} > 50")).toBe('total_revenue > 50');
-    });
-
     it('handles combined filter with multiple Jinja references', () => {
       const filter =
         "{{ Dimension('orders__status') }} = 'active' AND {{ TimeDimension('orders__created_at', 'day') }} >= '2024-01-01'";
@@ -1712,6 +1696,7 @@ metrics:
       "{{ Dimension('ordered_at').date_part('month') }}",
       "{{ TimeDimension('ordered_at', 'fiscal_year') }}",
       "{{ var('first_day') }}",
+      "{{ Metric('orders_n', group_by=['customer']) }}",
     ])('skips a metric with %s in its filter, and the metrics that use it', (template) => {
       const result = parseOne(`${TWO_TIMES}
   - { name: some, type: simple, type_params: { measure: ordered }, filter: ${JSON.stringify(`${template} = 1`)} }
@@ -1722,6 +1707,18 @@ metrics:
       expect(result.warnings).toEqual([
         `Metric 'some': \`${template}\` in its filter is not supported, skipped`,
         "Metric 'some_x2': it uses 'some', which is not supported, skipped",
+      ]);
+    });
+
+    it('skips a ratio whose input filter uses Metric(), naming the template', () => {
+      const template = "{{ Metric('orders_n', group_by=['customer']) }}";
+      const result = parseOne(`${TWO_TIMES}
+  - { name: repeat_share, type: ratio, type_params: { numerator: { name: ordered, filter: ${JSON.stringify(`${template} > 1`)} }, denominator: shipped } }
+`);
+
+      expect(result.semanticModels[0].measures.map((measure) => measure.name)).toEqual(['ordered', 'shipped']);
+      expect(result.warnings).toEqual([
+        `Metric 'repeat_share': \`${template}\` in its filter is not supported, skipped`,
       ]);
     });
   });
