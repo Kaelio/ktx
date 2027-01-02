@@ -252,6 +252,25 @@ test("docs pages link to their source and a prefilled docs issue", async () => {
   }
 });
 
+test("docs page actions link to Markdown that the site serves", async () => {
+  for (const slug of ["getting-started/introduction", "cli-reference/ktx"]) {
+    const html = await (
+      await fetch(`${docsSiteUrl}${docsBasePath}/docs/${slug}`)
+    ).text();
+
+    // The menu is closed on load, so its link is only in the component's props.
+    const markdownHref = html.match(
+      /\\"markdownHref\\":\\"([^"\\]+)\\"/,
+    )?.[1];
+    assert.ok(markdownHref, `${slug} should pass a Markdown link to its menu`);
+
+    const response = await fetch(new URL(markdownHref, docsSiteUrl));
+    assert.equal(response.status, 200, `${markdownHref} should be served`);
+    assert.match(response.headers.get("content-type") ?? "", /text\/markdown/);
+    assert.match(await response.text(), /^# /);
+  }
+});
+
 test("ktx.sh canonicalizes to a single /ktx basePath on the docs host", async () => {
   const root = await requestWithHost("ktx.sh", "/");
   assert.equal(root.status, 308);
