@@ -50,7 +50,7 @@ Sigma produces at minimum two work units per ingest run:
           "path": ["DATABASE", "SCHEMA", "OPPORTUNITIES"]
         },
         "columns": [
-          { "id": "c1", "name": "Deal Amount", "formula": "[OPPORTUNITIES/Amount]", "description": "Net contract value in USD" },
+          { "id": "inode-4exq8bs/AMOUNT", "name": "Deal Amount", "formula": "[OPPORTUNITIES/Amount]", "description": "Net contract value in USD" },
           { "id": "c2", "name": "Total ARR", "formula": "Sum([OPPORTUNITIES/ARR])", "description": "Annualised recurring revenue" }
         ]
       }]
@@ -143,7 +143,7 @@ SL source, `tables:` frontmatter, `sl_refs`, or `emit_unmapped_fallback`:
 
 To determine whether an SL source exists: check whether `connectionMappings[element.source.connectionId]` resolves. If it does, use `sl_discover` to find the source by its slugified name (`<dataModelName>_<elementName>`), then:
 
-- Read the existing SL source with `sl_read_source` to understand what columns and measures are captured.
+- Read the existing SL source with `sl_read_source` to understand what columns and measures are captured. A column renamed in Sigma has the new name, with the warehouse column as its `expr`. Calculated columns, such as `[Price] - [Cost]` or `Sum([Price])`, aren't in the source: describe what they mean in the wiki.
 - Write a wiki candidate about the business domain if the element name, column descriptions, or data model description reveals durable knowledge not already in the wiki.
 - `sl_refs` in the wiki candidate should point to the already-written SL source name.
 
