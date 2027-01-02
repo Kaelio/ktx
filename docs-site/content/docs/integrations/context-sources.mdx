@@ -103,9 +103,23 @@ Ingests MetricFlow semantic models and metric definitions. Useful when your team
 ### What it provides
 
 - Semantic model definitions (entities, dimensions, measures)
-- Cross-model metric definitions
+- Ratio and derived metrics, also with inputs from several semantic models
 - Entity relationships between models, inferred from matching foreign and primary entities
 - Cumulative metrics and time offsets, and the ratio and derived metrics that use them
+
+### Metrics across semantic models
+
+A metric such as `revenue - support_cost`, with inputs from two semantic models,
+becomes a [measure of two sources](/docs/guides/writing-context#measures-from-two-sources)
+on the source of its first input.
+
+- Group it by columns that both sources can reach, such as those of `customers`.
+  `metric_time` isn't one of them, because each source has a time column of its own.
+- If one of the inputs has no rows in a group, **ktx** counts a total as 0. dbt
+  leaves the metric empty there, unless the input has `fill_nulls_with: 0`.
+- The metric is skipped with a warning if no join connects the sources, if it adds
+  a filter to a metric that already spans semantic models, or if an input has a
+  time window or offset.
 
 ### Cumulative metrics
 

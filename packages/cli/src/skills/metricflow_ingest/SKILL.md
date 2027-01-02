@@ -6,7 +6,7 @@ callers: [memory_agent]
 
 # MetricFlow to ktx Semantic Layer
 
-A MetricFlow `semantic_model` maps to an SL source; MetricFlow `measures` map to ktx measures; MetricFlow `entities` map to ktx `joins`; a top-level MetricFlow `metric` maps to a ktx measure when all its inputs live in one semantic model. Files in one WorkUnit are ALWAYS part of the same logical entity (a connected component, possibly spanning `extends:` + cross-model metric refs). Flatten inheritance and cross-file references at write time.
+A MetricFlow `semantic_model` maps to an SL source; MetricFlow `measures` map to ktx measures; MetricFlow `entities` map to ktx `joins`; a top-level MetricFlow `metric` maps to a ktx measure, also when its inputs live in several semantic models. Files in one WorkUnit are ALWAYS part of the same logical entity (a connected component, possibly spanning `extends:` + cross-model metric refs). Flatten inheritance and cross-file references at write time.
 
 ## Mapping table
 
@@ -21,10 +21,10 @@ A MetricFlow `semantic_model` maps to an SL source; MetricFlow `measures` map to
 | `entities: [{ name, type: foreign }]` | `joins:` entry joining to the primary-entity's semantic_model | Only when a matching primary is discoverable. |
 | `metrics: [{ type: simple, type_params: { measure: X } }]` | If the base measure is labeled/described by the metric: in-place edit to the existing measure. Otherwise leave as-is. | Same-name metrics can absorb metadata. |
 | `metrics: [{ type: simple, filter: <jinja> }]` | **New measure** on the same source, with the filter translated to SQL and attached via `filter:` | Translate Jinja `{{ Dimension('x__y') }}` to the column name `y`. `metric_time` is the `agg_time_dimension` of the measure, or else of its semantic model. `.grain('month')` is `DATE_TRUNC('month', y)`. |
-| `metrics: [{ type: derived, type_params: { expr, metrics } }]` | **Derived measure** on the source that owns the referenced measures, with `expr:` referencing measure names | All inputs must resolve to ONE semantic model. If they span models, ktx import skips the metric with a warning; write it on the source of the first input and name the others as `source.measure` (Example 3). |
+| `metrics: [{ type: derived, type_params: { expr, metrics } }]` | **Derived measure** on the source that owns the referenced measures, with `expr:` referencing measure names | If the inputs span semantic models, the measure is on the source of the first one and names the others as `source.measure` (Example 3). The import already writes these; keep them. |
 | `metrics: [{ type: ratio, type_params: { numerator, denominator } }]` | Same as derived; `expr: "numerator / NULLIF(denominator, 0)"` if no explicit expr | Safe-division by default. |
 | `filter:` on an input (`numerator: { name, filter }`, `metrics: [{ name, filter }]`) | **Extra measure** `<metric>__<numerator\|denominator\|alias>` with `expr: <input measure>` and `filter:`; the metric's `expr:` uses it | Without it, a filtered share reads 100%. If the input is a cumulative metric, the extra measure is a copy of it with the filter added, because ktx can't filter a measure that has a window. The import already writes these; keep them. |
-| `filter:` on a derived or ratio metric | `filter:` on the derived measure | It applies to every input. If one is a cumulative metric, put the filter on an extra measure for each input instead. |
+| `filter:` on a derived or ratio metric | `filter:` on the derived measure | It applies to every input. If one is a cumulative metric, or if the inputs span semantic models, put the filter on an extra measure for each input instead. |
 | `{{ Metric('x', ...) }}` inside a `filter:` | **Standalone** source that first computes the referenced metric (e.g. a count per entity), then filters on it; never write the bare metric name | ktx cannot evaluate a metric inside a measure filter. The import skips the metric, and the metrics that use it, with a warning. |
 | `non_additive_dimension: { name, window_choice, window_groupings }` on a measure | **Standalone** source that keeps every row and adds a boolean flag per period you need — `is_last = day = MAX(day) OVER (PARTITION BY <window_groupings>)` for the latest overall, `is_last_in_month = day = MAX(day) OVER (PARTITION BY <window_groupings>, DATE_TRUNC('month', day))` for per month (use `MIN` when `window_choice` is `min`) — then one measure per period, filtered on its flag, whose description says which period to group by. One measure cannot serve day, week and month at once. | `window_choice` is required; dbt refuses the measure without it. Never write it as a plain measure: a daily balance would be added up once for every day. The import skips it and the metrics that use it. |
 | `agg: percentile` without a `percentile` | **Do not write** it, nor the metrics that use it | dbt refuses to run it. Never guess the median. The import skips it with a warning. |
@@ -305,7 +305,7 @@ metrics:
       metrics: [{name: revenue}, {name: cost}]
 ```
 
-ktx's dbt import skips such a metric with a warning. Write it as a measure on the source of its first input, and name the inputs of other sources as `source.measure`:
+ktx's dbt import writes such a metric as a measure on the source of its first input, and names the inputs of other sources as `source.measure`. Keep it:
 
 ```yaml
 # <connId>/sales.yaml
@@ -320,7 +320,7 @@ measures:
   - {name: cost, expr: "sum(cost_cents)"}
 ```
 
-ktx adds up each source on its own, so neither side repeats the rows of the other. The metric can be grouped by the columns that both sources can reach: declare the `joins:` to the source they share, such as `customers`. If they only share a plain column, such as a date or a `period_id` without a table of its own, write a standalone SQL source instead that aggregates each table to that column in its own subquery before joining them.
+ktx adds up each source on its own, so neither side repeats the rows of the other. The metric can be grouped by the columns that both sources can reach: declare the `joins:` to the source they share, such as `customers`. If no join connects the sources, the import skips the metric with a warning. If they only share a plain column, such as a date or a `period_id` without a table of its own, write a standalone SQL source instead that aggregates each table to that column in its own subquery before joining them.
 
 A `filter:` on the metric goes on an extra measure for each input, because a measure of two sources can't have a filter itself.
 

@@ -163,21 +163,37 @@ export interface ParsedSemanticModel {
   defaultTimeDimension: string | null;
 }
 
+/** The measure of a semantic model. */
+interface MeasureRef {
+  model: string;
+  measure: string;
+}
+
 /**
- * A derived or ratio metric skipped because its inputs span semantic models. The parser records
- * the inputs by `modelRef`; only the importer knows each model's final source name, so it writes
- * the user-facing warning.
+ * A derived or ratio metric whose inputs span semantic models, or that uses such a metric. Only
+ * the importer knows the source names of the models and whether joins connect them, so it adds
+ * the measure, to the model of the first input.
  */
-interface CrossModelSkip {
+export interface CrossModelMetric {
   name: string;
-  inputs: Array<{ modelRef: string; measure: string }>;
-  filtered: boolean;
+  description?: string;
+  /** With `crossModelInput(i)` for each of the inputs. */
+  expr: string;
+  inputs: MeasureRef[];
+  /** Measures that only this metric uses, such as an input with a filter. */
+  ownMeasures: MeasureRef[];
+}
+
+/** The placeholder of an input in the `expr` of a `CrossModelMetric`. */
+export function crossModelInput(index: number): string {
+  return `ktx_input_${index}`;
 }
 
 export interface MetricFlowParseResult {
   semanticModels: ParsedSemanticModel[];
   relationships: ParsedMetricflowRelationship[];
-  crossModelSkips: CrossModelSkip[];
+  /** A metric comes after the ones that it uses. */
+  crossModelMetrics: CrossModelMetric[];
   warnings: string[];
 }
 
@@ -282,9 +298,9 @@ class MetricflowDeepParser {
     const scopes = this.buildFilterScopes(allMetrics, allRelationshipModels, allSemanticModels);
     const metrics = this.dropUnsupportedMetrics(allMetrics, skippedMeasures, scopes, warnings);
 
-    // Absorb simple metrics as labels on existing measures; record cross-model metrics as skips
-    const crossModelSkips: CrossModelSkip[] = [];
-    this.resolveMetrics(metrics, measureToModel, allSemanticModels, scopes, crossModelSkips, warnings);
+    // Absorb simple metrics as labels on existing measures; leave cross-model metrics to the importer
+    const crossModelMetrics: CrossModelMetric[] = [];
+    this.resolveMetrics(metrics, measureToModel, allSemanticModels, scopes, crossModelMetrics, warnings);
     const relationships = this.deduplicateRelationships(this.extractRelationships(allRelationshipModels));
 
     this.logger.log(
@@ -294,7 +310,7 @@ class MetricflowDeepParser {
     return {
       semanticModels: allSemanticModels,
       relationships,
-      crossModelSkips,
+      crossModelMetrics,
       warnings,
     };
   }
@@ -695,8 +711,13 @@ class MetricflowDeepParser {
       const offsets = inputs.map((ref) => this.readOffset(ref, scopes.get(ref.name)));
       const unsupportedOffset = offsets.find((offset) => typeof offset === 'string');
       const secondOffset = inputs.find((ref, i) => offsets[i] && this.usesOffset(metricsByName.get(ref.name), metricsByName));
+      // With inputs of several models, the filter is translated for each of them.
+      const scope = scopes.get(metric.name);
+      const filterScopes = scope?.model || inputs.length === 0 ? [scope] : inputs.map((ref) => scopes.get(ref.name));
       const untranslated =
-        this.findUntranslatedTemplate(this.translateMeasureMetricFilter(metric, scopes.get(metric.name))) ??
+        filterScopes
+          .map((filterScope) => this.findUntranslatedTemplate(this.translateMeasureMetricFilter(metric, filterScope)))
+          .find(Boolean) ??
         inputs
           .map((ref) => this.findUntranslatedTemplate(this.translateFilters(scopes.get(ref.name), ref.filter)))
           .find(Boolean);
@@ -917,7 +938,7 @@ class MetricflowDeepParser {
     measureToModel: Map<string, string>,
     models: ParsedSemanticModel[],
     scopes: Map<string, FilterScope>,
-    crossModelSkips: CrossModelSkip[],
+    crossModelMetrics: CrossModelMetric[],
     warnings: string[],
   ): void {
     const renamedMeasures = this.renameShadowedMeasures(metrics, measureToModel, models);
@@ -1003,8 +1024,8 @@ class MetricflowDeepParser {
     }
 
     // An input is a listed metric, or — with dbt `create_metric: true` — a bare measure that no
-    // `metrics:` entry lists. A listed metric that did not resolve (e.g. a skipped cross-model one)
-    // is unsupported, not a fallback to a measure that happens to share its name.
+    // `metrics:` entry lists. A listed metric that did not resolve is unsupported, not a fallback to
+    // a measure that happens to share its name.
     const listedMetricNames = new Set(metrics.map((m) => m.name));
     const resolveInput = (name: string): { model: string; measure: string } | undefined => {
       const metricModel = metricToModel.get(name);
@@ -1038,13 +1059,13 @@ class MetricflowDeepParser {
         }
         handled.add(metric.name);
         progressed = true;
-        this.resolveDerivedMetric(metric, resolveInput, metricToModel, scopes, models, crossModelSkips, warnings);
+        this.resolveDerivedMetric(metric, resolveInput, metricToModel, scopes, models, crossModelMetrics, warnings);
       }
     }
     // Anything left is part of a dependency cycle; resolve it anyway, and it will skip.
     for (const metric of derivedMetrics) {
       if (!handled.has(metric.name)) {
-        this.resolveDerivedMetric(metric, resolveInput, metricToModel, scopes, models, crossModelSkips, warnings);
+        this.resolveDerivedMetric(metric, resolveInput, metricToModel, scopes, models, crossModelMetrics, warnings);
       }
     }
   }
@@ -1055,7 +1076,7 @@ class MetricflowDeepParser {
     metricToModel: Map<string, string>,
     scopes: Map<string, FilterScope>,
     models: ParsedSemanticModel[],
-    crossModelSkips: CrossModelSkip[],
+    crossModelMetrics: CrossModelMetric[],
     warnings: string[],
   ): void {
     const referencedMetrics = this.getReferencedMetrics(metric);
@@ -1076,17 +1097,28 @@ class MetricflowDeepParser {
     }
 
     const ownerModels = new Set(inputs.map(({ model }) => model));
-    if (ownerModels.size > 1) {
-      // Inputs span multiple semantic models. ktx SL has no cross-source measure, so skip it and
-      // record the inputs by modelRef; the importer names the real sources in the warning.
-      crossModelSkips.push({
-        name: metric.name,
-        inputs: inputs.map(({ model: ownerName, measure }) => ({
-          modelRef: models.find((m) => m.name === ownerName)?.modelRef ?? ownerName,
-          measure,
-        })),
-        filtered: Boolean(metric.filter) || referencedMetrics.some((ref) => ref.filter),
-      });
+    const crossModelInputs = referencedMetrics.filter((ref) => crossModelMetrics.some(({ name }) => name === ref.name));
+    if (ownerModels.size > 1 || crossModelInputs.length > 0) {
+      const filtered = crossModelInputs.find((ref) => metric.filter || ref.filter);
+      if (filtered) {
+        warnings.push(
+          `Metric '${metric.name}': a filter on '${filtered.name}', whose inputs span semantic models, is not supported, skipped`,
+        );
+        return;
+      }
+      // Each source has its own time column, so no query can show their days next to each other.
+      const timed = inputs.find(
+        ({ ref, model, measure }) =>
+          ref.offset_window || models.some((owner) => owner.name === model && this.hasWindow(owner, measure)),
+      );
+      if (timed) {
+        warnings.push(
+          `Metric '${metric.name}': '${timed.ref.name}' with a time window or offset next to an input of another semantic model is not supported, skipped`,
+        );
+        return;
+      }
+      crossModelMetrics.push(this.resolveCrossModelMetric(metric, inputs, scopes, models));
+      metricToModel.set(metric.name, inputs[0].model);
       return;
     }
 
@@ -1102,21 +1134,10 @@ class MetricflowDeepParser {
       this.resolveInputMeasure(metric, ref, measure, model, scopes, filterInputs ? filter : undefined),
     );
 
-    let expr: string;
-    if (metric.type === 'ratio' && !metric.type_params.expr) {
-      // For ratio metrics without an explicit expr, generate "numerator / denominator"
-      const [numName, denName] = dependsOn;
-      expr = numName && denName ? `${numName} / NULLIF(${denName}, 0)` : dependsOn.join(' / ');
-    } else {
-      // Replace metric names and aliases with measure names.
-      const measureNames = new Map(referencedMetrics.map((ref, i) => [ref.alias ?? ref.name, dependsOn[i]]));
-      expr = this.replaceNames(metric.type_params.expr ?? '', measureNames);
-    }
-
     this.putMeasure(model, {
       type: 'derived' as const,
       name: metric.name,
-      expr,
+      expr: this.buildFormula(metric, dependsOn),
       dependsOn,
       label: metric.label ?? this.toTitleCase(metric.name),
       description: metric.description?.trim() || undefined,
@@ -1125,6 +1146,49 @@ class MetricflowDeepParser {
 
     // Register this derived metric so a derived-of-derived input can find it.
     metricToModel.set(metric.name, ownerModelName);
+  }
+
+  /** The filter of such a metric goes to its inputs, because ktx can't filter a measure of two sources. */
+  private resolveCrossModelMetric(
+    metric: MetricFlowMetric,
+    inputs: Array<{ ref: MetricFlowMetricInput & { role: string }; model: string; measure: string }>,
+    scopes: Map<string, FilterScope>,
+    models: ParsedSemanticModel[],
+  ): CrossModelMetric {
+    const existing = new Set(models.flatMap((model) => model.measures));
+    const refs = inputs.flatMap(({ ref, model: modelName, measure }) => {
+      const model = models.find((m) => m.name === modelName);
+      if (!model) {
+        return [];
+      }
+      const filter = this.translateFilters(scopes.get(ref.name), metric.filter);
+      const input = this.resolveInputMeasure(metric, ref, measure, model, scopes, filter);
+      return [{ model: model.name, measure: input }];
+    });
+    return {
+      name: metric.name,
+      description: metric.description?.trim() || undefined,
+      expr: this.buildFormula(
+        metric,
+        refs.map((_, i) => crossModelInput(i)),
+      ),
+      inputs: refs,
+      ownMeasures: models.flatMap((model) =>
+        model.measures
+          .filter((measure) => !existing.has(measure))
+          .map((measure) => ({ model: model.name, measure: measure.name })),
+      ),
+    };
+  }
+
+  /** The formula of a derived or ratio metric, with `names` for its inputs. */
+  private buildFormula(metric: MetricFlowMetric, names: string[]): string {
+    if (metric.type === 'ratio' && !metric.type_params.expr) {
+      const [numerator, denominator] = names;
+      return numerator && denominator ? `${numerator} / NULLIF(${denominator}, 0)` : names.join(' / ');
+    }
+    const inputs = this.getReferencedMetrics(metric).map((ref) => ref.alias ?? ref.name);
+    return this.replaceNames(metric.type_params.expr ?? '', new Map(inputs.map((input, i) => [input, names[i]])));
   }
 
   /**

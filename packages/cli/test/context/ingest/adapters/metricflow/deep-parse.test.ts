@@ -776,7 +776,7 @@ metrics:
       expect(measures).toHaveLength(1);
     });
 
-    it('records a metric whose inputs span models as a cross-model skip naming inputs by modelRef', () => {
+    it('leaves a metric whose inputs span models to the importer, naming inputs by model', () => {
       const result = parseMetricflowFiles([
         {
           content: yaml`
@@ -831,17 +831,19 @@ metrics:
         },
       ]);
 
-      expect(result.crossModelSkips).toEqual([
+      expect(result.crossModelMetrics).toEqual([
         {
           name: 'roas',
+          description: 'Revenue per dollar spent',
+          expr: 'SAFE_DIVIDE(ktx_input_0, ktx_input_1)',
           inputs: [
-            { modelRef: 'orders', measure: 'total_revenue' },
-            { modelRef: 'campaigns', measure: 'total_spend' },
+            { model: 'orders', measure: 'total_revenue' },
+            { model: 'campaigns', measure: 'total_spend' },
           ],
-          filtered: false,
+          ownMeasures: [],
         },
       ]);
-      // The cross-model metric is not materialized as a measure on either source.
+      // Only the importer knows the names of the sources, so it adds the measure.
       expect(result.semanticModels.flatMap((model) => model.measures).some((m) => m.name === 'roas')).toBe(false);
     });
 
@@ -887,7 +889,7 @@ metrics:
       expect(result.warnings).toEqual([]);
     });
 
-    it('skips a metric built on a skipped cross-model metric, naming the unsupported input', () => {
+    it('leaves a metric built on a cross-model metric to the importer, after that one', () => {
       const result = parseMetricflowFiles([
         {
           content: yaml`
@@ -942,10 +944,11 @@ metrics:
         },
       ]);
 
-      // roas spans models and is skipped; roas_scaled then has no importable input.
-      expect(result.warnings).toContain(
-        "Metric 'roas_scaled': it uses 'roas', which is not supported, skipped",
-      );
+      expect(result.warnings).toEqual([]);
+      expect(result.crossModelMetrics).toMatchObject([
+        { name: 'roas' },
+        { name: 'roas_scaled', expr: 'ktx_input_0 * 100', inputs: [{ model: 'orders', measure: 'roas' }] },
+      ]);
       expect(result.semanticModels.flatMap((model) => model.measures).some((m) => m.name === 'roas_scaled')).toBe(
         false,
       );
@@ -984,7 +987,7 @@ metrics:
       expect(result.warnings).toEqual([]);
     });
 
-    it('does not fall back to a measure that shares the name of a skipped cross-model metric', () => {
+    it('does not take a measure that shares the name of a cross-model metric as the input', () => {
       const result = parseMetricflowFiles([
         {
           content: yaml`
@@ -1042,9 +1045,12 @@ metrics:
         },
       ]);
 
-      // 'ok' is a listed cross-model metric that is skipped; it must NOT bind to the measure named
-      // 'ok' on campaigns, or twice would silently compute a wrong number.
-      expect(result.warnings).toContain("Metric 'twice': it uses 'ok', which is not supported, skipped");
+      // 'ok' is a metric on orders; it must NOT bind to the measure named 'ok' on campaigns, or
+      // twice would silently compute a wrong number.
+      expect(result.crossModelMetrics).toMatchObject([
+        { name: 'ok' },
+        { name: 'twice', inputs: [{ model: 'orders', measure: 'ok' }] },
+      ]);
       expect(result.semanticModels.flatMap((model) => model.measures).some((m) => m.name === 'twice')).toBe(false);
     });
 
