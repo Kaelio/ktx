@@ -2,67 +2,91 @@ import { KtxQueryError } from '../../errors.js';
 
 const READ_SQL = /^(select|with)\b/i;
 
+// How a driver's SQL differs from standard SQL in ways that change where a token ends.
+interface SqlSyntax {
+  /** Quote characters inside which `\` escapes the next character. */
+  backslashQuotes: string;
+  /** What starts a comment that runs to the end of the line. */
+  lineComments: readonly string[];
+  /** MySQL reads `--` as a comment only before a space or control character, so `5--1` is 6. */
+  dashCommentNeedsSpace?: boolean;
+}
+
+const STANDARD_SYNTAX: SqlSyntax = { backslashQuotes: '', lineComments: ['--'] };
+
+const DRIVER_SYNTAX: Record<string, SqlSyntax> = {
+  bigquery: { backslashQuotes: `'"\``, lineComments: ['--', '#'] },
+  clickhouse: { backslashQuotes: `'"\``, lineComments: ['--', '# ', '#!'] },
+  mysql: { backslashQuotes: `'"`, lineComments: ['--', '#'], dashCommentNeedsSpace: true },
+  snowflake: { backslashQuotes: `'`, lineComments: ['--', '//'] },
+};
+
+function syntaxFor(driver: string | undefined): SqlSyntax {
+  return DRIVER_SYNTAX[(driver ?? '').toLowerCase()] ?? STANDARD_SYNTAX;
+}
+
+// Returns the index after the comment starting at `index`, or `index` unchanged
+// when no comment starts there.
+function skipComment(sql: string, index: number, syntax: SqlSyntax): number {
+  if (sql.startsWith('/*', index)) {
+    const end = sql.indexOf('*/', index + 2);
+    return end === -1 ? sql.length : end + 2;
+  }
+  const marker = syntax.lineComments.find((candidate) => sql.startsWith(candidate, index));
+  if (!marker) {
+    return index;
+  }
+  // Every character up to and including the space is a space or a control character.
+  if (marker === '--' && syntax.dashCommentNeedsSpace && (sql[index + 2] ?? ' ') > ' ') {
+    return index;
+  }
+  const end = sql.indexOf('\n', index);
+  return end === -1 ? sql.length : end + 1;
+}
+
 // Agents (and the daemon's sqlglot validator, which ignores comments) routinely
-// emit read-only queries prefixed with `-- ...` or `/* ... */`. Strip leading
-// comments so the prefix check sees the real statement; otherwise valid SELECT/WITH
-// SQL is rejected here while the parser-backed validator accepts it.
-function stripLeadingSqlComments(sql: string): string {
+// emit read-only queries prefixed with comments. Strip leading comments so the
+// prefix check sees the real statement; otherwise valid SELECT/WITH SQL is
+// rejected here while the parser-backed validator accepts it.
+function stripLeadingSqlComments(sql: string, syntax: SqlSyntax): string {
   let index = 0;
   while (index < sql.length) {
     while (/\s/.test(sql[index] ?? '')) {
       index += 1;
     }
-    if (sql.startsWith('--', index)) {
-      const end = sql.indexOf('\n', index + 2);
-      index = end === -1 ? sql.length : end + 1;
-      continue;
+    // Left in place so that the keyword check refuses it.
+    if (sql.startsWith('/*', index) && sql.indexOf('*/', index + 2) === -1) {
+      break;
     }
-    if (sql.startsWith('/*', index)) {
-      const end = sql.indexOf('*/', index + 2);
-      if (end === -1) {
-        return sql.slice(index);
-      }
-      index = end + 2;
-      continue;
+    const end = skipComment(sql, index, syntax);
+    if (end === index) {
+      break;
     }
-    break;
+    index = end;
   }
   return sql.slice(index);
 }
 
 // Only for finding the first keyword of `(select ...) union all (select ...)`:
 // the result is unbalanced and must not be executed.
-function stripLeadingParentheses(sql: string): string {
+function stripLeadingParentheses(sql: string, syntax: SqlSyntax): string {
   let rest = sql;
   while (rest.startsWith('(')) {
-    rest = stripLeadingSqlComments(rest.slice(1));
+    rest = stripLeadingSqlComments(rest.slice(1), syntax);
   }
   return rest;
 }
 
-// The quote characters inside which each driver reads `\` as an escape. Other
-// drivers follow standard SQL, where `'C:\'` is a complete string.
-const BACKSLASH_QUOTES: Record<string, string> = {
-  bigquery: `'"\``,
-  clickhouse: `'"\``,
-  mysql: `'"`,
-  snowflake: `'`,
-};
-
-function backslashQuotesFor(driver: string | undefined): string {
-  return BACKSLASH_QUOTES[(driver ?? '').toLowerCase()] ?? '';
-}
-
 // Lexes past one string literal, quoted identifier, or comment starting at
 // `index`, using standard-SQL rules ('' and "" escapes; no dollar quoting) plus
-// backslash escapes inside `backslashQuotes`. Returns the index after the token,
-// or `index` unchanged when no quoted/comment token starts there.
-function skipQuotedOrComment(sql: string, index: number, backslashQuotes: string): number {
+// the driver's `syntax`. Returns the index after the token, or `index` unchanged
+// when no quoted/comment token starts there.
+function skipQuotedOrComment(sql: string, index: number, syntax: SqlSyntax): number {
   const quote = sql[index];
   if (quote === "'" || quote === '"') {
     let i = index + 1;
     while (i < sql.length) {
-      if (sql[i] === '\\' && backslashQuotes.includes(quote)) {
+      if (sql[i] === '\\' && syntax.backslashQuotes.includes(quote)) {
         i += 2;
         continue;
       }
@@ -77,15 +101,7 @@ function skipQuotedOrComment(sql: string, index: number, backslashQuotes: string
     }
     return sql.length;
   }
-  if (sql.startsWith('--', index)) {
-    const end = sql.indexOf('\n', index + 2);
-    return end === -1 ? sql.length : end + 1;
-  }
-  if (sql.startsWith('/*', index)) {
-    const end = sql.indexOf('*/', index + 2);
-    return end === -1 ? sql.length : end + 2;
-  }
-  return index;
+  return skipComment(sql, index, syntax);
 }
 
 // Backstop against statement smuggling (`select 1; drop table x`): reject any
@@ -93,11 +109,11 @@ function skipQuotedOrComment(sql: string, index: number, backslashQuotes: string
 // literals, quoted identifiers, and comments are fine, as are trailing
 // semicolons (optionally followed by whitespace and comments). The canonical
 // gate is the daemon's sqlglot-backed validateReadOnly.
-function assertSingleSqlStatement(sql: string, backslashQuotes: string): void {
+function assertSingleSqlStatement(sql: string, syntax: SqlSyntax): void {
   let index = 0;
   let sawSemicolon = false;
   while (index < sql.length) {
-    const skipped = skipQuotedOrComment(sql, index, backslashQuotes);
+    const skipped = skipQuotedOrComment(sql, index, syntax);
     if (skipped > index) {
       index = skipped;
       continue;
@@ -112,11 +128,12 @@ function assertSingleSqlStatement(sql: string, backslashQuotes: string): void {
 }
 
 export function assertReadOnlySql(sql: string, driver?: string): string {
-  const trimmed = stripLeadingSqlComments(sql).trim();
-  if (!READ_SQL.test(stripLeadingParentheses(trimmed))) {
+  const syntax = syntaxFor(driver);
+  const trimmed = stripLeadingSqlComments(sql, syntax).trim();
+  if (!READ_SQL.test(stripLeadingParentheses(trimmed, syntax))) {
     throw new KtxQueryError('Only read-only SELECT/WITH queries can be executed locally.');
   }
-  assertSingleSqlStatement(trimmed, backslashQuotesFor(driver));
+  assertSingleSqlStatement(trimmed, syntax);
   return trimmed;
 }
 
@@ -144,14 +161,15 @@ function keywordAt(sql: string, index: number, keyword: string): boolean {
   return !isSqlIdentifierPart(sql[index - 1]) && !isSqlIdentifierPart(sql[index + keyword.length]);
 }
 
-function skipWhitespaceAndComments(sql: string, index: number): number {
+function skipWhitespaceAndComments(sql: string, index: number, syntax: SqlSyntax): number {
   let current = index;
   while (current < sql.length) {
     while (/\s/.test(sql[current] ?? '')) {
       current += 1;
     }
-    if (sql.startsWith('--', current) || sql.startsWith('/*', current)) {
-      current = skipQuotedOrComment(sql, current, '');
+    const end = skipComment(sql, current, syntax);
+    if (end > current) {
+      current = end;
       continue;
     }
     return current;
@@ -174,10 +192,10 @@ function skipBracketIdentifier(sql: string, index: number): number {
   return -1;
 }
 
-function skipBacktickIdentifier(sql: string, index: number, backslashQuotes: string): number {
+function skipBacktickIdentifier(sql: string, index: number, syntax: SqlSyntax): number {
   let current = index + 1;
   while (current < sql.length) {
-    if (sql[current] === '\\' && backslashQuotes.includes('`')) {
+    if (sql[current] === '\\' && syntax.backslashQuotes.includes('`')) {
       current += 2;
       continue;
     }
@@ -196,24 +214,24 @@ function skipBacktickIdentifier(sql: string, index: number, backslashQuotes: str
 // skipQuotedOrComment plus backtick identifiers, for rewriting SQL that already
 // passed the gate. A backtick that is never closed is an ordinary character, so
 // the database reports the error for the query as it was written.
-function skipQuotedCommentOrBacktick(sql: string, index: number, backslashQuotes: string): number {
+function skipQuotedCommentOrBacktick(sql: string, index: number, syntax: SqlSyntax): number {
   if (sql[index] === '`') {
-    const end = skipBacktickIdentifier(sql, index, backslashQuotes);
+    const end = skipBacktickIdentifier(sql, index, syntax);
     return end < 0 ? index : end;
   }
-  return skipQuotedOrComment(sql, index, backslashQuotes);
+  return skipQuotedOrComment(sql, index, syntax);
 }
 
-function skipIdentifier(sql: string, index: number, backslashQuotes: string): number {
+function skipIdentifier(sql: string, index: number, syntax: SqlSyntax): number {
   if (sql[index] === '"') {
-    const skipped = skipQuotedOrComment(sql, index, backslashQuotes);
+    const skipped = skipQuotedOrComment(sql, index, syntax);
     return skipped > index ? skipped : -1;
   }
   if (sql[index] === '[') {
     return skipBracketIdentifier(sql, index);
   }
   if (sql[index] === '`') {
-    return skipBacktickIdentifier(sql, index, backslashQuotes);
+    return skipBacktickIdentifier(sql, index, syntax);
   }
   let current = index;
   while (isSqlIdentifierPart(sql[current])) {
@@ -222,7 +240,7 @@ function skipIdentifier(sql: string, index: number, backslashQuotes: string): nu
   return current > index ? current : -1;
 }
 
-function skipBalancedParentheses(sql: string, index: number, backslashQuotes: string): number {
+function skipBalancedParentheses(sql: string, index: number, syntax: SqlSyntax): number {
   if (sql[index] !== '(') {
     return -1;
   }
@@ -230,7 +248,7 @@ function skipBalancedParentheses(sql: string, index: number, backslashQuotes: st
   let current = index;
   let depth = 0;
   while (current < sql.length) {
-    const skipped = skipQuotedCommentOrBacktick(sql, current, backslashQuotes);
+    const skipped = skipQuotedCommentOrBacktick(sql, current, syntax);
     if (skipped > current) {
       current = skipped;
       continue;
@@ -252,45 +270,45 @@ function skipBalancedParentheses(sql: string, index: number, backslashQuotes: st
 
 /** @internal */
 export function hoistLeadingCte(sql: string, driver?: string): { withPrefix: string; body: string } {
-  const backslashQuotes = backslashQuotesFor(driver);
+  const syntax = syntaxFor(driver);
   const trimmed = sql.trim();
   if (!keywordAt(trimmed, 0, 'with')) {
     return { withPrefix: '', body: sql };
   }
 
-  let current = skipWhitespaceAndComments(trimmed, 4);
+  let current = skipWhitespaceAndComments(trimmed, 4, syntax);
   if (keywordAt(trimmed, current, 'recursive')) {
-    current = skipWhitespaceAndComments(trimmed, current + 'recursive'.length);
+    current = skipWhitespaceAndComments(trimmed, current + 'recursive'.length, syntax);
   }
 
   while (current < trimmed.length) {
-    current = skipIdentifier(trimmed, current, backslashQuotes);
+    current = skipIdentifier(trimmed, current, syntax);
     if (current < 0) {
       return { withPrefix: '', body: trimmed };
     }
 
-    current = skipWhitespaceAndComments(trimmed, current);
+    current = skipWhitespaceAndComments(trimmed, current, syntax);
     if (trimmed[current] === '(') {
-      current = skipBalancedParentheses(trimmed, current, backslashQuotes);
+      current = skipBalancedParentheses(trimmed, current, syntax);
       if (current < 0) {
         return { withPrefix: '', body: trimmed };
       }
-      current = skipWhitespaceAndComments(trimmed, current);
+      current = skipWhitespaceAndComments(trimmed, current, syntax);
     }
 
     if (!keywordAt(trimmed, current, 'as')) {
       return { withPrefix: '', body: trimmed };
     }
 
-    current = skipWhitespaceAndComments(trimmed, current + 2);
-    current = skipBalancedParentheses(trimmed, current, backslashQuotes);
+    current = skipWhitespaceAndComments(trimmed, current + 2, syntax);
+    current = skipBalancedParentheses(trimmed, current, syntax);
     if (current < 0) {
       return { withPrefix: '', body: trimmed };
     }
 
-    current = skipWhitespaceAndComments(trimmed, current);
+    current = skipWhitespaceAndComments(trimmed, current, syntax);
     if (trimmed[current] === ',') {
-      current = skipWhitespaceAndComments(trimmed, current + 1);
+      current = skipWhitespaceAndComments(trimmed, current + 1, syntax);
       continue;
     }
 
@@ -315,7 +333,7 @@ export function hoistLeadingCte(sql: string, driver?: string): { withPrefix: str
 // meaningful, so a `;` or `--` within a literal is never mistaken for a
 // terminator (a plain regex cannot make that distinction).
 export function stripTrailingSqlNoise(sql: string, driver?: string): string {
-  const backslashQuotes = backslashQuotesFor(driver);
+  const syntax = syntaxFor(driver);
   let index = 0;
   let meaningfulEnd = 0;
   let sawSemicolon = false;
@@ -328,11 +346,12 @@ export function stripTrailingSqlNoise(sql: string, driver?: string): string {
     meaningfulEnd = end;
   };
   while (index < sql.length) {
-    if (sql.startsWith('--', index) || sql.startsWith('/*', index)) {
-      index = skipQuotedOrComment(sql, index, backslashQuotes);
+    const afterComment = skipComment(sql, index, syntax);
+    if (afterComment > index) {
+      index = afterComment;
       continue;
     }
-    const afterQuoted = skipQuotedCommentOrBacktick(sql, index, backslashQuotes);
+    const afterQuoted = skipQuotedCommentOrBacktick(sql, index, syntax);
     if (afterQuoted > index) {
       keep(afterQuoted);
       index = afterQuoted;
