@@ -384,6 +384,7 @@ metrics:
       numerator: { name: revenue_7d, filter: "{{ Dimension('order__region') }} = 'EU'" }
       denominator: revenue_7d
   - { name: visits, type: simple, type_params: { measure: visit_count } }
+  - { name: total_last_month, type: derived, type_params: { expr: earlier, metrics: [{ name: total, alias: earlier, offset_window: 1 month }] } }
   - { name: revenue_per_visit, type: ratio, type_params: { numerator: revenue_7d, denominator: visits } }
 `;
 
@@ -421,6 +422,7 @@ metrics:
         { name: 'revenue_7d', time_column: 'ORDERED_AT' },
         { name: 'shipped_7d', time_column: 'shipped_at' },
         { name: 'eu_share__numerator', time_column: 'ORDERED_AT' },
+        { name: 'total_last_month__earlier', time_column: 'ORDERED_AT', offset: '1 month' },
       ]);
       expect(measures.map(({ name }) => name)).toEqual(expect.arrayContaining(['eu_share', 'share']));
       expect(warnings).toEqual([expect.stringContaining("Metric 'revenue_per_visit': inputs span multiple semantic models")]);
@@ -436,6 +438,7 @@ metrics:
       expect(warnings).toEqual([
         `Metric 'revenue_7d': its time column 'ordered_at' ${problem}, skipped`,
         `Metric 'eu_share': its time column 'ordered_at' ${problem}, skipped`,
+        `Metric 'total_last_month': its time column 'ordered_at' ${problem}, skipped`,
         `Metric 'share': its time column 'ordered_at' ${problem}, skipped`,
         "Metric 'revenue_per_visit': it uses 'revenue_7d', which is not supported, skipped",
       ]);

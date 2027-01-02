@@ -15,8 +15,8 @@ type SimpleMeasureAggregation =
   | { aggregation: 'sum' | 'sum_boolean' | 'count' | 'count_distinct' | 'avg' | 'min' | 'max' | 'median' }
   | { aggregation: 'percentile' | 'percentile_disc'; percentile: number };
 
-/** The rows that each day of a cumulative metric reads, as the fields of a ktx measure. */
-type MeasureWindow = { time_column: string } & ({ window: string } | { grain_to_date: string });
+/** The other days that a cumulative metric or an earlier input reads, as the fields of a ktx measure. */
+type MeasureWindow = { time_column: string; window?: string; grain_to_date?: string; offset?: string };
 
 type SimpleMeasureDefinition = {
   type: 'simple';
@@ -38,6 +38,8 @@ type MeasureDefinition =
       label?: string;
       description?: string;
       filter?: string;
+      /** Only an `offset`, of a formula without a window. */
+      window?: MeasureWindow;
     };
 
 export interface ParsedMetricflowRelationship {
@@ -207,8 +209,11 @@ const TIME_GRAINS = new Set([
   'year',
 ]);
 
+/** A window or offset that ktx can have too. */
+const TIME_SPAN = /^[1-9]\d{0,3} (day|week|month|quarter|year)s?$/;
+
 /**
- * The units that a window can have when the rows have one date per week or longer. dbt counts a
+ * The units that a window or offset can have when the rows have one date per week or longer. dbt counts a
  * window from that date, and ktx from the last day of the period, so a shorter unit differs.
  */
 const WINDOW_UNITS_BY_GRAIN = new Map([
@@ -595,12 +600,31 @@ class MetricflowDeepParser {
       return 'a running total without a window is not supported';
     }
     const described = window ? `its window of ${window}` : `its grain_to_date '${toDate}'`;
-    const unit = (window ? /^[1-9]\d{0,3} (day|week|month|quarter|year)s?$/ : /^(week|month|quarter|year)$/).exec(
-      window ?? toDate ?? '',
-    )?.[1];
+    const unit = (window ? TIME_SPAN : /^(week|month|quarter|year)$/).exec(window ?? toDate ?? '')?.[1];
     if (!unit) {
       return `${described} is not supported`;
     }
+    const column = this.findTimeColumn(scope, unit, described);
+    return typeof column === 'string' ? column : { ...column, ...(window ? { window } : { grain_to_date: unit }) };
+  }
+
+  /** The ktx offset of an input with a time offset, or the reason why there is none. */
+  private readOffset(ref: MetricFlowMetricInput, scope: FilterScope = {}): MeasureWindow | string | undefined {
+    if (!ref.offset_window && !ref.offset_to_grain) {
+      return undefined;
+    }
+    const offset = ref.offset_window?.trim().toLowerCase() ?? '';
+    const unit = TIME_SPAN.exec(offset)?.[1];
+    const described = `the time offset of '${ref.name}'`;
+    if (!unit || ref.offset_to_grain) {
+      return `${described} is not supported`;
+    }
+    const column = this.findTimeColumn(scope, unit, described);
+    return typeof column === 'string' ? column : { ...column, offset };
+  }
+
+  /** The column that windows and offsets of a unit read, or the reason why there is none. */
+  private findTimeColumn(scope: FilterScope, unit: string, described: string): { time_column: string } | string {
     const column = scope.model?.dimensions.find(({ name }) => name === scope.timeDimension)?.column;
     if (!column) {
       return 'its time dimension is not known';
@@ -612,7 +636,7 @@ class MetricflowDeepParser {
     if (WINDOW_UNITS_BY_GRAIN.get(grain)?.includes(unit) === false) {
       return `${described} is not supported with one date per ${grain}`;
     }
-    return { time_column: column, ...(window ? { window } : { grain_to_date: unit }) };
+    return { time_column: column };
   }
 
   /** The filter of a simple or cumulative metric: its own and the one on its measure input. */
@@ -668,7 +692,9 @@ class MetricflowDeepParser {
     };
     for (const metric of metrics) {
       const inputs = this.getReferencedMetrics(metric);
-      const shifted = inputs.find((ref) => ref.offset_window || ref.offset_to_grain);
+      const offsets = inputs.map((ref) => this.readOffset(ref, scopes.get(ref.name)));
+      const unsupportedOffset = offsets.find((offset) => typeof offset === 'string');
+      const secondOffset = inputs.find((ref, i) => offsets[i] && this.usesOffset(metricsByName.get(ref.name), metricsByName));
       const untranslated =
         this.findUntranslatedTemplate(this.translateMeasureMetricFilter(metric, scopes.get(metric.name))) ??
         inputs
@@ -682,8 +708,10 @@ class MetricflowDeepParser {
         reasons.set(metric.name, window);
       } else if (timeFilter) {
         reasons.set(metric.name, `\`${timeFilter}\` in its filter chooses the days to show, which is not supported`);
-      } else if (shifted) {
-        reasons.set(metric.name, `the time offset of '${shifted.name}' is not yet supported`);
+      } else if (unsupportedOffset) {
+        reasons.set(metric.name, unsupportedOffset);
+      } else if (secondOffset) {
+        reasons.set(metric.name, `a second time offset for '${secondOffset.name}' is not supported`);
       } else if (untranslated) {
         reasons.set(metric.name, `\`${untranslated}\` in its filter is not supported`);
       }
@@ -712,32 +740,45 @@ class MetricflowDeepParser {
     return metrics.filter((metric) => !reasons.has(metric.name));
   }
 
+  /** Whether a metric has an input with a time offset, or uses a metric that has one. */
+  private usesOffset(
+    metric: MetricFlowMetric | undefined,
+    metricsByName: Map<string, MetricFlowMetric>,
+    path: MetricFlowMetric[] = [],
+  ): boolean {
+    if (!metric || path.includes(metric)) {
+      return false;
+    }
+    return this.getReferencedMetrics(metric).some(
+      (ref) => ref.offset_window || this.usesOffset(metricsByName.get(ref.name), metricsByName, [...path, metric]),
+    );
+  }
+
   /**
-   * A reference to the time of a cumulative metric in a filter of a metric that is or uses one.
-   * dbt shows only the days that pass such a filter, with their whole window. In a ktx measure it
-   * would leave rows out of the window instead.
+   * A reference to the time of a window or offset in a filter of a metric that is or uses one.
+   * dbt shows only the days that pass such a filter, with their whole window or earlier period. In
+   * a ktx measure it would leave out rows of those instead.
    */
   private findFilteredWindowTime(
     metric: MetricFlowMetric,
     metricsByName: Map<string, MetricFlowMetric>,
     scopes: Map<string, FilterScope>,
   ): string | undefined {
+    const times = (name: string) => ['metric_time', scopes.get(name)?.timeDimension ?? ''];
+    const inputTimes = (ref: MetricFlowMetricInput, path: MetricFlowMetric[] = []): string[] =>
+      ref.offset_window ? times(ref.name) : windowTimes(metricsByName.get(ref.name), path);
     const windowTimes = (used: MetricFlowMetric | undefined, path: MetricFlowMetric[] = []): string[] => {
       if (!used || path.includes(used)) {
         return [];
       }
-      if (used.type === 'cumulative') {
-        return ['metric_time', scopes.get(used.name)?.timeDimension ?? ''];
-      }
-      return this.getReferencedMetrics(used).flatMap(({ name }) => windowTimes(metricsByName.get(name), [...path, used]));
+      return used.type === 'cumulative'
+        ? times(used.name)
+        : this.getReferencedMetrics(used).flatMap((ref) => inputTimes(ref, [...path, used]));
     };
     const measure = metric.type_params.measure;
     const filtered = [
       { times: windowTimes(metric), filters: [metric.filter, typeof measure === 'object' ? measure.filter : undefined] },
-      ...this.getReferencedMetrics(metric).map(({ name, filter }) => ({
-        times: windowTimes(metricsByName.get(name)),
-        filters: [filter],
-      })),
+      ...this.getReferencedMetrics(metric).map((ref) => ({ times: inputTimes(ref), filters: [ref.filter] })),
     ];
     for (const { times, filters } of filtered) {
       for (const clause of filters.flatMap((filter) => this.normalizeFilter(filter))) {
@@ -753,8 +794,8 @@ class MetricflowDeepParser {
   }
 
   /**
-   * The measure that provides an input. An input with a filter needs a measure of its own:
-   * the metric that it filters keeps its value everywhere else.
+   * The measure that provides an input. An input with a filter or time offset needs a measure of
+   * its own: the metric that it changes keeps its value everywhere else.
    */
   private resolveInputMeasure(
     metric: MetricFlowMetric,
@@ -766,49 +807,61 @@ class MetricflowDeepParser {
   ): string {
     const inputFilter = this.translateFilters(scopes.get(ref.name), ref.filter);
     const filter = this.combineClauses([inputFilter, metricFilter].filter((clause) => clause !== undefined));
-    if (!filter) {
+    const offset = this.readOffset(ref, scopes.get(ref.name));
+    if (!filter && typeof offset !== 'object') {
       return measureName;
     }
     // MetricFlow reserves double underscores, so no metric or measure can have this name.
     const name = `${metric.name}__${ref.role}`;
-    this.addFilteredMeasure(model, measureName, name, filter, `${ref.name} as filtered in ${metric.name}`);
+    const earlier = typeof offset === 'object' ? offset : undefined;
+    const details = [earlier && `${earlier.offset} earlier`, filter && `as filtered in ${metric.name}`].filter(Boolean);
+    this.addChangedMeasure(model, measureName, name, `${ref.name} ${details.join(', ')}`, filter, earlier);
     return name;
   }
 
-  /** Add a measure that is another one with a filter. */
-  private addFilteredMeasure(
+  /** Add a measure that is another one with a filter, an offset or both. */
+  private addChangedMeasure(
     model: ParsedSemanticModel,
     measureName: string,
     name: string,
-    filter: string,
     description: string,
+    filter: string | undefined,
+    offset: MeasureWindow | undefined,
   ): void {
     const measure = model.measures.find((m) => m.name === measureName);
     const details = { name, label: this.toTitleCase(name), description };
     if (!measure || !this.hasWindow(model, measureName)) {
-      model.measures.push({ type: 'derived', ...details, expr: measureName, dependsOn: [measureName], filter });
+      model.measures.push({
+        type: 'derived',
+        ...details,
+        expr: measureName,
+        dependsOn: [measureName],
+        ...(filter ? { filter } : {}),
+        ...(offset ? { window: offset } : {}),
+      });
       return;
     }
     // ktx can't filter the value of a window, only the rows that it reads.
-    if (measure.type === 'simple') {
-      const clauses = measure.filter ? [measure.filter, filter] : [filter];
-      model.measures.push({ ...measure, ...details, filter: this.combineClauses(clauses) });
+    if (measure.type === 'simple' || measure.window) {
+      const clauses = [measure.filter, filter].filter((clause) => clause !== undefined);
+      const combined = this.combineClauses(clauses);
+      const window = measure.window && { ...measure.window, ...(offset ? { offset: offset.offset } : {}) };
+      model.measures.push({ ...measure, ...details, ...(combined ? { filter: combined } : {}), window });
       return;
     }
     const inputs = new Map((measure.dependsOn ?? []).map((input) => [input, `${name}__${input}`]));
-    for (const [input, filteredInput] of inputs) {
-      this.addFilteredMeasure(model, input, filteredInput, filter, description);
+    for (const [input, changedInput] of inputs) {
+      this.addChangedMeasure(model, input, changedInput, description, filter, offset);
     }
     const expr = this.replaceNames(measure.expr, inputs);
     model.measures.push({ ...measure, ...details, expr, dependsOn: [...inputs.values()] });
   }
 
-  /** Whether a measure is a cumulative metric or uses one. */
+  /** Whether a measure has a window or offset, or uses one that has. */
   private hasWindow(model: ParsedSemanticModel, measureName: string): boolean {
     const measure = model.measures.find((m) => m.name === measureName);
-    return measure?.type === 'derived'
-      ? (measure.dependsOn ?? []).some((input) => this.hasWindow(model, input))
-      : Boolean(measure?.window);
+    const inputs = measure?.type === 'derived' ? (measure.dependsOn ?? []) : [];
+    return Boolean(measure?.window) || inputs.some((input) => this.hasWindow(model, input));
   }
 
   /** Replace names in a formula all at once: a new name can be the name of another input. */
@@ -1037,7 +1090,7 @@ class MetricflowDeepParser {
     }
 
     const filter = this.translateFilters(scopes.get(metric.name), metric.filter);
-    const filterInputs = inputs.some(({ measure }) => this.hasWindow(model, measure));
+    const filterInputs = inputs.some(({ ref, measure }) => ref.offset_window || this.hasWindow(model, measure));
     const dependsOn = inputs.map(({ ref, measure }) =>
       this.resolveInputMeasure(metric, ref, measure, model, scopes, filterInputs ? filter : undefined),
     );

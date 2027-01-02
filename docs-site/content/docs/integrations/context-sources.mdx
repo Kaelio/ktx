@@ -105,7 +105,7 @@ Ingests MetricFlow semantic models and metric definitions. Useful when your team
 - Semantic model definitions (entities, dimensions, measures)
 - Cross-model metric definitions
 - Entity relationships between models, inferred from matching foreign and primary entities
-- Cumulative metrics, and the ratio and derived metrics that use them
+- Cumulative metrics and time offsets, and the ratio and derived metrics that use them
 
 ### Cumulative metrics
 
@@ -128,6 +128,27 @@ different number:
 - The time dimension is an SQL expression instead of a column
 - The time column is missing in the scanned table or isn't a date or timestamp there, such as a date stored as text
 - A filter uses the metric's own time dimension
+
+### Time offsets
+
+An input of a derived metric with an `offset_window`, such as `1 month`, becomes a
+measure with an
+[`offset`](/docs/guides/writing-context#comparing-with-an-earlier-period). By day
+and by month, **ktx** gives the same numbers as dbt, with these differences:
+
+- A cumulative metric by month or longer is compared as of the last day with data,
+  and the end of a month with the end of the earlier one
+- By quarter or year with an offset in months, **ktx** counts every day of the
+  earlier rows, while dbt can leave out the last day of a month
+- By week, an offset in months, quarters or years is an error, and by month or longer
+  one in days or weeks
+- A group with rows only in the earlier period has a growth of -100%, which dbt
+  leaves empty
+
+`offset_to_grain`, offsets in hours, and a second offset on a metric that already
+has one are skipped with a warning. So are metrics with an offset for the same
+reasons as cumulative metrics: a filter on their own time dimension, a unit shorter
+than the time dimension, or a time column that **ktx** can't use.
 
 ### Connection config
 

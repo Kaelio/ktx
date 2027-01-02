@@ -241,6 +241,27 @@ models:
     ]);
   });
 
+  it('reads the time offset of an input metric', () => {
+    const result = parse(`
+models:
+  - name: orders
+    semantic_model: true
+    agg_time_dimension: ordered_at
+    columns:
+      - { name: ordered_at, granularity: day, dimension: time }
+    metrics:
+      - { name: revenue, type: simple, agg: sum, expr: amount }
+      - { name: change, type: derived, expr: revenue - earlier, input_metrics: [{ name: revenue }, { name: revenue, alias: earlier, offset_window: 1 year }] }
+`);
+
+    expect(result.warnings).toEqual([]);
+    expect(result.semanticModels[0].measures).toMatchObject([
+      { name: 'revenue' },
+      { name: 'change__earlier', expr: 'revenue', window: { time_column: 'ordered_at', offset: '1 year' } },
+      { name: 'change', expr: 'revenue - change__earlier' },
+    ]);
+  });
+
   it('skips a metric that must not be added up over time, and metrics that use it', () => {
     const result = parse(`
 models:

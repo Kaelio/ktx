@@ -173,6 +173,7 @@ function buildMetricflowMeasures(model: ParsedSemanticModel): SemanticLayerSourc
       expr: measure.expr,
       ...(measure.description ? { description: measure.description } : {}),
       ...(measure.filter ? { filter: measure.filter } : {}),
+      ...measure.window,
     };
   });
 }
@@ -191,7 +192,7 @@ export function useScannedTimeColumns(
     scanned.find((column) => column.name.toLowerCase() === name.toLowerCase());
   const measuresByName = new Map(model.measures.map((measure) => [measure.name, measure]));
   const findProblem = (measure: ParsedSemanticModel['measures'][number] | undefined): string | undefined => {
-    if (measure?.type === 'derived') {
+    if (measure?.type === 'derived' && !measure.window) {
       return (measure.dependsOn ?? []).map((input) => findProblem(measuresByName.get(input))).find(Boolean);
     }
     if (!measure?.window) {
@@ -211,7 +212,7 @@ export function useScannedTimeColumns(
     const problem = findProblem(measure);
     if (problem) {
       skipped.set(measure.name, problem);
-    } else if (measure.type === 'simple' && measure.window) {
+    } else if (measure.window) {
       const column = findColumn(measure.window.time_column)?.name ?? measure.window.time_column;
       measures.push({ ...measure, window: { ...measure.window, time_column: column } });
     } else {
