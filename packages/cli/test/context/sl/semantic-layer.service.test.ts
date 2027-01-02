@@ -147,6 +147,7 @@ describe('composeOverlay', () => {
   it('keeps the window of a measure, also for the query engine', () => {
     const measures = [
       { name: 'labs_7d', expr: 'count(*)', window: '7 days', time_column: 'created_at' },
+      { name: 'labs_7d_last_year', expr: 'labs_7d', offset: '1 year', time_column: 'created_at' },
       { name: 'labs_mtd', expr: 'count(*)', grain_to_date: 'month' },
     ];
     const composed = composeOverlay(baseTable, { name: 'fct_labs', measures });
@@ -158,7 +159,8 @@ describe('composeOverlay', () => {
     [{ window: '7' }, /must be like '7 days'/],
     [{ window: '12 hours' }, /must be like '7 days'/],
     [{ window: '7 days', grain_to_date: 'month' }, /mutually exclusive/],
-    [{ time_column: 'created_at' }, /needs a 'window' or 'grain_to_date'/],
+    [{ offset: '1' }, /must be like '7 days'/],
+    [{ time_column: 'created_at' }, /needs a 'window', 'grain_to_date' or 'offset'/],
   ])('rejects the window fields %j', (fields, message) => {
     const overlay = { name: 'fct_labs', measures: [{ name: 'labs', expr: 'count(*)', ...fields }] };
     expect(() => composeOverlay(baseTable, overlay)).toThrow(message);

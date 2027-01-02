@@ -1,7 +1,7 @@
-"""Rolling windows and period-to-date totals: their units, dates and time filters.
+"""Rolling windows, period-to-date totals and offsets: their dates and time filters.
 
-Each day that a query shows reads the rows of its own window, so the SQL needs a list
-of days, and the filters on the time column apply to that list instead of to the rows.
+Each day that a query shows reads the rows of other days, so the SQL needs a list of
+days, and the filters on the time column apply to that list instead of to the rows.
 """
 
 from __future__ import annotations
@@ -12,11 +12,12 @@ from collections.abc import Sequence
 
 from sqlglot import exp
 
-from semantic_layer.models import MeasureWindow
+from semantic_layer.models import MeasureWindow, Offset
 from semantic_layer.parser import parse_predicate
 
-# The longest that a unit can be.
+# The longest and the shortest that a unit can be.
 _MAX_DAYS = {"day": 1, "week": 7, "month": 31, "quarter": 92, "year": 366}
+_MIN_DAYS = {"day": 1, "week": 7, "month": 28, "quarter": 89, "year": 365}
 _MONTHS = {"month": 1, "quarter": 3, "year": 12}
 
 # How far after the end of a time filter to look for rows. If there are some, the
@@ -45,37 +46,62 @@ def add_days(date: str, days: str | int, dialect: str) -> str:
     return f"DATEADD(DAY, {days}, {date})"
 
 
-def _months_before(date: str, months: int, dialect: str) -> str:
-    """The same day `months` earlier, or the last day of a month that is too short."""
+def _add_months(date: str, months: int, dialect: str) -> str:
+    """The same day of another month, or the last day of a month that is too short."""
     if dialect in ("postgres", "duckdb"):
-        return f"({date} - INTERVAL '{months}' MONTH)"
+        sign = "-" if months < 0 else "+"
+        return f"({date} {sign} INTERVAL '{abs(months)}' MONTH)"
     if dialect == "bigquery":
         # A timestamp can't be moved by months, so count the days.
         day = f"CAST({date} AS DATE)"
-        earlier = f"DATE_SUB({day}, INTERVAL ({months}) MONTH)"
-        return add_days(date, f"-DATE_DIFF({day}, {earlier}, DAY)", dialect)
+        moved = f"DATE_ADD({day}, INTERVAL ({months}) MONTH)"
+        return add_days(date, f"DATE_DIFF({moved}, {day}, DAY)", dialect)
     if dialect == "mysql":
-        return f"DATE_SUB({date}, INTERVAL {months} MONTH)"
+        return f"DATE_ADD({date}, INTERVAL {months} MONTH)"
     if dialect == "sqlite":
         # SQLite turns February 31 into March 3.
-        last_day = f"'start of month', '-{months - 1} months', '-1 day'"
-        return f"MIN(DATE({date}, '-{months} months'), DATE({date}, {last_day}))"
+        last_day = f"'start of month', '{months + 1:+d} months', '-1 day'"
+        return f"MIN(DATE({date}, '{months:+d} months'), DATE({date}, {last_day}))"
     if dialect == "clickhouse":
-        return f"addMonths({date}, -{months})"
+        return f"addMonths({date}, {months})"
     if dialect == "athena":
-        return f"DATE_ADD('month', -{months}, {date})"
-    return f"DATEADD(MONTH, -{months}, {date})"
+        return f"DATE_ADD('month', {months}, {date})"
+    return f"DATEADD(MONTH, {months}, {date})"
 
 
 def months_start(window: MeasureWindow, day: str, dialect: str) -> str:
     """The first day of a window of months, quarters or years that ends on `day`."""
-    months = window.count * _MONTHS[window.unit]
-    return add_days(_months_before(day, months, dialect), 1, dialect)
+    months = window.count * _MONTHS[window.unit or ""]
+    return add_days(_add_months(day, -months, dialect), 1, dialect)
 
 
 def max_days(window: MeasureWindow) -> int:
     """The most days that a window can have."""
-    return window.count * _MAX_DAYS[window.unit]
+    return window.count * _MAX_DAYS[window.unit or "day"]
+
+
+def later_day(day: str, offset: Offset, dialect: str) -> str:
+    """The day that the rows of `day` are shown for."""
+    if offset.unit in _MONTHS:
+        return _add_months(day, offset.count * _MONTHS[offset.unit], dialect)
+    return add_days(day, offset.count * _MAX_DAYS[offset.unit], dialect)
+
+
+def earlier_day(day: str, offset: Offset, dialect: str, month_ends: bool) -> str:
+    """The day that is compared with `day`.
+
+    With `month_ends`, the last day of a month is compared with the last day of the
+    earlier one: February 28 with January 31, and not with January 28.
+    """
+    if offset.unit not in _MONTHS:
+        return add_days(day, -offset.count * _MAX_DAYS[offset.unit], dialect)
+    months = offset.count * _MONTHS[offset.unit]
+    same_date = _add_months(day, -months, dialect)
+    if not month_ends:
+        return same_date
+    next_day = _add_months(add_days(day, 1, dialect), -months, dialect)
+    month_end = add_days(next_day, -1, dialect)
+    return f"CASE WHEN {month_end} > {same_date} THEN {month_end} ELSE {same_date} END"
 
 
 def column_ref(expr: str, dialect: str) -> tuple[str, str] | None:
@@ -96,7 +122,13 @@ def is_column(node: exp.Expression, source: str, name: str) -> bool:
 class TimeFilters:
     """The filters of a query that read the time column of a window."""
 
-    def __init__(self, filters: Sequence[str], time_column: str, dialect: str):
+    def __init__(
+        self,
+        filters: Sequence[str],
+        time_column: str,
+        dialect: str,
+        kind: str = "a window",
+    ):
         self.dialect = dialect
         self._time = column_ref(time_column, dialect)
         self.days: list[str] = []
@@ -108,7 +140,7 @@ class TimeFilters:
                 self.rows.append(f)
             elif False in on_time or tree.find(exp.Query):
                 raise ValueError(
-                    f"Filter '{f}' can't be used with a measure that has a window on "
+                    f"Filter '{f}' can't be used with a measure that has {kind} on "
                     f"'{time_column}': it chooses the days to show, so it can't also "
                     f"read other columns."
                 )
@@ -145,7 +177,11 @@ class TimeFilters:
 
     def near_rows(self, window: MeasureWindow) -> list[str]:
         """Conditions that only rule out rows of no window, for a partitioned table."""
-        return self._conditions(before=max_days(window) + 1, after=1)
+        before, after = max_days(window) + 1, 1
+        if offset := window.offset:
+            before += offset.count * _MAX_DAYS[offset.unit]
+            after -= offset.count * _MIN_DAYS[offset.unit]
+        return self._conditions(before, after)
 
     def _conditions(self, before: int, after: int) -> list[str]:
         return [

@@ -96,9 +96,10 @@ def window_time_column(source: SourceDefinition, mdef: MeasureDefinition) -> str
         candidates = main or times
         column = candidates[0] if len(candidates) == 1 else None
     if column not in times:
+        kind = "a window" if mdef.window or mdef.grain_to_date else "an offset"
         listed = ", ".join(times) or "(none)"
         raise ValueError(
-            f"Measure '{mdef.name}' on source '{source.name}' has a window, so "
+            f"Measure '{mdef.name}' on source '{source.name}' has {kind}, so "
             f"'time_column' must name one of its time columns: {listed}."
             if column is None
             else f"Measure '{mdef.name}' on source '{source.name}' has the time_column "
@@ -119,6 +120,9 @@ class QueryPlanner:
         self.graph = graph
         self.dialect = dialect
         self.parser = ExpressionParser(dialect=dialect)
+        self.sources = {
+            name: self._shift_windows(source) for name, source in sources.items()
+        }
 
     def plan(self, query: SemanticQuery) -> ResolvedPlan:
         # 0. Validate column visibility
@@ -332,10 +336,15 @@ class QueryPlanner:
         for group in groups:
             if group.window is None:
                 continue
-            TimeFilters(where_filters, group.window.time_column, self.dialect)
+            filters = TimeFilters(
+                where_filters,
+                group.window.time_column,
+                self.dialect,
+                group.window.kind,
+            )
             on_time = self._time_dimensions(group.window, dimensions)
             self._reject_related_columns(
-                group.window.time_column,
+                group.window,
                 [d.field for d in dimensions if d not in on_time],
                 where_filters,
             )
@@ -345,18 +354,52 @@ class QueryPlanner:
                     names = ", ".join(m.name for m in group.measures)
                     raise ValueError(
                         f"{names} can't be split by {d.field}"
-                        f"{f' by {grain}' if grain else ''}, because a window ends on a "
-                        f"whole day. Give {d.field} a granularity of day or longer."
+                        f"{f' by {grain}' if grain else ''}, because {group.window.kind} "
+                        f"{'ends on a' if group.window.unit else 'moves a'} whole day. "
+                        f"Give {d.field} a granularity of day or longer."
+                    )
+            if group.window.offset:
+                self._check_offset(group, [d.granularity or "" for d in on_time])
+                if not (on_time or group.window.unit or filters.days):
+                    names = ", ".join(m.name for m in group.measures)
+                    raise ValueError(
+                        f"{names} needs a period to compare with the one "
+                        f"{group.window.offset.label} earlier. Add "
+                        f"{group.window.time_column} as a dimension with a granularity "
+                        f"such as 'month', or a filter on it."
                     )
 
+    @staticmethod
+    def _check_offset(group: MeasureGroup, grains: list[str]) -> None:
+        """Reject an offset that moves a period to parts of two others."""
+        offset = group.window and group.window.offset
+        if not offset or "day" in grains:
+            return
+        in_days = offset.unit in ("day", "week")
+        for grain in grains:
+            if grain.startswith("week"):
+                fits = offset.unit == "week" or (in_days and offset.count % 7 == 0)
+                advice = "weeks, such as '4 weeks' or '52 weeks'"
+            else:
+                fits = not in_days
+                advice = "months, quarters or years"
+            if not fits:
+                names = ", ".join(m.name for m in group.measures)
+                raise ValueError(
+                    f"{names} can't be shown by {grain}, because {offset.label} earlier "
+                    f"isn't a whole {grain}. Use a measure with an offset in {advice}, or "
+                    f"a granularity of day."
+                )
+
     def _reject_related_columns(
-        self, time_column: str, dimensions: list[str], filters: list[str]
+        self, window: MeasureWindow, dimensions: list[str], filters: list[str]
     ) -> None:
         """Reject what would split or leave out the rows of a window by their own time.
 
         That is the time column inside an expression of a dimension, and any column
         computed from the same one: a filter on `order_day` for a window on `ordered_at`.
         """
+        time_column = window.time_column
         source_name, column = column_ref(time_column, self.dialect) or ("", "")
         actual_name = self.graph.alias_map.get(source_name, source_name)
         computed = {
@@ -385,9 +428,9 @@ class QueryPlanner:
                     if is_dimension:
                         advice += " with a granularity such as 'day' or 'month'"
                     raise ValueError(
-                        f"'{expr}' can't be used with a measure that has a window on "
-                        f"'{time_column}', because it reads the time of each row in the "
-                        f"window instead of the day that is shown. {advice}."
+                        f"'{expr}' can't be used with a measure that has {window.kind} "
+                        f"on '{time_column}', because it reads the time of each row "
+                        f"instead of the day that is shown. {advice}."
                     )
 
     def _time_dimensions(
@@ -408,7 +451,11 @@ class QueryPlanner:
         result: dict[str, str] = {}
         for window in dict.fromkeys(m.window for m in measures if m.window):
             time_column = window.time_column
-            if time_column in result or self._time_dimensions(window, dimensions):
+            on_time = self._time_dimensions(window, dimensions)
+            is_shown = on_time and (
+                not window.offset or any(d.granularity == "day" for d in on_time)
+            )
+            if time_column in result or is_shown:
                 continue
             source, column = column_ref(time_column, self.dialect) or ("", "")
             if not self._is_declared_visible(
@@ -430,23 +477,38 @@ class QueryPlanner:
         dimensions: list[QueryDimension],
         as_of_columns: dict[str, str],
     ) -> list[str]:
-        """Say which day the values of windows are for, unless they are shown by day."""
+        """Say which days the values of windows are for, unless they are shown by day."""
         notes = []
         for window in dict.fromkeys(m.window for m in measures if m.window):
             grains = {d.granularity for d in self._time_dimensions(window, dimensions)}
             if "day" in grains:
                 continue
             names = ", ".join(m.name for m in measures if m.window == window)
-            if grains:
-                day = f"of each {' and '.join(sorted(map(str, grains)))} that has data"
-            elif name := as_of_columns.get(window.time_column):
-                day = f"that has data, which is in {name}"
+            as_of = as_of_columns.get(window.time_column)
+            last_day = f"that has data{f', which is in {as_of}' if as_of else ''}"
+            periods = " and ".join(sorted(map(str, grains)))
+            earlier = window.offset.label if window.offset else ""
+            if window.unit:
+                when = f"{earlier} before" if earlier else "on"
+                day = f"of each {periods} that has data" if periods else last_day
+                value = f"the value {when} the last day {day}"
+            elif periods:
+                ends = f"has data up to the day in {as_of}" if as_of else "can be short"
+                value = (
+                    f"each {periods} has the value from {earlier} before. The last "
+                    f"{periods} {ends}. If it isn't complete, it's still compared with "
+                    f"all of the earlier one"
+                )
             else:
-                day = "that has data"
+                value = f"the rows from {earlier} before, up to the last day {last_day}"
             notes.append(
-                f"{names} ({window.label}): the value on the last day {day}. Filters "
-                f"on {window.time_column} choose the days to show; the window can "
-                f"start before them."
+                f"{names} ({window.label}): {value}. Filters on {window.time_column} "
+                f"choose the days to show"
+                + (
+                    ", not the earlier ones."
+                    if earlier
+                    else "; the window can start before them."
+                )
             )
         return notes
 
@@ -1050,13 +1112,94 @@ class QueryPlanner:
         """A predefined measure and the measures of its source that it uses."""
         source = self.sources[self.graph.alias_map.get(source_name, source_name)]
         mdef = next(md for md in source.measures if md.name == measure_name)
-        others = {md.name for md in source.measures} - {measure_name}
         expr = self._qualify_aggregated_columns(
             mdef.expr, source_name, {c.name for c in source.columns}
         )
         mdef = mdef.model_copy(update={"expr": expr})
-        parsed = self.parser.parse(expr, known_measure_names=others)
-        return mdef, sorted(parsed.depends_on_measures)
+        return mdef, self._measure_deps(mdef, source)
+
+    def _measure_deps(
+        self, mdef: MeasureDefinition, source: SourceDefinition
+    ) -> list[str]:
+        others = {md.name for md in source.measures} - {mdef.name}
+        parsed = self.parser.parse(mdef.expr, known_measure_names=others)
+        return sorted(parsed.depends_on_measures)
+
+    def _shift_windows(self, source: SourceDefinition) -> SourceDefinition:
+        """Give a measure with an offset the windows of the measures it is built from.
+
+        `{expr: revenue_7d, offset: 1 month}` needs the rows of an earlier window, and
+        not an earlier value of this one. For a formula such as `revenue_7d / orders_7d`,
+        each measure in it gets an earlier copy, named `revenue_7d_1_month_earlier`.
+        """
+        if not any(m.offset for m in source.measures):
+            return source
+        by_name = {m.name: m for m in source.measures}
+        taken = {*by_name, *(c.name for c in source.columns)}
+        copies: dict[tuple[str, str, str | None], MeasureDefinition] = {}
+
+        def _reads_window(name: str, seen: tuple[str, ...] = ()) -> bool:
+            mdef = by_name[name]
+            return mdef.reads_other_days or any(
+                _reads_window(dep, (*seen, name))
+                for dep in self._measure_deps(mdef, source)
+                if dep not in seen
+            )
+
+        def _shift(mdef: MeasureDefinition, path: tuple[str, ...]) -> MeasureDefinition:
+            deps = self._measure_deps(mdef, source)
+            tree = parse_predicate(mdef.expr, self.dialect)
+            if (
+                not any(map(_reads_window, deps))
+                or any(by_name[dep].offset or dep in path for dep in deps)
+                or mdef.filter
+                or mdef.segments
+                or mdef.window
+                or mdef.grain_to_date
+                or outermost_aggregates(tree)
+            ):
+                return mdef  # it has its own rows, or is rejected if a query uses it
+            own = {"name": mdef.name, "description": mdef.description}
+            if isinstance(tree.unnest(), exp.Column):
+                [dep] = deps
+                if by_name[dep].reads_other_days:
+                    shifted = {**own, "offset": mdef.offset}
+                    return by_name[dep].model_copy(update=shifted)
+                mdef = mdef.model_copy(update={"expr": by_name[dep].expr})
+                return _shift(mdef, (*path, dep))
+            names = {}
+            for dep in deps:
+                key = (dep, mdef.offset or "", mdef.time_column)
+                if key not in copies:
+                    name = base = to_alias(f"{dep} {mdef.offset} earlier")
+                    number = 1
+                    while name in taken:
+                        number += 1
+                        name = f"{base}_{number}"
+                    taken.add(name)
+                    copy = mdef.model_copy(
+                        update={"name": name, "expr": dep, "description": None}
+                    )
+                    copies[key] = copy  # the name has to be known for the next ones
+                    copies[key] = _shift(copy, path)
+                names[dep] = copies[key].name
+            return mdef.model_copy(
+                update={
+                    "expr": self._rename_measure_refs(mdef.expr, names),
+                    "offset": None,
+                    "time_column": None,
+                }
+            )
+
+        measures = []
+        for mdef in source.measures:
+            if mdef.offset:
+                try:
+                    mdef = _shift(mdef, (mdef.name,))
+                except (ParseError, TokenError):
+                    pass  # only the queries that use it should fail
+            measures.append(mdef)
+        return source.model_copy(update={"measures": [*measures, *copies.values()]})
 
     def _qualify_aggregated_columns(
         self, expr: str, source_name: str, column_names: set[str]
@@ -1292,13 +1435,14 @@ class QueryPlanner:
         depends_on = sorted(dep_names.values())
         expr = self._rename_measure_refs(mdef.expr, dep_names)
         windowed = [name for name in deps if self._reads_window(m.source_name, name)]
-        if windowed and (m.filter or m.window):
-            raise ValueError(
-                f"Measure '{m.original_name}' can't add a "
-                f"{'window' if m.window else 'filter'} to '{windowed[0]}', which has a "
-                f"window of its own. Define it from the aggregate instead."
-            )
         aggregates = outermost_aggregates(parse_predicate(expr, self.dialect))
+        if windowed and (m.filter or m.window):
+            added = "a filter" if m.filter or not m.window else m.window.kind
+            raise ValueError(
+                f"Measure '{m.original_name}' can't add {added} to '{windowed[0]}', "
+                f"which has a window or an offset of its own. Define it from the "
+                f"aggregate instead."
+            )
         if windowed and aggregates:
             expr = self._qualify_predefined_expr(expr, m.source_name, depends_on)
         elif m.filter or m.window or aggregates:
@@ -1318,7 +1462,7 @@ class QueryPlanner:
         needed = [measure_name]
         for name in needed:  # grows while it is read
             mdef, deps = self._measure_and_deps(source_name, name)
-            if mdef.window or mdef.grain_to_date:
+            if mdef.reads_other_days:
                 return True
             needed.extend(d for d in deps if d not in needed)
         return False
@@ -1371,7 +1515,7 @@ class QueryPlanner:
     def _resolve_window(
         self, mdef: MeasureDefinition, source_name: str
     ) -> MeasureWindow | None:
-        if not (mdef.window or mdef.grain_to_date):
+        if not mdef.reads_other_days:
             return None
         source = self.sources[self.graph.alias_map.get(source_name, source_name)]
         column = window_time_column(source, mdef)

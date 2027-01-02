@@ -333,6 +333,11 @@ dimensions of the query. Filters on the time column apply to the days to show.
 **ktx** also turns them into a wider condition on the rows, so a partitioned table
 isn't read in full.
 
+A measure with an `offset` works in the same way. By month or longer, each day of
+the earlier rows moves forward by the offset and is then grouped, so every row
+counts once even if the months differ in length. By day, and for a measure that
+also has a window, each day to show reads the earlier one instead.
+
 ## Where the context comes from
 
 The planner is only as good as the YAML it reads. **ktx** builds and

@@ -351,7 +351,7 @@ def test_rejects_a_second_window_or_filter(extra):
         {"name": "revenue_7d", "expr": "sum(amount)", "window": "7 days"},
         {"name": "other", "expr": "revenue_7d", **extra},
     ]
-    with pytest.raises(ValueError, match="which has a window of its own"):
+    with pytest.raises(ValueError, match="which has a window or an offset of its own"):
         make_engine(_sources(measures=measures)).query({"measures": ["orders.other"]})
 
 
