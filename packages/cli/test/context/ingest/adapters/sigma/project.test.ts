@@ -554,13 +554,13 @@ describe('sources from Sigma in the semantic layer', () => {
       const { sources, loadErrors } = await service.loadAllSources('warehouse-main');
       expect(loadErrors).toEqual([]);
       const named = (name: string) => sources.find((source) => source.name === name);
-      return { warnings: result.warnings, trip: named('bikes_trip'), stations: named('bikes_stations'), named };
+      return { errors: result.errors, warnings: result.warnings, trip: named('bikes_trip'), stations: named('bikes_stations'), named };
     }
 
     it('turns a relationship into a join from the element that has it', async () => {
       await addScan(SCANNED_BIKES);
-      const { warnings, ...sources } = await importElements(trip(toStart), stations);
-      expect(warnings).toEqual([]);
+      const { errors, warnings, ...sources } = await importElements(trip(toStart), stations);
+      expect([...errors, ...warnings]).toEqual([]);
       expect(sources.stations?.joins).toEqual([]);
       expect(sources.trip?.joins).toEqual([
         { to: 'bikes_stations', on: 'bikes_trip.START_STATION_ID = bikes_stations.ID', relationship: 'many_to_one' },
@@ -591,6 +591,38 @@ describe('sources from Sigma in the semantic layer', () => {
           relationship: 'many_to_one',
         },
       ]);
+    });
+
+    it('gives every source and alias of a data model its own name', async () => {
+      await addScan(SCANNED_BIKES);
+      const station = (name: string) => ({ ...stations, id: name, name });
+      const toStation = (name: string, target: string) => ({
+        ...relationship(name, 'STATIONS', [['START_STATION_ID', 'ID']]),
+        targetElementId: target,
+      });
+      const { named, trip: source } = await importElements(
+        trip(toStation('Start', 'STATIONS'), toStation('A B', 'STATIONS')),
+        { ...trip(toStation('B', 'STATIONS'), toStation('C', 'STATIONS')), id: 'TRIP A', name: 'trip a' },
+        stations,
+        station('trip start'),
+      );
+      expect(named('bikes_trip_start')?.table).toBe('FUN.BIKES.STATIONS');
+      expect(source?.joins.map((join) => join.alias)).toEqual(['bikes_trip_start_2', 'bikes_trip_a_b']);
+      expect(named('bikes_trip_a')?.joins.map((join) => join.alias)).toEqual(['bikes_trip_a_b_2', 'bikes_trip_a_c']);
+    });
+
+    it('imports the other tables if one fails', async () => {
+      await addScan(SCANNED_BIKES);
+      const findTable = service.findManifestEntryByTableRef.bind(service);
+      vi.spyOn(service, 'findManifestEntryByTableRef').mockImplementation(async (connectionId, ref) => {
+        if (ref.endsWith('STATIONS')) throw new Error('unreadable scan');
+        return findTable(connectionId, ref);
+      });
+      const { errors, warnings, ...sources } = await importElements(trip(toStart), stations);
+      expect(errors).toEqual(['Failed to import "Bikes" / "STATIONS": unreadable scan']);
+      expect(warnings).toEqual([expect.stringContaining("its target isn't imported")]);
+      expect(sources.trip?.joins).toEqual([]);
+      expect(sources.stations).toBeUndefined();
     });
 
     it('joins a table to itself under another name', async () => {

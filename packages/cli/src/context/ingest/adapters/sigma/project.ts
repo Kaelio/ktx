@@ -227,6 +227,7 @@ function uniqueName(base: string, taken: Set<string>): string {
 function joinsFor(
   source: ImportedElement,
   elements: Map<string, ImportedElement>,
+  takenNames: Set<string>,
 ): { joins: SemanticLayerSource['joins']; warnings: string[] } {
   const warnings: string[] = [];
   const resolved: Array<{ name: string; target: ImportedElement; keys: Array<[ImportedColumn, ImportedColumn]> }> = [];
@@ -270,16 +271,15 @@ function joinsFor(
     resolved.push({ name, target, keys });
   }
 
-  const aliases = new Set<string>();
   const joins = resolved.map(({ name, target, keys }) => {
     for (const [from, to] of keys) {
       source.joinKeys.add(from);
       target.joinKeys.add(to);
     }
     // Two joins to one table, or a table joined to itself, need names to tell them apart.
-    // No other source of the connection can have the same one, so it starts with this source.
+    // All sources of a connection share their aliases, so it starts with the name of this one.
     const needsAlias = target === source || resolved.filter((other) => other.target === target).length > 1;
-    const alias = needsAlias ? uniqueName(`${source.sourceName}_${slugify(name)}`, aliases) : undefined;
+    const alias = needsAlias ? uniqueName(`${source.sourceName}_${slugify(name)}`, takenNames) : undefined;
     const quote = (identifier: string) =>
       /^[a-z_]\w*$/i.test(identifier) ? identifier : (source.quoter?.quote(identifier) ?? identifier);
     const on = keys.map(
@@ -346,7 +346,8 @@ export async function projectSigmaDataModels(
     }
 
     const elements = new Map<string, ImportedElement>();
-    const sourceNames = new Set<string>();
+    // The names of the sources and aliases of this data model.
+    const takenNames = new Set<string>();
     for (const element of (spec.pages ?? []).flatMap((page) => page.elements ?? [])) {
       if (element.hidden) continue;
 
@@ -372,36 +373,40 @@ export async function projectSigmaDataModels(
         continue;
       }
 
-      const scanned = await findScannedTable(svc, connectionId, {
-        name: tableName,
-        db: path.at(-2) ?? null,
-        catalog: path.slice(0, -2).join('.') || null,
-      });
-      const quoter = await svc.manifestQuoterFor(connectionId);
-      const { imported, byId, missing } = importColumns(element.columns ?? [], tableName, scanned, quoter);
-      if (missing.length > 0) {
-        warnings.push(`${label}: left out columns that ${table} doesn't have: ${missing.join(', ')}.`);
+      try {
+        const scanned = await findScannedTable(svc, connectionId, {
+          name: tableName,
+          db: path.at(-2) ?? null,
+          catalog: path.slice(0, -2).join('.') || null,
+        });
+        const quoter = await svc.manifestQuoterFor(connectionId);
+        const { imported, byId, missing } = importColumns(element.columns ?? [], tableName, scanned, quoter);
+        if (missing.length > 0) {
+          warnings.push(`${label}: left out columns that ${table} doesn't have: ${missing.join(', ')}.`);
+        }
+        if (imported.every(({ column }) => column.visibility === 'hidden')) {
+          warnings.push(`Skipping SL source for ${label}: it shows no columns of ${table}.`);
+          continue;
+        }
+        elements.set(element.id, {
+          element,
+          label,
+          connectionId,
+          sourceName: sourceNameFor(stagedFile.name, element, tableName, takenNames),
+          table: scanned?.table ?? table,
+          scanned,
+          quoter,
+          columns: imported,
+          columnsById: byId,
+          joinKeys: new Set(),
+        });
+      } catch (err) {
+        errors.push(`Failed to import ${label}: ${err instanceof Error ? err.message : String(err)}`);
       }
-      if (imported.every(({ column }) => column.visibility === 'hidden')) {
-        warnings.push(`Skipping SL source for ${label}: it shows no columns of ${table}.`);
-        continue;
-      }
-      elements.set(element.id, {
-        element,
-        label,
-        connectionId,
-        sourceName: sourceNameFor(stagedFile.name, element, tableName, sourceNames),
-        table: scanned?.table ?? table,
-        scanned,
-        quoter,
-        columns: imported,
-        columnsById: byId,
-        joinKeys: new Set(),
-      });
     }
 
     // Before any source is built, because a join can need a hidden column of its target.
-    const joins = new Map([...elements.values()].map((element) => [element, joinsFor(element, elements)]));
+    const joins = new Map([...elements.values()].map((element) => [element, joinsFor(element, elements, takenNames)]));
     for (const [element, { joins: elementJoins, warnings: joinWarnings }] of joins) {
       warnings.push(...joinWarnings);
       const source: SemanticLayerSource = {
