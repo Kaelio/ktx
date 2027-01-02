@@ -53,7 +53,7 @@ export async function executeFederatedQuery(
   input: KtxSqlQueryExecutionInput,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<KtxSqlQueryExecutionResult> {
-  const sql = limitSqlForExecution(assertReadOnlySql(input.sql), input.maxRows);
+  const sql = limitSqlForExecution(assertReadOnlySql(input.sql, 'duckdb'), input.maxRows, 'duckdb');
   const attachStatements = buildAttachStatements(members, env);
 
   const instance = await DuckDBInstance.create(':memory:');
