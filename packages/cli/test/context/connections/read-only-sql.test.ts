@@ -319,3 +319,45 @@ describe('backslash escapes', () => {
     }
   });
 });
+
+describe('comment syntax by driver', () => {
+  const wrap = (sql: string, driver?: string) => limitSqlForExecution(sql, 10, driver);
+  const wrapped = (body: string) => `select * from (${body}) as ktx_query_result limit 10`;
+
+  it.each([
+    ['mysql', '#'],
+    ['bigquery', '#'],
+    ['clickhouse', '# '],
+    ['clickhouse', '#!'],
+    ['snowflake', '//'],
+  ])('%s reads %j as a comment before, inside and after a query', (driver, marker) => {
+    const note = `${marker} it's; a note`;
+    expect(wrap(`select 1 ${note}`, driver)).toBe(wrapped('select 1'));
+    expect(wrap(`select 1; ${note}`, driver)).toBe(wrapped('select 1'));
+    expect(wrap(`${note}\nselect 1`, driver)).toBe(wrapped('select 1'));
+    expect(wrap(`select 1 ${note}\n, 2`, driver)).toBe(wrapped(`select 1 ${note}\n, 2`));
+    expect(wrap(`with x as ${note}\n(select 1) select * from x`, driver)).toContain(
+      'select * from (select * from x) as ktx_query_result limit 10',
+    );
+    expect(() => wrap(`select 1 ${note}\n; drop table t`, driver)).toThrow('Only one SQL statement can be executed.');
+  });
+
+  it('needs a space or control character after -- on MySQL', () => {
+    expect(wrap('select 5--1 as n', 'mysql')).toBe(wrapped('select 5--1 as n'));
+    expect(wrap('select 5 -- five', 'mysql')).toBe(wrapped('select 5'));
+    expect(wrap('select 5 --\tfive', 'mysql')).toBe(wrapped('select 5'));
+    expect(wrap('select 5 --', 'mysql')).toBe(wrapped('select 5'));
+    expect(() => wrap('select 5--1; drop table t', 'mysql')).toThrow('Only one SQL statement can be executed.');
+    expect(wrap('select 5--1 as n', 'postgres')).toBe(wrapped('select 5'));
+  });
+
+  it.each([undefined, 'postgres', 'sqlite', 'duckdb', 'athena'])('keeps # and // as query text on %s', (driver) => {
+    expect(wrap('select 6 # 3', driver)).toBe(wrapped('select 6 # 3'));
+    expect(wrap('select 6 // 3', driver)).toBe(wrapped('select 6 // 3'));
+    expect(() => assertReadOnlySql('# note\nselect 1', driver)).toThrow('Only read-only SELECT/WITH queries');
+  });
+
+  it('keeps #word as query text on ClickHouse', () => {
+    expect(wrap('select 1 as x #a', 'clickhouse')).toBe(wrapped('select 1 as x #a'));
+  });
+});
