@@ -623,7 +623,7 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
   async executeReadOnly(input: KtxMysqlReadOnlyQueryInput, _ctx: KtxScanContext): Promise<KtxQueryResult> {
     this.assertConnection(input.connectionId);
     assertNoMysqlExecutableComment(input.sql);
-    const limitedSql = limitSqlForExecution(assertReadOnlySql(input.sql), input.maxRows);
+    const limitedSql = limitSqlForExecution(assertReadOnlySql(input.sql, this.driver), input.maxRows, this.driver);
     const prepared = Array.isArray(input.params)
       ? { sql: limitedSql, params: input.params }
       : prepareMysqlReadOnlyQuery(limitedSql, input.params);
@@ -804,7 +804,7 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
     const connection = await pool.getConnection();
     try {
       await this.setSessionDeadline(connection);
-      const [rows, fields] = await connection.query(assertReadOnlySql(sql), queryParams(params));
+      const [rows, fields] = await connection.query(assertReadOnlySql(sql, this.driver), queryParams(params));
       const headers = fields.map((field) => field.name);
       const headerTypes = fields.map((field) => String(field.type ?? 'unknown'));
       return {

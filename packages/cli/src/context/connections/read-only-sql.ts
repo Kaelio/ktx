@@ -40,15 +40,32 @@ function stripLeadingParentheses(sql: string): string {
   return rest;
 }
 
+// The quote characters inside which each driver reads `\` as an escape. Other
+// drivers follow standard SQL, where `'C:\'` is a complete string.
+const BACKSLASH_QUOTES: Record<string, string> = {
+  bigquery: `'"\``,
+  clickhouse: `'"\``,
+  mysql: `'"`,
+  snowflake: `'`,
+};
+
+function backslashQuotesFor(driver: string | undefined): string {
+  return BACKSLASH_QUOTES[(driver ?? '').toLowerCase()] ?? '';
+}
+
 // Lexes past one string literal, quoted identifier, or comment starting at
-// `index`, using standard-SQL rules ('' and "" escapes; no dialect extensions
-// such as backslash escapes or dollar quoting). Returns the index after the
-// token, or `index` unchanged when no quoted/comment token starts there.
-function skipQuotedOrComment(sql: string, index: number): number {
+// `index`, using standard-SQL rules ('' and "" escapes; no dollar quoting) plus
+// backslash escapes inside `backslashQuotes`. Returns the index after the token,
+// or `index` unchanged when no quoted/comment token starts there.
+function skipQuotedOrComment(sql: string, index: number, backslashQuotes: string): number {
   const quote = sql[index];
   if (quote === "'" || quote === '"') {
     let i = index + 1;
     while (i < sql.length) {
+      if (sql[i] === '\\' && backslashQuotes.includes(quote)) {
+        i += 2;
+        continue;
+      }
       if (sql[i] === quote) {
         if (sql[i + 1] === quote) {
           i += 2;
@@ -74,15 +91,13 @@ function skipQuotedOrComment(sql: string, index: number): number {
 // Backstop against statement smuggling (`select 1; drop table x`): reject any
 // semicolon that is followed by real content. Semicolons inside string
 // literals, quoted identifiers, and comments are fine, as are trailing
-// semicolons (optionally followed by whitespace and comments). This deliberately
-// lexes standard SQL only, so dialect-specific escapes can cause a false
-// reject — never a false accept; the canonical gate is the daemon's
-// sqlglot-backed validateReadOnly.
-function assertSingleSqlStatement(sql: string): void {
+// semicolons (optionally followed by whitespace and comments). The canonical
+// gate is the daemon's sqlglot-backed validateReadOnly.
+function assertSingleSqlStatement(sql: string, backslashQuotes: string): void {
   let index = 0;
   let sawSemicolon = false;
   while (index < sql.length) {
-    const skipped = skipQuotedOrComment(sql, index);
+    const skipped = skipQuotedOrComment(sql, index, backslashQuotes);
     if (skipped > index) {
       index = skipped;
       continue;
@@ -96,12 +111,12 @@ function assertSingleSqlStatement(sql: string): void {
   }
 }
 
-export function assertReadOnlySql(sql: string): string {
+export function assertReadOnlySql(sql: string, driver?: string): string {
   const trimmed = stripLeadingSqlComments(sql).trim();
   if (!READ_SQL.test(stripLeadingParentheses(trimmed))) {
     throw new KtxQueryError('Only read-only SELECT/WITH queries can be executed locally.');
   }
-  assertSingleSqlStatement(trimmed);
+  assertSingleSqlStatement(trimmed, backslashQuotesFor(driver));
   return trimmed;
 }
 
@@ -136,7 +151,7 @@ function skipWhitespaceAndComments(sql: string, index: number): number {
       current += 1;
     }
     if (sql.startsWith('--', current) || sql.startsWith('/*', current)) {
-      current = skipQuotedOrComment(sql, current);
+      current = skipQuotedOrComment(sql, current, '');
       continue;
     }
     return current;
@@ -159,9 +174,13 @@ function skipBracketIdentifier(sql: string, index: number): number {
   return -1;
 }
 
-function skipBacktickIdentifier(sql: string, index: number): number {
+function skipBacktickIdentifier(sql: string, index: number, backslashQuotes: string): number {
   let current = index + 1;
   while (current < sql.length) {
+    if (sql[current] === '\\' && backslashQuotes.includes('`')) {
+      current += 2;
+      continue;
+    }
     if (sql[current] === '`') {
       if (sql[current + 1] === '`') {
         current += 2;
@@ -177,24 +196,24 @@ function skipBacktickIdentifier(sql: string, index: number): number {
 // skipQuotedOrComment plus backtick identifiers, for rewriting SQL that already
 // passed the gate. A backtick that is never closed is an ordinary character, so
 // the database reports the error for the query as it was written.
-function skipQuotedCommentOrBacktick(sql: string, index: number): number {
+function skipQuotedCommentOrBacktick(sql: string, index: number, backslashQuotes: string): number {
   if (sql[index] === '`') {
-    const end = skipBacktickIdentifier(sql, index);
+    const end = skipBacktickIdentifier(sql, index, backslashQuotes);
     return end < 0 ? index : end;
   }
-  return skipQuotedOrComment(sql, index);
+  return skipQuotedOrComment(sql, index, backslashQuotes);
 }
 
-function skipIdentifier(sql: string, index: number): number {
+function skipIdentifier(sql: string, index: number, backslashQuotes: string): number {
   if (sql[index] === '"') {
-    const skipped = skipQuotedOrComment(sql, index);
+    const skipped = skipQuotedOrComment(sql, index, backslashQuotes);
     return skipped > index ? skipped : -1;
   }
   if (sql[index] === '[') {
     return skipBracketIdentifier(sql, index);
   }
   if (sql[index] === '`') {
-    return skipBacktickIdentifier(sql, index);
+    return skipBacktickIdentifier(sql, index, backslashQuotes);
   }
   let current = index;
   while (isSqlIdentifierPart(sql[current])) {
@@ -203,7 +222,7 @@ function skipIdentifier(sql: string, index: number): number {
   return current > index ? current : -1;
 }
 
-function skipBalancedParentheses(sql: string, index: number): number {
+function skipBalancedParentheses(sql: string, index: number, backslashQuotes: string): number {
   if (sql[index] !== '(') {
     return -1;
   }
@@ -211,7 +230,7 @@ function skipBalancedParentheses(sql: string, index: number): number {
   let current = index;
   let depth = 0;
   while (current < sql.length) {
-    const skipped = skipQuotedCommentOrBacktick(sql, current);
+    const skipped = skipQuotedCommentOrBacktick(sql, current, backslashQuotes);
     if (skipped > current) {
       current = skipped;
       continue;
@@ -232,7 +251,8 @@ function skipBalancedParentheses(sql: string, index: number): number {
 }
 
 /** @internal */
-export function hoistLeadingCte(sql: string): { withPrefix: string; body: string } {
+export function hoistLeadingCte(sql: string, driver?: string): { withPrefix: string; body: string } {
+  const backslashQuotes = backslashQuotesFor(driver);
   const trimmed = sql.trim();
   if (!keywordAt(trimmed, 0, 'with')) {
     return { withPrefix: '', body: sql };
@@ -244,14 +264,14 @@ export function hoistLeadingCte(sql: string): { withPrefix: string; body: string
   }
 
   while (current < trimmed.length) {
-    current = skipIdentifier(trimmed, current);
+    current = skipIdentifier(trimmed, current, backslashQuotes);
     if (current < 0) {
       return { withPrefix: '', body: trimmed };
     }
 
     current = skipWhitespaceAndComments(trimmed, current);
     if (trimmed[current] === '(') {
-      current = skipBalancedParentheses(trimmed, current);
+      current = skipBalancedParentheses(trimmed, current, backslashQuotes);
       if (current < 0) {
         return { withPrefix: '', body: trimmed };
       }
@@ -263,7 +283,7 @@ export function hoistLeadingCte(sql: string): { withPrefix: string; body: string
     }
 
     current = skipWhitespaceAndComments(trimmed, current + 2);
-    current = skipBalancedParentheses(trimmed, current);
+    current = skipBalancedParentheses(trimmed, current, backslashQuotes);
     if (current < 0) {
       return { withPrefix: '', body: trimmed };
     }
@@ -289,12 +309,13 @@ export function hoistLeadingCte(sql: string): { withPrefix: string; body: string
 // execution. A row-limit subquery wrapper needs a bare expression instead: a
 // trailing `;` would sit illegally inside the subquery, and a trailing line
 // comment would comment out the closing paren and limit clause. Lex forward with
-// the same standard-SQL rules as the single-statement gate and truncate at the
+// the same rules as the single-statement gate and truncate at the
 // end of the last meaningful token, dropping trailing semicolons, comments, and
 // whitespace. Characters inside string literals and quoted identifiers stay
 // meaningful, so a `;` or `--` within a literal is never mistaken for a
 // terminator (a plain regex cannot make that distinction).
-export function stripTrailingSqlNoise(sql: string): string {
+export function stripTrailingSqlNoise(sql: string, driver?: string): string {
+  const backslashQuotes = backslashQuotesFor(driver);
   let index = 0;
   let meaningfulEnd = 0;
   let sawSemicolon = false;
@@ -308,10 +329,10 @@ export function stripTrailingSqlNoise(sql: string): string {
   };
   while (index < sql.length) {
     if (sql.startsWith('--', index) || sql.startsWith('/*', index)) {
-      index = skipQuotedOrComment(sql, index);
+      index = skipQuotedOrComment(sql, index, backslashQuotes);
       continue;
     }
-    const afterQuoted = skipQuotedCommentOrBacktick(sql, index);
+    const afterQuoted = skipQuotedCommentOrBacktick(sql, index, backslashQuotes);
     if (afterQuoted > index) {
       keep(afterQuoted);
       index = afterQuoted;
@@ -327,14 +348,14 @@ export function stripTrailingSqlNoise(sql: string): string {
   return sql.slice(0, meaningfulEnd);
 }
 
-export function limitSqlForExecution(sql: string, maxRows: number | undefined): string {
-  const trimmed = stripTrailingSqlNoise(assertReadOnlySql(sql));
+export function limitSqlForExecution(sql: string, maxRows: number | undefined, driver?: string): string {
+  const trimmed = stripTrailingSqlNoise(assertReadOnlySql(sql, driver), driver);
   if (!maxRows) {
     return trimmed;
   }
   if (!Number.isInteger(maxRows) || maxRows <= 0) {
     throw new KtxQueryError('maxRows must be a positive integer.');
   }
-  const { withPrefix, body } = hoistLeadingCte(trimmed);
+  const { withPrefix, body } = hoistLeadingCte(trimmed, driver);
   return `${withPrefix}select * from (${body}) as ktx_query_result limit ${maxRows}`;
 }

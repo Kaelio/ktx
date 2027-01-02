@@ -284,3 +284,38 @@ describe('stripTrailingSqlNoise', () => {
     }
   });
 });
+
+describe('backslash escapes', () => {
+  const wrap = (sql: string, driver?: string) => limitSqlForExecution(sql, 10, driver);
+  const wrapped = (body: string) => `select * from (${body}) as ktx_query_result limit 10`;
+
+  it.each(['mysql', 'bigquery', 'clickhouse', 'snowflake', 'MYSQL'])('reads \\\' as part of a string on %s', (driver) => {
+    for (const body of [
+      "select * from t where name = 'O\\'Brien'",
+      "select * from t where name <> 'O\\'Brien -- x'",
+      "select * from t where name = 'O\\'Brien; x'",
+    ]) {
+      expect(wrap(`${body};`, driver)).toBe(wrapped(body));
+    }
+    expect(wrap("with x as (select ')\\')' as a) select * from x", driver)).toBe(
+      "with x as (select ')\\')' as a) select * from (select * from x) as ktx_query_result limit 10",
+    );
+  });
+
+  it.each([undefined, 'postgres', 'sqlite', 'duckdb', 'athena'])('keeps a backslash literal on %s', (driver) => {
+    expect(wrap("select 'C:\\';", driver)).toBe(wrapped("select 'C:\\'"));
+  });
+
+  it('follows each driver for double quotes and backticks', () => {
+    expect(wrap('select "a\\"--b";', 'mysql')).toBe(wrapped('select "a\\"--b"'));
+    expect(wrap('select `a\\`--b`;', 'bigquery')).toBe(wrapped('select `a\\`--b`'));
+    expect(wrap('select `a\\`;', 'mysql')).toBe(wrapped('select `a\\`'));
+    expect(wrap('select "a\\";', 'snowflake')).toBe(wrapped('select "a\\"'));
+  });
+
+  it.each(['mysql', 'bigquery', 'clickhouse', 'snowflake'])('still refuses a second statement on %s', (driver) => {
+    for (const sql of ["select 'a\\\\'; drop table t", "select 'a\\''; drop table t; -- '", 'select `a--b` from t; select 1']) {
+      expect(() => wrap(sql, driver)).toThrow('Only one SQL statement can be executed.');
+    }
+  });
+});
