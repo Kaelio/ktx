@@ -732,7 +732,7 @@ export class KtxSnowflakeScanConnector implements KtxScanConnector {
 
   async executeReadOnly(input: KtxSnowflakeReadOnlyQueryInput, _ctx: KtxScanContext): Promise<KtxQueryResult> {
     this.assertConnection(input.connectionId);
-    const limitedSql = limitSqlForExecution(assertReadOnlySql(input.sql), input.maxRows);
+    const limitedSql = limitSqlForExecution(assertReadOnlySql(input.sql, this.driver), input.maxRows, this.driver);
     const prepared = prepareSnowflakeReadOnlyQuery(limitedSql, input.params);
     return this.getDriver().query(prepared.sql, prepared.params);
   }

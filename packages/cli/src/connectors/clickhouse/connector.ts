@@ -440,7 +440,7 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
 
   async executeReadOnly(input: KtxClickHouseReadOnlyQueryInput, _ctx: KtxScanContext): Promise<KtxQueryResult> {
     this.assertConnection(input.connectionId);
-    const limitedSql = limitSqlForExecution(assertReadOnlySql(input.sql), input.maxRows);
+    const limitedSql = limitSqlForExecution(assertReadOnlySql(input.sql, this.driver), input.maxRows, this.driver);
     const prepared = prepareClickHouseReadOnlyQuery(limitedSql, input.params);
     const result = await this.query(prepared.sql, prepared.params);
     return { ...result, rowCount: result.rows.length };
@@ -633,7 +633,7 @@ export class KtxClickHouseScanConnector implements KtxScanConnector {
     const client = await this.clientForQuery();
     try {
       const resultSet = await client.query({
-        query: assertReadOnlySql(sql),
+        query: assertReadOnlySql(sql, this.driver),
         format,
         ...(params ? { query_params: params } : {}),
       });

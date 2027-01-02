@@ -92,8 +92,8 @@ export class SqlExecutionTool extends BaseTool<typeof sqlExecutionInputSchema> {
       if (!validation.ok) {
         throw new Error(validation.error ?? 'SQL is not read-only.');
       }
-      sql = assertReadOnlySql(input.sql);
-      wrappedSql = limitSqlForExecution(sql, input.rowLimit);
+      sql = assertReadOnlySql(input.sql, connection.connectionType);
+      wrappedSql = limitSqlForExecution(sql, input.rowLimit, connection.connectionType);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return {

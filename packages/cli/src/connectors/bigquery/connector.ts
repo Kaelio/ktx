@@ -490,7 +490,7 @@ export class KtxBigQueryScanConnector implements KtxScanConnector {
 
   async executeReadOnly(input: KtxBigQueryReadOnlyQueryInput, _ctx: KtxScanContext): Promise<KtxQueryResult> {
     this.assertConnection(input.connectionId);
-    const limitedSql = limitSqlForExecution(assertReadOnlySql(input.sql), input.maxRows);
+    const limitedSql = limitSqlForExecution(assertReadOnlySql(input.sql, this.driver), input.maxRows, this.driver);
     const prepared = prepareBigQueryReadOnlyQuery(limitedSql, input.params);
     const result = await this.query(prepared.sql, prepared.params);
     return { ...result, rowCount: result.rows.length };
