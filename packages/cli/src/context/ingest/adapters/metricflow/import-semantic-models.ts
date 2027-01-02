@@ -1,7 +1,7 @@
 import type { SemanticLayerService } from '../../../../context/sl/semantic-layer.service.js';
 import type { SemanticLayerSource } from '../../../../context/sl/types.js';
 import { addTouchedSlSource, createTouchedSlSources, listTouchedSlSources, type TouchedSlSource } from '../../../../context/tools/touched-sl-sources.js';
-import { buildTableRef } from '../live-database/manifest.js';
+import { findScannedTable } from '../../scanned-table.js';
 import type { MetricFlowParseResult } from './deep-parse.js';
 import {
   buildMetricflowJoinsForModel,
@@ -215,15 +215,7 @@ async function findRenamedManifestSource(
   if (!matchedTable?.db) {
     return null;
   }
-  const { name, catalog, db } = matchedTable;
-  const refWithoutCatalog = buildTableRef(name, null, db);
-  let source = await semanticLayerService.findManifestEntryByTableRef(connectionId, buildTableRef(name, catalog, db));
-  if (!source && catalog) {
-    // Scans of single-database connections leave the catalog out. A table found in another catalog is a different one.
-    const candidate = await semanticLayerService.findManifestEntryByTableRef(connectionId, refWithoutCatalog);
-    const candidateRef = candidate?.table?.replace(/["`[\]]/g, '').toLowerCase();
-    source = candidateRef === refWithoutCatalog.toLowerCase() ? candidate : null;
-  }
+  const source = await findScannedTable(semanticLayerService, connectionId, matchedTable);
   return source && source.name.toLowerCase() !== matchedTable.name.toLowerCase() ? source : null;
 }
 

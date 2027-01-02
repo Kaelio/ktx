@@ -468,7 +468,7 @@ Generate a client in Sigma: **Administration → Developer Access → Add New Cl
 ### What gets ingested
 
 - Active data model specs, organized by folder into work units
-- Columns that show a warehouse column, with the type and grain of the scanned table. A column renamed in Sigma keeps its new name. Hidden and calculated columns are left out.
+- Columns that show a warehouse column, with the type and grain of the scanned table. A column renamed in Sigma keeps its new name. Calculated columns are left out, and so are hidden ones, unless the grain needs them. Those are marked as hidden.
 - Workbook metadata (name, path, description, version) — archived and exploration workbooks excluded by default
 - Models backed by CSV uploads or unsupported connector subtypes are listed in the manifest but skipped during spec fetch (a Sigma API limitation)
 

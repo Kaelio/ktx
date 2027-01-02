@@ -125,7 +125,7 @@ export class SemanticLayerService {
 
   // An unknown or unresolvable connection projects without a quoter: its
   // sources stay searchable, and querying it fails earlier at executeQuery.
-  private async manifestQuoterFor(connectionId: string): Promise<ManifestIdentifierQuoter | null> {
+  async manifestQuoterFor(connectionId: string): Promise<ManifestIdentifierQuoter | null> {
     return manifestIdentifierQuoterForConnectionType(await this.connectionTypeFor(connectionId));
   }
 

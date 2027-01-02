@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import type { SemanticLayerService } from '../../../../context/sl/semantic-layer.service.js';
 import type { SemanticLayerSource } from '../../../../context/sl/types.js';
+import { findScannedTable } from '../../scanned-table.js';
 import type { DeterministicProjectionContext, ProjectionResult } from '../../types.js';
 import { sigmaProjectionConfigSchema, stagedDataModelFileSchema, STAGED_FILES } from './types.js';
 
@@ -65,19 +66,22 @@ type SpecColumn = z.infer<typeof specColumnSchema>;
 
 type SlColumn = SemanticLayerSource['columns'][number];
 
+type IdentifierQuoter = Awaited<ReturnType<SemanticLayerService['manifestQuoterFor']>>;
+
 /**
  * The warehouse column that a Sigma column shows, or null if it is calculated.
  *
  * Sigma keeps the warehouse name in the id (`inode-4exq8bs/ORDER_NUMBER`) and a display
  * name in the formula (`[ORDERS/Order Number]`). Columns added through Sigma's API can
- * have any id, so their name is derived from the formula.
+ * have any id, so their name is derived from the formula and may not be exact.
  */
-function warehouseColumnName(col: SpecColumn, table: string): string | null {
+function warehouseColumn(col: SpecColumn, table: string): { name: string; isExact: boolean } | null {
   const [, prefix, displayName] = /^\[(?:([^\]/]+)\/)?([^\]]+)\]$/.exec(col.formula?.trim() ?? '') ?? [];
   if (!displayName) return null;
-  const physicalName = /^inode-[^/]+\/(.+)$/.exec(col.id)?.[1];
-  if (physicalName) return physicalName;
-  return prefix && slugify(prefix) === slugify(table) ? slugify(displayName) : null;
+  const exactName = /^inode-[^/]+\/(.+)$/.exec(col.id)?.[1];
+  if (exactName) return { name: exactName, isExact: true };
+  const isFromTable = prefix !== undefined && slugify(prefix) === slugify(table);
+  return isFromTable ? { name: slugify(displayName), isExact: false } : null;
 }
 
 function slugify(value: string): string {
@@ -94,60 +98,79 @@ function inferColumnType(col: SpecColumn): string {
   return 'string';
 }
 
-/** Columns of the source: under their warehouse name, or under the name given in Sigma with that one as `expr`. */
-function buildColumns(
-  columns: SpecColumn[],
-  table: string,
-  scanned: SemanticLayerSource | null,
-): { columns: SlColumn[]; missing: string[] } {
-  const scannedByName = new Map(scanned?.columns.map((column) => [slugify(column.name), column]));
-  const shown = columns.flatMap((col) => {
-    const warehouseName = col.hidden ? null : warehouseColumnName(col, table);
-    return warehouseName ? [{ col, warehouseName }] : [];
-  });
-  const warehouseNames = new Set([...scannedByName.keys(), ...shown.map(({ warehouseName }) => slugify(warehouseName))]);
-
-  const result = new Map<string, SlColumn>();
-  const missing: string[] = [];
-  for (const { col, warehouseName } of shown) {
-    const match =
-      scanned?.columns.find((column) => column.name === warehouseName) ?? scannedByName.get(slugify(warehouseName));
-    if (scanned && !match) {
-      missing.push(warehouseName);
-      continue;
-    }
-    const name = match?.name ?? warehouseName;
-    const expr = match?.expr ?? name;
-    const sigmaName = slugify(col.name ?? '');
-    // A name that another warehouse column has would be read as that column.
-    const renamed = sigmaName !== '' && !warehouseNames.has(sigmaName) && (match?.expr || /^\w+$/.test(name));
-    const column: SlColumn = {
-      name: renamed ? sigmaName : name,
-      type: match?.type ?? inferColumnType(col),
-      ...(renamed || match?.expr ? { expr } : {}),
-      ...(col.description ? { descriptions: { user: col.description } } : {}),
-    };
-    if (!result.has(column.name)) result.set(column.name, column);
-  }
-  return { columns: [...result.values()], missing };
+interface ImportedColumn {
+  /** Name in the warehouse, or in the scan if there is one. */
+  warehouseName: string;
+  column: SlColumn;
 }
 
-/** The grain of the scanned table. Its columns that Sigma doesn't show are added as hidden. */
-function applyGrain(columns: SlColumn[], scanned: SemanticLayerSource | null): string[] {
-  if (!scanned) return columns.map((column) => column.name);
-  return scanned.grain.map((name) => {
-    const scannedColumn = scanned.columns.find((column) => column.name === name);
-    const reads = scannedColumn?.expr ?? name;
-    const shown = columns.find((column) => (column.expr ?? column.name) === reads);
-    if (shown) return shown.name;
-    columns.push({
-      name,
-      type: scannedColumn?.type ?? 'string',
-      visibility: 'hidden',
-      ...(scannedColumn?.expr ? { expr: scannedColumn.expr } : {}),
-    });
+/**
+ * The columns that show a warehouse column, those that Sigma hides last. A renamed column
+ * has the name given in Sigma, and reads the warehouse column through its `expr`.
+ */
+function importColumns(
+  specColumns: SpecColumn[],
+  table: string,
+  scanned: SemanticLayerSource | null,
+  quoter: IdentifierQuoter,
+): { imported: ImportedColumn[]; missing: string[] } {
+  const scannedByName = new Map(scanned?.columns.map((column) => [slugify(column.name), column]));
+  const shown = specColumns.flatMap((col) => {
+    const warehouse = warehouseColumn(col, table);
+    return warehouse ? [{ col, warehouse }] : [];
+  });
+  shown.sort((a, b) => Number(a.col.hidden ?? false) - Number(b.col.hidden ?? false));
+  const warehouseNames = new Set([...scannedByName.keys(), ...shown.map(({ warehouse }) => slugify(warehouse.name))]);
+
+  const imported = new Map<string, ImportedColumn>();
+  const missing: string[] = [];
+  for (const { col, warehouse } of shown) {
+    const match =
+      scanned?.columns.find((column) => column.name === warehouse.name) ?? scannedByName.get(slugify(warehouse.name));
+    if (scanned && !match) {
+      if (!col.hidden) missing.push(warehouse.name);
+      continue;
+    }
+    const warehouseName = match?.name ?? warehouse.name;
+    // Quoted, because the name can be a reserved word. That needs the exact name.
+    const quotedName = match?.expr ?? (match || warehouse.isExact ? quoter?.quote(warehouseName) : undefined);
+    const sigmaName = slugify(col.name ?? '');
+    // A name that another warehouse column has would be read as that column.
+    const isRenamed = !col.hidden && sigmaName !== '' && !warehouseNames.has(sigmaName) && quotedName !== undefined;
+    const expr = isRenamed ? quotedName : match?.expr;
+    const column: SlColumn = {
+      name: isRenamed ? sigmaName : warehouseName,
+      type: match?.type ?? inferColumnType(col),
+      ...(col.hidden ? { visibility: 'hidden' } : {}),
+      ...(expr ? { expr } : {}),
+      ...(col.description ? { descriptions: { user: col.description } } : {}),
+    };
+    if (!imported.has(column.name)) imported.set(column.name, { warehouseName, column });
+  }
+  return { imported: [...imported.values()], missing };
+}
+
+/**
+ * The grain of the scanned table, or else every column. Columns of the grain that Sigma
+ * doesn't show are added as hidden.
+ */
+function withGrain(
+  imported: ImportedColumn[],
+  scanned: SemanticLayerSource | null,
+): Pick<SemanticLayerSource, 'columns' | 'grain'> {
+  if (!scanned) {
+    const columns = imported.map(({ column }) => column);
+    return { columns, grain: columns.map((column) => column.name) };
+  }
+  const columns = imported.filter(({ column }) => column.visibility !== 'hidden').map(({ column }) => column);
+  const grain = scanned.grain.map((name) => {
+    const shown = imported.find((candidate) => candidate.warehouseName === name)?.column;
+    if (shown && shown.visibility !== 'hidden') return shown.name;
+    const { type = 'string', expr } = scanned.columns.find((column) => column.name === name) ?? {};
+    columns.push({ ...(shown ?? { name, type, ...(expr ? { expr } : {}) }), visibility: 'hidden' });
     return name;
   });
+  return { columns, grain };
 }
 
 function sourceNameFor(dataModelName: string, elementName: string | undefined, elementId: string): string {
@@ -156,7 +179,7 @@ function sourceNameFor(dataModelName: string, elementName: string | undefined, e
   return elemSlug && elemSlug !== modelSlug ? `${modelSlug}_${elemSlug}` : modelSlug;
 }
 
-type SlWriter = Pick<SemanticLayerService, 'findManifestEntryByTableRef' | 'writeSource'>;
+type SlWriter = Pick<SemanticLayerService, 'findManifestEntryByTableRef' | 'manifestQuoterFor' | 'writeSource'>;
 
 type SlService = SlWriter & {
   forWorktree(workdir: string): SlWriter;
@@ -229,23 +252,27 @@ export async function projectSigmaDataModels(
         }
 
         try {
-          const scanned = await svc.findManifestEntryByTableRef(targetConnectionId, table);
-          const tableName = warehouseSource.data.path.at(-1) ?? table;
-          const { columns, missing } = buildColumns(element.columns ?? [], tableName, scanned);
+          const path = warehouseSource.data.path;
+          const tableName = path.at(-1) ?? table;
+          const scanned = await findScannedTable(svc, targetConnectionId, {
+            name: tableName,
+            db: path.at(-2) ?? null,
+            catalog: path.slice(0, -2).join('.') || null,
+          });
+          const quoter = await svc.manifestQuoterFor(targetConnectionId);
+          const { imported, missing } = importColumns(element.columns ?? [], tableName, scanned, quoter);
           const label = `"${stagedFile.name}" / "${element.name ?? element.id}"`;
           if (missing.length > 0) {
             warnings.push(`${label}: left out columns that ${table} doesn't have: ${missing.join(', ')}.`);
           }
-          if (columns.length === 0) {
+          if (imported.every(({ column }) => column.visibility === 'hidden')) {
             warnings.push(`Skipping SL source for ${label}: it shows no columns of ${table}.`);
             continue;
           }
-          const grain = applyGrain(columns, scanned);
           const source: SemanticLayerSource = {
             name: sourceName,
             table: scanned?.table ?? table,
-            grain,
-            columns,
+            ...withGrain(imported, scanned),
             joins: [],
             measures: [],
             ...(stagedFile.name ? { descriptions: { user: stagedFile.name } } : {}),
