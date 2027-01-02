@@ -13,7 +13,9 @@ interface FakeQueryResult {
 type FakeQueryResponse = FakeQueryResult | Error;
 
 function fakePoolFactory(results: Map<string, FakeQueryResponse>): KtxPostgresPoolFactory {
-  const query = vi.fn(async (sql: string, params?: unknown[]) => {
+  const query = vi.fn(async (sqlOrConfig: string | { text: string; values?: unknown[] }, params?: unknown[]) => {
+    const sql = typeof sqlOrConfig === 'string' ? sqlOrConfig : sqlOrConfig.text;
+    const values = typeof sqlOrConfig === 'string' ? params : sqlOrConfig.values;
     const normalized = sql.replace(/\s+/g, ' ').trim();
     for (const [key, value] of results.entries()) {
       if (normalized.includes(key)) {
@@ -23,7 +25,7 @@ function fakePoolFactory(results: Map<string, FakeQueryResponse>): KtxPostgresPo
         return value;
       }
     }
-    throw new Error(`Unexpected SQL: ${normalized} params=${JSON.stringify(params ?? [])}`);
+    throw new Error(`Unexpected SQL: ${normalized} params=${JSON.stringify(values ?? [])}`);
   });
   return {
     createPool() {
@@ -100,6 +102,9 @@ function metadataResults(): Map<string, FakeQueryResponse> {
     ['FROM pg_stats s', { rows: [{ column_name: 'status', estimated_cardinality: '2' }] }],
     ['SELECT 1', { rows: [{ '?column?': 1 }], fields: [{ name: '?column?', dataTypeID: 23 }] }],
     ['SELECT schema_name FROM information_schema.schemata', { rows: [{ schema_name: 'public' }] }],
+    ['BEGIN READ ONLY', { rows: [] }],
+    ['COMMIT', { rows: [] }],
+    ['ROLLBACK', { rows: [] }],
   ]);
 }
 

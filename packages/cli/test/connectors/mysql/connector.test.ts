@@ -88,7 +88,13 @@ function fakePoolFactory(): KtxMysqlPoolFactory {
     if (sql === 'SELECT VERSION() AS version') {
       return mysqlResult([{ version: '8.4.7' }], [{ name: 'version' }]);
     }
+    if (/^\s*SELECT @@sql_mode/i.test(sql)) {
+      return mysqlResult([{ mode: 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION' }], [{ name: 'mode' }]);
+    }
     if (/^\s*SET SESSION max_execution_time/i.test(sql)) {
+      return mysqlResult([], []);
+    }
+    if (/^\s*SET SESSION sql_mode/i.test(sql)) {
       return mysqlResult([], []);
     }
     throw new Error(`Unexpected SQL: ${sql} params=${JSON.stringify(params)}`);
@@ -184,7 +190,13 @@ function multiSchemaMysqlPoolFactory(
     if (sql === 'SELECT VERSION() AS version') {
       return mysqlResult([{ version: '8.4.7' }], [{ name: 'version' }]);
     }
+    if (/^\s*SELECT @@sql_mode/i.test(sql)) {
+      return mysqlResult([{ mode: 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION' }], [{ name: 'mode' }]);
+    }
     if (/^\s*SET SESSION max_execution_time/i.test(sql)) {
+      return mysqlResult([], []);
+    }
+    if (/^\s*SET SESSION sql_mode/i.test(sql)) {
       return mysqlResult([], []);
     }
     throw new Error(`Unexpected SQL: ${sql} params=${JSON.stringify(params)}`);
@@ -639,6 +651,106 @@ describe('KtxMysqlScanConnector', () => {
     await connector.cleanup();
   });
 
+  it('strips ANSI_QUOTES, NO_BACKSLASH_ESCAPES, and combined modes on its own session before a read-only query', async () => {
+    const queries: string[] = [];
+    // sql_mode starts with ANSI, which expands to ANSI_QUOTES plus other flags.
+    let sqlMode = 'STRICT_TRANS_TABLES,ANSI_QUOTES,NO_BACKSLASH_ESCAPES,ANSI';
+    let sqlModeParam: string | undefined;
+    const poolFactory: KtxMysqlPoolFactory = {
+      createPool: vi.fn(() => ({
+        getConnection: vi.fn(async () => ({
+          query: vi.fn(async (sql: string, params?: unknown[]): Promise<[RowDataPacket[], FieldPacket[]]> => {
+            queries.push(sql);
+            if (sql === 'SELECT VERSION() AS version') {
+              return mysqlResult([{ version: '8.4.7' }], [{ name: 'version' }]);
+            }
+            if (/^\s*SELECT @@sql_mode/i.test(sql)) {
+              return mysqlResult([{ mode: sqlMode }], [{ name: 'mode' }]);
+            }
+            if (/^\s*SET SESSION sql_mode/i.test(sql)) {
+              sqlModeParam = String((params ?? [])[0]);
+              sqlMode = sqlModeParam;
+              return mysqlResult([], []);
+            }
+            if (/^\s*SET SESSION/i.test(sql)) {
+              return mysqlResult([], []);
+            }
+            return mysqlResult([{ id: 10 }], [{ name: 'id', type: 3 }]);
+          }),
+          release: vi.fn(),
+        })),
+        end: vi.fn(async () => undefined),
+      })),
+    };
+    const connector = new KtxMysqlScanConnector({
+      connectionId: 'warehouse',
+      connection: {
+        driver: 'mysql',
+        host: 'db.example.test',
+        database: 'analytics',
+        username: 'reader',
+        password: 'secret', // pragma: allowlist secret
+      },
+      poolFactory,
+    });
+
+    await connector.executeReadOnly(
+      { connectionId: 'warehouse', sql: 'select id from analytics.orders', maxRows: 1 },
+      { runId: 'sql-mode' },
+    );
+
+    const dropped = sqlModeParam?.split(',').map((mode) => mode.trim().toUpperCase()) ?? [];
+    expect(dropped).not.toContain('ANSI_QUOTES');
+    expect(dropped).not.toContain('NO_BACKSLASH_ESCAPES');
+    expect(dropped).not.toContain('ANSI');
+    expect(dropped).toContain('STRICT_TRANS_TABLES');
+    const setIndex = queries.findIndex((sql) => /SET SESSION sql_mode/i.test(sql));
+    const selectIndex = queries.findIndex((sql) => sql.includes('ktx_query_result'));
+    expect(setIndex).toBeLessThan(selectIndex);
+  });
+
+  it('fails closed when ANSI_QUOTES survives the sql_mode reset', async () => {
+    const poolFactory: KtxMysqlPoolFactory = {
+      createPool: vi.fn(() => ({
+        getConnection: vi.fn(async () => ({
+          query: vi.fn(async (sql: string): Promise<[RowDataPacket[], FieldPacket[]]> => {
+            if (sql === 'SELECT VERSION() AS version') {
+              return mysqlResult([{ version: '8.4.7' }], [{ name: 'version' }]);
+            }
+            if (/^\s*SELECT @@sql_mode/i.test(sql)) {
+              // An unknown combined mode keeps re-adding ANSI_QUOTES.
+              return mysqlResult([{ mode: 'ANSI_QUOTES' }], [{ name: 'mode' }]);
+            }
+            if (/^\s*SET SESSION/i.test(sql)) {
+              return mysqlResult([], []);
+            }
+            return mysqlResult([{ id: 10 }], [{ name: 'id', type: 3 }]);
+          }),
+          release: vi.fn(),
+        })),
+        end: vi.fn(async () => undefined),
+      })),
+    };
+    const connector = new KtxMysqlScanConnector({
+      connectionId: 'warehouse',
+      connection: {
+        driver: 'mysql',
+        host: 'db.example.test',
+        database: 'analytics',
+        username: 'reader',
+        password: 'secret', // pragma: allowlist secret
+      },
+      poolFactory,
+    });
+
+    await expect(
+      connector.executeReadOnly(
+        { connectionId: 'warehouse', sql: 'select id from analytics.orders', maxRows: 1 },
+        { runId: 'sql-mode-fail' },
+      ),
+    ).rejects.toThrow(/ANSI_QUOTES|NO_BACKSLASH_ESCAPES/);
+  });
+
   it('adapts native MySQL snapshots to live-database introspection for local ingest', async () => {
     const introspection = createMysqlLiveDatabaseIntrospection({
       connections: {
@@ -712,6 +824,9 @@ describe('KtxMysqlScanConnector', () => {
             if (sql === 'SELECT VERSION() AS version') {
               return mysqlResult([{ version }], [{ name: 'version' }]);
             }
+            if (/^\s*SELECT @@sql_mode/i.test(sql)) {
+              return mysqlResult([{ mode: 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION' }], [{ name: 'mode' }]);
+            }
             if (sql.startsWith('SET SESSION')) {
               return mysqlResult([], []);
             }
@@ -741,7 +856,10 @@ describe('KtxMysqlScanConnector', () => {
     );
     await expect(execution).rejects.toBeInstanceOf(KtxQueryError);
     await expect(execution).rejects.toThrow('query exceeded 5s');
-    expect(issued.filter(({ sql }) => sql.startsWith('SET SESSION'))).toEqual([deadline]);
+    expect(issued.filter(({ sql }) => sql.startsWith('SET SESSION'))).toEqual([
+      deadline,
+      { sql: 'SET SESSION sql_mode = ?', params: ['STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'] },
+    ]);
   });
 
   it.each([
@@ -759,6 +877,9 @@ describe('KtxMysqlScanConnector', () => {
             query: async (sql: string) => {
               if (sql === 'SELECT VERSION() AS version') {
                 return mysqlResult([{ version: '8.4.7' }], [{ name: 'version' }]);
+              }
+              if (/^\s*SELECT @@sql_mode/i.test(sql)) {
+                return mysqlResult([{ mode: 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION' }], [{ name: 'mode' }]);
               }
               if (sql.startsWith('SET SESSION')) {
                 return mysqlResult([], []);

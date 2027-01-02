@@ -107,8 +107,14 @@ interface KtxPostgresQueryResult {
   rows: Record<string, unknown>[];
 }
 
+interface KtxPostgresQueryConfig {
+  text: string;
+  values?: unknown[];
+  queryMode?: 'extended';
+}
+
 interface KtxPostgresClient {
-  query(sql: string, params?: unknown[]): Promise<KtxPostgresQueryResult>;
+  query(sqlOrConfig: string | KtxPostgresQueryConfig, params?: unknown[]): Promise<KtxPostgresQueryResult>;
   release(): void;
 }
 
@@ -905,8 +911,14 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
   private async query(sql: string, params?: Record<string, unknown> | unknown[]): Promise<KtxQueryResult> {
     const pool = await this.getPool();
     const client = await pool.connect();
+    // Run each read-only query in a READ ONLY transaction with default string
+    // parsing (standard_conforming_strings on) over the extended protocol, so
+    // writes are refused and exactly one statement runs.
+    const values = Array.isArray(params) ? params : [];
     try {
-      const result = await client.query(assertReadOnlySql(sql), Array.isArray(params) ? params : undefined);
+      await client.query('BEGIN READ ONLY; SET LOCAL standard_conforming_strings = on');
+      const result = await client.query({ text: assertReadOnlySql(sql), values, queryMode: 'extended' });
+      await client.query('COMMIT');
       return {
         headers: (result.fields ?? []).map((field) => field.name),
         headerTypes: (result.fields ?? []).map((field) => PG_OID_TYPE_MAP[field.dataTypeID] ?? `oid:${field.dataTypeID}`),
@@ -915,6 +927,7 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
         rowCount: result.rows.length,
       };
     } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
       if (isPostgresTimeoutError(error)) {
         throw queryDeadlineExceededError(this.deadlineMs, { cause: error });
       }

@@ -804,6 +804,7 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
     const connection = await pool.getConnection();
     try {
       await this.setSessionDeadline(connection);
+      await this.normalizeQuoteParsingMode(connection);
       const [rows, fields] = await connection.query(assertReadOnlySql(sql, this.driver), queryParams(params));
       const headers = fields.map((field) => field.name);
       const headerTypes = fields.map((field) => String(field.type ?? 'unknown'));
@@ -837,6 +838,39 @@ export class KtxMysqlScanConnector implements KtxScanConnector {
       await connection.query('SET SESSION max_statement_time = ?', [this.deadlineMs / 1000]);
     } else {
       await connection.query('SET SESSION max_execution_time = ?', [this.deadlineMs]);
+    }
+  }
+
+  // Use MySQL's default quote rules on our own session so strings parse the same
+  // way the read-only check does: clear ANSI_QUOTES and NO_BACKSLASH_ESCAPES, then
+  // confirm they are gone.
+  private async normalizeQuoteParsingMode(connection: KtxMysqlConnection): Promise<void> {
+    const [rows] = await connection.query('SELECT @@sql_mode AS mode');
+    const current = String((rows[0] as { mode?: unknown } | undefined)?.mode ?? '');
+    // Combined modes imply ANSI_QUOTES; their other flags stay listed individually.
+    const dropped = new Set([
+      'ANSI_QUOTES',
+      'NO_BACKSLASH_ESCAPES',
+      'ANSI',
+      'ORACLE',
+      'MSSQL',
+      'POSTGRESQL',
+      'DB2',
+      'MAXDB',
+    ]);
+    const kept = current
+      .split(',')
+      .map((mode) => mode.trim())
+      .filter((mode) => mode && !dropped.has(mode.toUpperCase()));
+    await connection.query('SET SESSION sql_mode = ?', [kept.join(',')]);
+    const [after] = await connection.query('SELECT @@sql_mode AS mode');
+    const remaining = String((after[0] as { mode?: unknown } | undefined)?.mode ?? '')
+      .split(',')
+      .map((mode) => mode.trim().toUpperCase());
+    if (remaining.includes('ANSI_QUOTES') || remaining.includes('NO_BACKSLASH_ESCAPES')) {
+      throw new KtxQueryError(
+        'Could not disable ANSI_QUOTES or NO_BACKSLASH_ESCAPES for read-only SQL.',
+      );
     }
   }
 

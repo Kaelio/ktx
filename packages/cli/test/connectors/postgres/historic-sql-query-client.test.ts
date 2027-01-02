@@ -4,7 +4,7 @@ import type { KtxPostgresPoolConfig, KtxPostgresPoolFactory } from '../../../src
 
 describe('KtxPostgresHistoricSqlQueryClient', () => {
   it('executes parameterized read-only SQL through the native Postgres connector pool', async () => {
-    const queryCalls: Array<{ sql: string; params?: unknown[] }> = [];
+    const queryCalls: Array<{ sql: string; params?: unknown[]; queryMode?: string }> = [];
     const release = vi.fn();
     const end = vi.fn(async () => {});
     const poolFactory: KtxPostgresPoolFactory = {
@@ -12,8 +12,14 @@ describe('KtxPostgresHistoricSqlQueryClient', () => {
         return {
           async connect() {
             return {
-              async query(sql: string, params?: unknown[]) {
-                queryCalls.push({ sql, params });
+              async query(
+                sqlOrConfig: string | { text: string; values?: unknown[]; queryMode?: string },
+                params?: unknown[],
+              ) {
+                const sql = typeof sqlOrConfig === 'string' ? sqlOrConfig : sqlOrConfig.text;
+                const values = typeof sqlOrConfig === 'string' ? params : sqlOrConfig.values;
+                const queryMode = typeof sqlOrConfig === 'string' ? undefined : sqlOrConfig.queryMode;
+                queryCalls.push({ sql, params: values, queryMode });
                 return {
                   fields: [{ name: 'answer', dataTypeID: 23 }],
                   rows: [{ answer: 42 }],
@@ -40,7 +46,11 @@ describe('KtxPostgresHistoricSqlQueryClient', () => {
       rows: [[42]],
       totalRows: 1,
     });
-    expect(queryCalls).toEqual([{ sql: 'SELECT $1::int AS answer', params: [42] }]);
+    expect(queryCalls).toEqual([
+      { sql: 'BEGIN READ ONLY; SET LOCAL standard_conforming_strings = on', params: undefined, queryMode: undefined },
+      { sql: 'SELECT $1::int AS answer', params: [42], queryMode: 'extended' },
+      { sql: 'COMMIT', params: undefined, queryMode: undefined },
+    ]);
 
     await client.cleanup();
     expect(release).toHaveBeenCalledTimes(1);
