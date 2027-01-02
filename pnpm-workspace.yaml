@@ -4,7 +4,7 @@ packages:
 
 overrides:
   "@types/node": ^24.19.5
-  "lookml-parser>glob": ^14.0.6
+  "lookml-parser>glob": ^15.0.14
 
 dedupePeerDependents: false
 preferWorkspacePackages: true
