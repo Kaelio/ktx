@@ -20,6 +20,8 @@ interface ColumnField<Type extends string> {
 interface Column {
   name: string;
   description?: string;
+  /** The grain of a time dimension on this column. */
+  granularity?: string;
   /** The settings, or only the type, such as `entity: primary`. */
   entity?: MetricFlowEntity['type'] | ColumnField<MetricFlowEntity['type']>;
   dimension?: MetricFlowDimension['type'] | ColumnField<MetricFlowDimension['type']>;
@@ -51,6 +53,8 @@ interface LatestMetric {
   config?: Record<string, unknown>;
 }
 
+type LatestDimension = MetricFlowDimension & { granularity?: string };
+
 interface DbtModel {
   name: string;
   description?: string;
@@ -58,7 +62,7 @@ interface DbtModel {
   agg_time_dimension?: string;
   primary_entity?: string;
   columns?: Column[];
-  derived_semantics?: { entities?: MetricFlowEntity[]; dimensions?: MetricFlowDimension[] };
+  derived_semantics?: { entities?: MetricFlowEntity[]; dimensions?: LatestDimension[] };
   metrics?: LatestMetric[];
 }
 
@@ -121,11 +125,17 @@ function toLegacySemanticModel(model: DbtModel): MetricFlowSemanticModel {
       ...objects(model.derived_semantics?.entities),
     ],
     dimensions: [
-      ...columns.flatMap((column) => fromColumn(column, column.dimension)),
+      ...columns.flatMap((column) =>
+        fromColumn(column, column.dimension).map((dimension) => ({ ...dimension, granularity: column.granularity })),
+      ),
       ...objects(model.derived_semantics?.dimensions),
-    ],
+    ].map(toLegacyDimension),
     measures: enabled(model.metrics).filter(isAggregation).map(toLegacyMeasure),
   };
+}
+
+function toLegacyDimension({ granularity, ...dimension }: LatestDimension): MetricFlowDimension {
+  return granularity ? { ...dimension, type_params: { time_granularity: granularity } } : dimension;
 }
 
 function fromColumn<Type extends string>(column: Column, field: Type | ColumnField<Type> | undefined) {
@@ -176,6 +186,7 @@ function toLegacyMetric(metric: MetricFlowMetric | LatestMetric): MetricFlowMetr
       numerator: metric.numerator,
       denominator: metric.denominator,
       cumulative_type_params: {
+        metric: metric.input_metric,
         window: metric.window,
         grain_to_date: metric.grain_to_date,
         period_agg: metric.period_agg,

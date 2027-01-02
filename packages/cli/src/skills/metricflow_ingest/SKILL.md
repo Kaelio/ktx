@@ -23,12 +23,12 @@ A MetricFlow `semantic_model` maps to an SL source; MetricFlow `measures` map to
 | `metrics: [{ type: simple, filter: <jinja> }]` | **New measure** on the same source, with the filter translated to SQL and attached via `filter:` | Translate Jinja `{{ Dimension('x__y') }}` to the column name `y`. `metric_time` is the `agg_time_dimension` of the measure, or else of its semantic model. `.grain('month')` is `DATE_TRUNC('month', y)`. |
 | `metrics: [{ type: derived, type_params: { expr, metrics } }]` | **Derived measure** on the source that owns the referenced measures, with `expr:` referencing measure names | All inputs must resolve to ONE semantic model. If they span models, ktx import skips the metric with a warning; write a standalone SQL source instead (Example 3), never a derived measure on one source. |
 | `metrics: [{ type: ratio, type_params: { numerator, denominator } }]` | Same as derived; `expr: "numerator / NULLIF(denominator, 0)"` if no explicit expr | Safe-division by default. |
-| `filter:` on an input (`numerator: { name, filter }`, `metrics: [{ name, filter }]`) | **Extra measure** `<metric>__<numerator\|denominator\|alias>` with `expr: <input measure>` and `filter:`; the metric's `expr:` uses it | Without it, a filtered share reads 100%. The import already writes these; keep them. |
-| `filter:` on a derived or ratio metric | `filter:` on the derived measure | It applies to every input. |
+| `filter:` on an input (`numerator: { name, filter }`, `metrics: [{ name, filter }]`) | **Extra measure** `<metric>__<numerator\|denominator\|alias>` with `expr: <input measure>` and `filter:`; the metric's `expr:` uses it | Without it, a filtered share reads 100%. If the input is a cumulative metric, the extra measure is a copy of it with the filter added, because ktx can't filter a measure that has a window. The import already writes these; keep them. |
+| `filter:` on a derived or ratio metric | `filter:` on the derived measure | It applies to every input. If one is a cumulative metric, put the filter on an extra measure for each input instead. |
 | `{{ Metric('x', ...) }}` inside a `filter:` | **Standalone** source that first computes the referenced metric (e.g. a count per entity), then filters on it; never write the bare metric name | ktx cannot evaluate a metric inside a measure filter. The import skips the metric, and the metrics that use it, with a warning. |
 | `non_additive_dimension: { name, window_choice, window_groupings }` on a measure | **Standalone** source that keeps every row and adds a boolean flag per period you need — `is_last = day = MAX(day) OVER (PARTITION BY <window_groupings>)` for the latest overall, `is_last_in_month = day = MAX(day) OVER (PARTITION BY <window_groupings>, DATE_TRUNC('month', day))` for per month (use `MIN` when `window_choice` is `min`) — then one measure per period, filtered on its flag, whose description says which period to group by. One measure cannot serve day, week and month at once. | `window_choice` is required; dbt refuses the measure without it. Never write it as a plain measure: a daily balance would be added up once for every day. The import skips it and the metrics that use it. |
 | `agg: percentile` without a `percentile` | **Do not write** it, nor the metrics that use it | dbt refuses to run it. Never guess the median. The import skips it with a warning. |
-| `metrics: [{ type: cumulative, type_params: { window, grain_to_date } }]` | **Standalone** source that sums each trailing window on a day-by-dimension grid; reference the resulting column as a normal measure | The import doesn't use the `window:` and `grain_to_date:` fields of ktx measures yet. |
+| `metrics: [{ type: cumulative, type_params: { window, grain_to_date } }]` | **New measure** on the same source: the `expr:` of the input measure, plus `window:` or `grain_to_date:`, and `time_column:` set to the column of the `agg_time_dimension` | The import already writes these; keep them. It skips the ones that ktx can't express, see [Cumulative metrics](#cumulative-metrics). |
 | `offset_window:` or `offset_to_grain:` on an input of a derived metric | **Standalone** source with SQL that puts each period and the earlier one it is compared with on the same row | Never drop the offset: `(revenue - revenue) / revenue` is always 0. |
 | `metrics: [{ type: conversion }]` | **Flag for human** - do NOT write. Emit a wiki note describing the intended semantics. | No ktx equivalent in v1. |
 | Metric not mappable | Wiki page `<metric_name>-definition.md` with the full YAML body quoted | Capture the intent even if we can't emit SL. |
@@ -115,42 +115,61 @@ probe.
 
 After every `sl_write_source`, call `sl_validate`. The warehouse will reject invented columns with `Unrecognized name: <name>` - treat as a hard failure and re-read the schema.
 
-## Cumulative metrics - sql-standalone fallback
+## Cumulative metrics
 
-The import doesn't use the `window:` and `grain_to_date:` fields of ktx measures yet. Translate a MetricFlow cumulative metric to a standalone SL source that sums each trailing window on a day-by-dimension grid, so the value is right per day and per dimension even when a dimension has no rows on a day:
+A cumulative metric with a `window` or `grain_to_date` is a measure. The import already writes it, with its filters:
 
 ```yaml
 # MetricFlow input:
 metrics:
-  - name: cum_revenue_7d
+  - name: revenue_7d
     type: cumulative
     type_params:
       measure: gross_amount
-      window: 7 days
+      cumulative_type_params: { window: 7 days }
 ```
 
 ```yaml
-# ktx standalone output:
-name: cum_revenue_7d
+# ktx measure on the source of gross_amount:
+- {name: revenue_7d, expr: "sum(amount)", time_column: ordered_at, window: 7 days}
+```
+
+By week, month, quarter or year, ktx gives the value of the last day of each period. dbt gives the value of the first day unless the metric sets `period_agg: last`. Say so in the measure's description if the metric doesn't set `period_agg`.
+
+### What still needs a SQL source
+
+The import skips these with a warning, and the metrics that use them:
+
+- No `window` and no `grain_to_date`: a running total since the start.
+- A window in hours or in a custom granularity.
+- `period_agg: first` or `period_agg: average`.
+- A time dimension whose `expr` is not a column, or whose column is missing in the scanned table or wasn't scanned as `time`, such as a date stored as text.
+- A window in a shorter unit than the grain of the time dimension, such as 40 days of monthly rows.
+- A filter on the metric's own time dimension or `metric_time`. dbt uses it to choose the days to show, each with its whole window. In a measure's `filter:` it would leave rows out of the window.
+
+Translate them to a standalone SL source that calculates the value of each day on a day-by-dimension grid, so it is right per day and per dimension even when a dimension has no rows on a day. For a running total:
+
+```yaml
+name: revenue_to_date
 source_type: sql
 sql: |
-  SELECT d.day AS day, r.region AS region, SUM(o.amount) AS cum_revenue_7d
+  SELECT d.day AS day, r.region AS region, SUM(o.amount) AS revenue_to_date
   FROM (SELECT DISTINCT CAST(ordered_at AS DATE) AS day FROM analytics.orders) d
   CROSS JOIN (SELECT DISTINCT region FROM analytics.orders) r
   LEFT JOIN analytics.orders o
     ON (o.region = r.region OR (o.region IS NULL AND r.region IS NULL))
-   AND CAST(o.ordered_at AS DATE) BETWEEN d.day - INTERVAL '6' DAY AND d.day
+   AND CAST(o.ordered_at AS DATE) <= d.day
   GROUP BY d.day, r.region
 grain: [day, region]
 columns:
   - {name: day, type: time, role: time}
   - {name: region, type: string}
-  - {name: cum_revenue_7d, type: number}
+  - {name: revenue_to_date, type: number}
 measures:
-  - {name: cum_revenue_7d, expr: "sum(cum_revenue_7d)"}
+  - {name: revenue_to_date, expr: "sum(revenue_to_date)"}
 ```
 
-A `7 days` window is the current day plus the 6 before it, so the join spans `INTERVAL '6' DAY`, not 7. The day-by-dimension grid keeps a dimension value with no rows on a day from dropping out of its window. Always group a query by `day` or filter it to one day: summing across days counts the same orders in every window they fall into. Days with no orders in any dimension are missing unless the day list comes from a calendar table. Match a dimension's NULLs in the join (`o.region = r.region OR (o.region IS NULL AND r.region IS NULL)`), or rows with a null value drop out. The source answers correctly only along the dimensions in its grid (here `region`) and its `day` grain.
+For a window, also give the join a start. A `7 days` window is the current day plus the 6 before it, so the start is `d.day - INTERVAL '6' DAY`, not 7. The day-by-dimension grid keeps a dimension value with no rows on a day from dropping out of its window. Always group a query by `day` or filter it to one day: summing across days counts the same orders in every window they fall into. Days with no orders in any dimension are missing unless the day list comes from a calendar table. Match a dimension's NULLs in the join (`o.region = r.region OR (o.region IS NULL AND r.region IS NULL)`), or rows with a null value drop out. The source answers correctly only along the dimensions in its grid (here `region`) and its `day` grain.
 
 Pick the time column based on the semantic_model's `defaults.agg_time_dimension` (e.g. `ordered_at`). If the MetricFlow config omits it, probe the base table for time-typed columns and choose the most obvious. After writing the standalone SQL source, call `emit_unmapped_fallback` with `rawPath` set to the MetricFlow file path, `reason: "cumulative_metric_unsupported"`, and `fallback: "sql_standalone"`.
 

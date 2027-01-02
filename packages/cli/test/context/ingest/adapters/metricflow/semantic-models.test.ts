@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { composeOverlay } from '../../../../../src/context/sl/semantic-layer.service.js';
+import { sourceDefinitionSchema } from '../../../../../src/context/sl/schemas.js';
 import type { SemanticLayerSource } from '../../../../../src/context/sl/types.js';
 import type { ParsedMetricflowRelationship, ParsedSemanticModel } from '../../../../../src/context/ingest/adapters/metricflow/deep-parse.js';
 import {
@@ -47,6 +48,28 @@ const ordersModel: ParsedSemanticModel = {
 describe('metricflow semantic model mapping', () => {
   it('normalizes source names the same way the server importer did', () => {
     expect(toKebabCaseMetricflowName('Fct Orders!')).toBe('fct-orders');
+  });
+
+  it('writes the window of a cumulative metric', () => {
+    const windows = [
+      { time_column: 'ordered_at', window: '7 days' },
+      { time_column: 'ordered_at', grain_to_date: 'month' },
+    ];
+    const measures = windows.map((window) => ({
+      type: 'simple' as const,
+      name: 'revenue',
+      column: 'amount',
+      aggregation: 'sum' as const,
+      filter: "status = 'completed'",
+      window,
+    }));
+
+    const source = mapSemanticModelToSource({ ...ordersModel, measures }, 'analytics.orders');
+
+    expect(source.measures).toEqual(
+      windows.map((window) => ({ name: 'revenue', expr: 'sum(amount)', filter: "status = 'completed'", ...window })),
+    );
+    expect(sourceDefinitionSchema.parse(source).measures).toEqual(source.measures);
   });
 
   it('maps a parsed semantic model to a SemanticLayerSource', () => {

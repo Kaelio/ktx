@@ -105,6 +105,29 @@ Ingests MetricFlow semantic models and metric definitions. Useful when your team
 - Semantic model definitions (entities, dimensions, measures)
 - Cross-model metric definitions
 - Entity relationships between models, inferred from matching foreign and primary entities
+- Cumulative metrics, and the ratio and derived metrics that use them
+
+### Cumulative metrics
+
+A cumulative metric with a `window` or `grain_to_date` becomes a measure with a
+[rolling window or total to date](/docs/guides/writing-context#rolling-windows-and-totals-to-date).
+Its `time_column` is the column of the metric's `agg_time_dimension`.
+
+By day, **ktx** gives the same numbers as dbt. By a longer period than the grain
+of the time dimension, such as by month, **ktx** gives the value of the last day
+of the period. dbt does the same with `period_agg: last`, but gives the value of
+the first day if the metric doesn't set `period_agg`.
+
+These metrics are skipped with a warning, because they would fail or get a
+different number:
+
+- `period_agg` is `first` or `average`
+- There is no `window` or `grain_to_date`, which is a running total since the start
+- The window is in hours, or in a custom granularity
+- The window has a shorter unit than the time dimension, such as 40 days of monthly rows
+- The time dimension is an SQL expression instead of a column
+- The time column is missing in the scanned table or isn't a date or timestamp there, such as a date stored as text
+- A filter uses the metric's own time dimension
 
 ### Connection config
 

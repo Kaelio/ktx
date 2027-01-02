@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { MetricFlowParseResult } from '../../../../../src/context/ingest/adapters/metricflow/deep-parse.js';
+import {
+  parseMetricflowFiles,
+  type MetricFlowParseResult,
+} from '../../../../../src/context/ingest/adapters/metricflow/deep-parse.js';
 import { importMetricflowSemanticModels } from '../../../../../src/context/ingest/adapters/metricflow/import-semantic-models.js';
 
 const DBT_SYSTEM_EMAIL = ['system@kae', 'lio.dev'].join('');
@@ -353,6 +356,90 @@ describe('importMetricflowSemanticModels', () => {
     expect(written[0]).not.toHaveProperty('columns');
     expect(result.sourcesUpdated).toBe(1);
     expect(result.relationshipsImported).toBe(1);
+  });
+
+  describe('time columns of cumulative metrics', () => {
+    const project = `
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    defaults: { agg_time_dimension: ordered_at }
+    dimensions:
+      - { name: region, type: categorical }
+      - { name: ordered_at, type: time, type_params: { time_granularity: day } }
+      - { name: shipped_at, type: time, type_params: { time_granularity: day } }
+    measures:
+      - { name: total, agg: sum, expr: amount }
+      - { name: shipped_total, agg: sum, expr: amount, agg_time_dimension: shipped_at }
+  - name: visits
+    model: ref('visits')
+    measures: [{ name: visit_count, agg: count, expr: id }]
+metrics:
+  - { name: share, type: ratio, type_params: { numerator: eu_share, denominator: shipped_7d } }
+  - { name: revenue_7d, type: cumulative, type_params: { measure: total, window: 7 days } }
+  - { name: shipped_7d, type: cumulative, type_params: { measure: shipped_total, window: 7 days } }
+  - name: eu_share
+    type: ratio
+    type_params:
+      numerator: { name: revenue_7d, filter: "{{ Dimension('order__region') }} = 'EU'" }
+      denominator: revenue_7d
+  - { name: visits, type: simple, type_params: { measure: visit_count } }
+  - { name: revenue_per_visit, type: ratio, type_params: { numerator: revenue_7d, denominator: visits } }
+`;
+
+    async function importWithColumns(columns: Array<{ name: string; type: string }>) {
+      const manifest = { name: 'orders', table: 'orders', grain: [], columns, measures: [], joins: [] };
+      const semanticLayerService = {
+        forWorktree: vi.fn(),
+        findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+        getManifestEntry: vi.fn().mockResolvedValue(manifest),
+        isManifestBacked: vi.fn().mockImplementation(async (_connectionId, name) => name === 'orders'),
+        loadAllSources: vi.fn().mockResolvedValue({ sources: [manifest], loadErrors: [] }),
+        loadSource: vi.fn().mockResolvedValue(null),
+        writeSource: vi.fn().mockResolvedValue({ warnings: [] }),
+      };
+      const result = await importMetricflowSemanticModels(
+        { semanticLayerService },
+        {
+          connectionId: 'warehouse-1',
+          parseResult: parseMetricflowFiles([{ path: 'orders.yml', content: project }]),
+          hostTables: [],
+        },
+      );
+      const measures: Array<{ name: string; time_column?: string }> = semanticLayerService.writeSource.mock.calls[0][1].measures;
+      return { warnings: result.warnings, measures };
+    }
+
+    it('uses the name from the scanned table', async () => {
+      const { warnings, measures } = await importWithColumns([
+        { name: 'ORDERED_AT', type: 'time' },
+        { name: 'SHIPPED_AT', type: 'string' },
+        { name: 'shipped_at', type: 'time' },
+      ]);
+
+      expect(measures.filter((measure) => measure.time_column)).toMatchObject([
+        { name: 'revenue_7d', time_column: 'ORDERED_AT' },
+        { name: 'shipped_7d', time_column: 'shipped_at' },
+        { name: 'eu_share__numerator', time_column: 'ORDERED_AT' },
+      ]);
+      expect(measures.map(({ name }) => name)).toEqual(expect.arrayContaining(['eu_share', 'share']));
+      expect(warnings).toEqual([expect.stringContaining("Metric 'revenue_per_visit': inputs span multiple semantic models")]);
+    });
+
+    it.each([
+      ['a text column', [{ name: 'ORDERED_AT', type: 'string' }], "was scanned as string, not as time"],
+      ['a missing column', [], 'is not in the scanned table'],
+    ])('skips the metric, and the ones that use it, for %s', async (_case, columns, problem) => {
+      const { warnings, measures } = await importWithColumns([{ name: 'shipped_at', type: 'time' }, ...columns]);
+
+      expect(measures.map(({ name }) => name)).toEqual(['total', 'shipped_total', 'shipped_7d']);
+      expect(warnings).toEqual([
+        `Metric 'revenue_7d': its time column 'ordered_at' ${problem}, skipped`,
+        `Metric 'eu_share': its time column 'ordered_at' ${problem}, skipped`,
+        `Metric 'share': its time column 'ordered_at' ${problem}, skipped`,
+        "Metric 'revenue_per_visit': it uses 'revenue_7d', which is not supported, skipped",
+      ]);
+    });
   });
 
   it('drops joins whose keys are absent from manifest-backed source columns', async () => {

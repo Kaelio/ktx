@@ -174,7 +174,7 @@ describe("dbt's latest semantic layer spec", () => {
     const latest = parse(LATEST);
 
     expect(latest.semanticModels.map((model) => [model.name, model.modelRef, model.measures.length])).toEqual([
-      ['orders', 'fct_orders', 9],
+      ['orders', 'fct_orders', 10],
       ['dim_customers', 'dim_customers', 1],
     ]);
     expect(latest.relationships).toHaveLength(1);
@@ -209,6 +209,35 @@ models:
     expect(result.semanticModels[0].measures).toMatchObject([
       { name: 'shipped', filter: "shipped_on > '2026-01-01'" },
       { name: 'ordered', filter: "ordered_at > '2026-01-01'" },
+    ]);
+  });
+
+  it('reads the input metric of a cumulative metric with its filters', () => {
+    const result = parse(`
+models:
+  - name: orders
+    semantic_model: true
+    agg_time_dimension: ordered_at
+    columns:
+      - { name: ordered_at, granularity: day, dimension: time }
+      - { name: month, granularity: month, dimension: time }
+    metrics:
+      - { name: eu_paid_7d, type: cumulative, window: 7 days, input_metric: { name: paid, filter: region = 'EU' } }
+      - { name: paid_ytd, type: cumulative, grain_to_date: year, input_metric: paid }
+      - { name: monthly_7d, type: cumulative, window: 7 days, input_metric: monthly }
+      - { name: paid, type: simple, agg: sum, expr: amount, filter: status = 'paid' }
+      - { name: monthly, type: simple, agg: sum, expr: amount, agg_time_dimension: month }
+`);
+
+    expect(result.semanticModels[0].measures.filter(({ type }) => type === 'simple')).toMatchObject([
+      { name: 'paid__unfiltered' },
+      { name: 'monthly' },
+      { name: 'eu_paid_7d', filter: "status = 'paid' AND region = 'EU'", window: { window: '7 days' } },
+      { name: 'paid_ytd', filter: "status = 'paid'", window: { time_column: 'ordered_at', grain_to_date: 'year' } },
+      { name: 'paid', filter: "status = 'paid'" },
+    ]);
+    expect(result.warnings).toEqual([
+      "Metric 'monthly_7d': its window of 7 days is not supported with one date per month, skipped",
     ]);
   });
 

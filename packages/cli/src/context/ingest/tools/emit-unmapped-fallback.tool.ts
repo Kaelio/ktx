@@ -50,7 +50,7 @@ function canonicalDetail(reason: UnmappedFallbackReason, tableRef: string | unde
     case 'parse_error':
       return `${tableClause} could not be parsed.`;
     case 'cumulative_metric_unsupported':
-      return `${tableClause} is a cumulative metric, which is not yet supported as a first-class semantic-layer primitive.`;
+      return `${tableClause} is a cumulative metric that a measure with a window can't express.`;
     case 'conversion_metric_unsupported':
       return `${tableClause} is a conversion metric, which is not yet supported as a first-class semantic-layer primitive.`;
   }
