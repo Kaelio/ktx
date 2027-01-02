@@ -486,6 +486,9 @@ function slQueryNotes(plan: Record<string, unknown> | undefined): string[] {
   if (plan.has_fan_out === true && typeof plan.fan_out_description === 'string') {
     notes.push(plan.fan_out_description);
   }
+  if (Array.isArray(plan.window_notes)) {
+    notes.push(...plan.window_notes.filter((note): note is string => typeof note === 'string'));
+  }
   return notes;
 }
 

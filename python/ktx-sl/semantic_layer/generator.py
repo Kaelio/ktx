@@ -11,6 +11,7 @@ from sqlglot.dialects.dialect import Dialect
 
 from semantic_layer.models import (
     MeasureGroup,
+    MeasureWindow,
     Provenance,
     QueryDimension,
     ResolvedJoin,
@@ -30,6 +31,13 @@ from semantic_layer.parser import (
     source_identifier,
     to_alias,
     value_without_rows,
+)
+from semantic_layer.windows import (
+    TimeFilters,
+    add_days,
+    column_ref,
+    max_days,
+    months_start,
 )
 
 # DIALECT CONVENTION:
@@ -51,6 +59,10 @@ _NO_NESTED_WITH = ("fabric", "tsql")
 # BigQuery's median and percentiles are picked from this many equal steps.
 _BIGQUERY_QUANTILES = 1000
 
+
+# The most days that a query with a window can show, which is 109 years. The dates of
+# some databases don't reach much further.
+_DAYS = 40_000
 
 _NULL_IF_ANY_SIDE_IS = (
     *(exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod, exp.DPipe),
@@ -240,7 +252,7 @@ class SqlGenerator:
         all_dim_keys = self._build_dim_key_exprs(plan, sources)
 
         # Compute per-CTE reachable dimensions
-        per_cte_dims: dict[str, list[dict]] = {}
+        per_cte_dims: dict[tuple[str, MeasureWindow | None], list[dict]] = {}
         for group in plan.measure_groups:
             reachable = []
             for dk in all_dim_keys:
@@ -249,12 +261,12 @@ class SqlGenerator:
                     self._safe_path(group, source) is not None for source in dim_sources
                 ):
                     reachable.append(dk)
-            per_cte_dims[group.source_name] = reachable
+            per_cte_dims[group.key] = reachable
 
         # Validate: every dimension must be reachable from at least one CTE
         for dk in all_dim_keys:
             reachable_from_any = any(
-                any(d["alias"] == dk["alias"] for d in per_cte_dims[g.source_name])
+                any(d["alias"] == dk["alias"] for d in per_cte_dims[g.key])
                 for g in plan.measure_groups
             )
             if not reachable_from_any:
@@ -270,7 +282,7 @@ class SqlGenerator:
         # Shared dimensions: reachable from ALL CTEs (the merge key)
         shared_dim_aliases = None
         for group in plan.measure_groups:
-            aliases = {dk["alias"] for dk in per_cte_dims[group.source_name]}
+            aliases = {dk["alias"] for dk in per_cte_dims[group.key]}
             if shared_dim_aliases is None:
                 shared_dim_aliases = aliases
             else:
@@ -280,16 +292,14 @@ class SqlGenerator:
         # Validate grain consistency: asymmetric dims cause fanout
         if len(plan.measure_groups) > 1:
             for group in plan.measure_groups:
-                cte_dim_aliases = {
-                    dk["alias"] for dk in per_cte_dims[group.source_name]
-                }
+                cte_dim_aliases = {dk["alias"] for dk in per_cte_dims[group.key]}
                 non_shared = cte_dim_aliases - shared_dim_aliases
                 if non_shared:
                     for other_group in plan.measure_groups:
                         if other_group.source_name == group.source_name:
                             continue
                         other_aliases = {
-                            dk["alias"] for dk in per_cte_dims[other_group.source_name]
+                            dk["alias"] for dk in per_cte_dims[other_group.key]
                         }
                         missing_from_other = non_shared - other_aliases
                         if missing_from_other:
@@ -311,13 +321,23 @@ class SqlGenerator:
         tables = {src.table.split(".")[-1] for src in sources.values() if src.table}
         assigned_aliases: set[str] = {*sources, *plan.sources_used, *tables}
         cte_aliases: list[str] = []
+        day_ctes = self._build_day_ctes(plan, sources, assigned_aliases, cte_parts)
         for group in plan.measure_groups:
-            alias = self._unique_cte_alias(
-                to_alias(f"{group.source_name}_agg"), assigned_aliases
-            )
+            name = group.source_name
+            if group.window:
+                name += f"_{group.window.label}"
+            alias = self._unique_cte_alias(to_alias(f"{name}_agg"), assigned_aliases)
             cte_aliases.append(alias)
-            cte_dim_keys = per_cte_dims[group.source_name]
-            cte_sql = self._build_agg_cte(group, plan, sources, cte_dim_keys)
+            cte_dim_keys = per_cte_dims[group.key]
+            days = None
+            if group.window:
+                days = self._unique_cte_alias(
+                    to_alias(f"{name}_rows"), assigned_aliases
+                )
+                shown = day_ctes[group.window.time_column]
+                body = self._build_window_days(group.window, shown)
+                cte_parts.append(f"{days} AS (\n{body}\n)")
+            cte_sql = self._build_agg_cte(group, plan, sources, cte_dim_keys, days)
             cte_parts.append(f"{alias} AS (\n{cte_sql}\n)")
 
         # Fold the per-fact aggregates into one relation, two at a time
@@ -354,6 +374,14 @@ class SqlGenerator:
         select_cols, derived_inline_map = self._build_locality_select(
             plan, result_alias, dim_aliases
         )
+        for time_column, name in plan.as_of_columns.items():
+            last_day = f"(SELECT MAX(ktx_day) FROM {day_ctes[time_column]})"
+            as_date = (
+                f"toDate({last_day})"  # a CAST fails for NULL
+                if self.dialect == "clickhouse"
+                else f"CAST({last_day} AS DATE)"
+            )
+            select_cols.append(f"{as_date} AS {self._quote(name)}")
         parts.append("SELECT\n  " + ",\n  ".join(select_cols))
         parts.append(f"FROM {result_alias}")
 
@@ -387,14 +415,21 @@ class SqlGenerator:
         plan: ResolvedPlan,
         sources: dict[str, SourceDefinition],
         dim_keys: list[dict],
+        days: str | None = None,
     ) -> str:
-        """Build a pre-aggregation CTE for one measure group."""
+        """Build a pre-aggregation CTE for one measure group.
+
+        A group with a window reads its rows once for each day of `days` whose window
+        they are in.
+        """
         parts: list[str] = []
         joins, sources = self._build_joins(self._group_joins(group, plan), sources)
         reachable = {dk["alias"] for dk in dim_keys}
         dim_keys = [
             dk
-            for dk in self._build_dim_key_exprs(plan, sources)
+            for dk in self._build_dim_key_exprs(
+                plan, sources, group.window.time_column if group.window else None, days
+            )
             if dk["alias"] in reachable
         ]
 
@@ -411,13 +446,23 @@ class SqlGenerator:
 
         # FROM the measure's source
         from_ref = self._source_ref(group.source_name, sources)
+        where_filters = plan.where_filters
+        if group.window and days:
+            row_day = f"{days}.ktx_row_day"
+            time = self._time_trunc("day", group.window.time_column)
+            if self.dialect == "bigquery":
+                # Moving a DATE gives a DATETIME.
+                time, row_day = f"CAST({time} AS DATE)", f"CAST({row_day} AS DATE)"
+            on = self._expand_computed_columns(f"{time} = {row_day}", sources)
+            from_ref = f"{days} JOIN {from_ref} ON {on}"
+            where_filters = self._window_conditions(group.window, plan, days)
         parts.append(f"  FROM {from_ref}")
 
         parts.extend(f"  {join}" for join in joins)
 
-        if plan.where_filters:
+        if where_filters:
             where_clauses = [
-                self._qualify_filter(f, sources, plan) for f in plan.where_filters
+                self._qualify_filter(f, sources, plan) for f in where_filters
             ]
             parts.append("  WHERE " + self._and_join(where_clauses))
 
@@ -430,6 +475,134 @@ class SqlGenerator:
         # after the merge to ensure correct semantics across CTEs
 
         return "\n".join(parts)
+
+    def _build_day_ctes(
+        self,
+        plan: ResolvedPlan,
+        sources: dict[str, SourceDefinition],
+        taken: set[str],
+        cte_parts: list[str],
+    ) -> dict[str, str]:
+        """Add a CTE with the days to show for each time column that windows use.
+
+        For a period such as a month, that is its last day. Returns the CTE names.
+        """
+        names: dict[str, str] = {}
+        for group in plan.measure_groups:
+            if group.window is None or group.window.time_column in names:
+                continue
+            if not names:
+                digits = " UNION ALL ".join(
+                    ["SELECT 0 AS d", *(f"SELECT {d}" for d in range(1, 10))]
+                )
+                cte_parts.append(f"ktx_digits AS (\n  {digits}\n)")
+            time_column = group.window.time_column
+            source = group.source_name
+            name = self._unique_cte_alias(to_alias(f"{source}_days"), taken)
+            names[time_column] = name
+            body = self._build_days(time_column, source, plan, sources)
+            cte_parts.append(f"{name} AS (\n{body}\n)")
+        return names
+
+    @staticmethod
+    def _numbers_below(limit: int) -> str:
+        """A subquery with the numbers from 0 up to `limit`, to count days with.
+
+        Cross joins of digits count far enough on every database. Recursive queries stop
+        after 100 steps on SQL Server and 1,000 on MySQL.
+        """
+        places = range(len(str(limit - 1)))
+        number = " + ".join(f"{10**i} * d{i}.d" for i in places)
+        joined = " CROSS JOIN ".join(f"ktx_digits AS d{i}" for i in places)
+        return f"(SELECT {number} AS n FROM {joined} WHERE {number} < {limit})"
+
+    def _build_window_days(self, window: MeasureWindow, shown: str) -> str:
+        """List the days whose rows a window reads, for each day to show.
+
+        Rows then match by their day, which needs one pass over the table.
+        """
+        row_day = add_days(f"{shown}.ktx_day", "-ktx_numbers.n", self.dialect)
+        where = ""
+        if window.to_date or window.unit not in ("day", "week"):
+            start = (
+                self._time_trunc(window.unit, f"{shown}.ktx_day")
+                if window.to_date
+                else months_start(window, f"{shown}.ktx_day", self.dialect)
+            )
+            where = f"\n  WHERE {row_day} >= {start}"
+        numbers = self._numbers_below(min(max_days(window), _DAYS))
+        return (
+            f"  SELECT {shown}.*, {row_day} AS ktx_row_day\n"
+            f"  FROM {shown}\n"
+            f"  CROSS JOIN {numbers} AS ktx_numbers{where}"
+        )
+
+    def _build_days(
+        self,
+        time_column: str,
+        source: str,
+        plan: ResolvedPlan,
+        sources: dict[str, SourceDefinition],
+    ) -> str:
+        """Select the last day of each period to show, counting back from the last row."""
+        filters = TimeFilters(plan.where_filters, time_column, self.dialect)
+        time = self._expand_computed_columns(time_column, sources)
+        # Without rows, ClickHouse's own MAX is 1970-01-01.
+        suffix = "OrNull" if self.dialect == "clickhouse" else ""
+        ends = [f"{self._time_trunc('day', f'MAX{suffix}({time})')} AS last_day"]
+        conditions = filters.on_day("ktx_list.ktx_day")
+        if not filters.has_start():
+            ends.append(
+                f"{self._time_trunc('day', f'MIN{suffix}({time})')} AS first_day"
+            )
+            conditions.insert(0, "ktx_list.ktx_day >= ktx_list.first_day")
+        if self.dialect == "clickhouse":
+            # Counting back to before 1970 ends up in the future.
+            conditions.insert(0, "ktx_list.ktx_day <= ktx_list.last_day")
+        near = [self._expand_computed_columns(f, sources) for f in filters.near_days()]
+        where = f" WHERE {self._and_join(near)}" if near else ""
+        ends_sql = (
+            f"SELECT {', '.join(ends)} FROM {self._source_ref(source, sources)}{where}"
+        )
+        day = add_days("ktx_ends.last_day", "-ktx_numbers.n", self.dialect)
+
+        periods = [
+            self._time_trunc(d.granularity or "day", "ktx_list.ktx_day")
+            for d in self._window_dimensions(plan, time_column)
+        ]
+        cols = [f"{p} AS ktx_period_{i}" for i, p in enumerate(periods, start=1)]
+        cols.append(f"MAX{suffix}(ktx_list.ktx_day) AS ktx_day")
+        parts = [
+            "  SELECT " + ", ".join(cols),
+            "  FROM (",
+            f"    SELECT {day} AS ktx_day, ktx_ends.*",
+            f"    FROM ({ends_sql}) AS ktx_ends",
+            f"    CROSS JOIN {self._numbers_below(_DAYS)} AS ktx_numbers",
+            "  ) AS ktx_list",
+        ]
+        if conditions:
+            parts.append(f"  WHERE {self._and_join(conditions)}")
+        if periods:
+            parts.append(f"  GROUP BY {', '.join(periods)}")
+        return "\n".join(parts)
+
+    def _window_dimensions(
+        self, plan: ResolvedPlan, time_column: str
+    ) -> list[QueryDimension]:
+        """The dimensions on the time column of a window, in the order of the query."""
+        time = column_ref(time_column, self.dialect)
+        return [d for d in plan.dimensions if column_ref(d.field, self.dialect) == time]
+
+    def _window_conditions(
+        self, window: MeasureWindow, plan: ResolvedPlan, days: str
+    ) -> list[str]:
+        """The conditions on the rows of a window, besides having the right day."""
+        filters = TimeFilters(plan.where_filters, window.time_column, self.dialect)
+        return [
+            f"{window.time_column} >= (SELECT MIN(ktx_row_day) FROM {days})",
+            *filters.near_rows(window),
+            *filters.rows,
+        ]
 
     @staticmethod
     def _unique_cte_alias(base: str, taken: set[str]) -> str:
@@ -493,13 +666,24 @@ class SqlGenerator:
         )
 
     def _build_dim_key_exprs(
-        self, plan: ResolvedPlan, sources: dict[str, SourceDefinition]
+        self,
+        plan: ResolvedPlan,
+        sources: dict[str, SourceDefinition],
+        window_time: str | None = None,
+        days: str | None = None,
     ) -> list[dict]:
-        """Build dimension key expressions for aggregate locality CTEs."""
+        """Build dimension key expressions for aggregate locality CTEs.
+
+        With a window, its time column is read from the list of days instead.
+        """
         colliding = self._colliding_dim_leaves(plan.dimensions)
+        periods = self._window_dimensions(plan, window_time) if window_time else []
         result = []
         for dim in plan.dimensions:
-            expr = self._dim_expr(dim, sources)
+            if dim in periods:
+                expr = f"{days}.ktx_period_{periods.index(dim) + 1}"
+            else:
+                expr = self._dim_expr(dim, sources)
             result.append(
                 {"expr": expr, "alias": self._dimension_alias(dim, colliding)}
             )
@@ -514,7 +698,7 @@ class SqlGenerator:
         """Build SELECT columns for the final query over the combined aggregates."""
         cols = [f"{result_alias}.{alias} AS {alias}" for alias in dim_aliases]
 
-        measure_source_map: dict[str, str] = {}
+        measure_source_map: dict[str, tuple[str, MeasureWindow | None]] = {}
         unknown_without_rows: set[str] = set()
         filter_only = {m.name for m in plan.filter_measures}
         for group in plan.measure_groups:
@@ -522,7 +706,7 @@ class SqlGenerator:
                 if m.name in filter_only:
                     continue
                 cols.append(f"{result_alias}.{self._quote(m.name)}")
-                measure_source_map[m.name] = group.source_name
+                measure_source_map[m.name] = group.key
                 if not self._is_zero_without_rows(m):
                     unknown_without_rows.add(m.name)
 
@@ -532,14 +716,14 @@ class SqlGenerator:
         for m in plan.measures:
             if m.is_derived:
                 # Collect all fact sources used by this derived measure
-                dep_facts: set[str] = set()
+                dep_facts: set[tuple[str, MeasureWindow | None]] = set()
                 for d in m.depends_on:
                     if d in measure_source_map:
                         dep_facts.add(measure_source_map[d])
                     elif d in derived_inline_map:
                         # Derived dep — inherit its fact references
                         # (cross-fact if the inlined dep already spans facts)
-                        dep_facts.add("__derived__")
+                        dep_facts.add(("__derived__", None))
                 use_coalesce = len(dep_facts) > 1
                 replacements = {}
                 for dep_name in m.depends_on:
@@ -1267,6 +1451,8 @@ class SqlGenerator:
             # `sum(orders.amount)` is not the predefined sum of the paid orders.
             if measure.provenance == Provenance.VERIFIED and measure.filter:
                 continue
+            if measure.window:
+                continue
             if field_lower == _unquoted(measure.original_expr or measure.expr):
                 return self._quote(measure.name)
 
@@ -1550,7 +1736,7 @@ class SqlGenerator:
         for m in plan.measures + plan.filter_measures:
             value = values[m.name]
             if not m.is_derived:
-                if m.filter is None:
+                if m.filter is None and m.window is None:
                     call = parse_predicate(m.expr, self.dialect)
                     aggregates[aggregate_key(call, self.dialect)] = value
                 names[f"{m.source_name}.{m.name}".lower()] = value

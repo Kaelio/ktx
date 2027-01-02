@@ -759,7 +759,7 @@ describe('createKtxMcpServer', () => {
     );
   });
 
-  it('sl_query default response omits plan and sql but keeps compile-only and fan-out notes', async () => {
+  it('sl_query default response omits plan and sql but keeps compile-only, fan-out and window notes', async () => {
     const fake = makeFakeServer();
     const semanticLayer: KtxSemanticLayerMcpPort = {
       readSource: vi.fn(),
@@ -774,6 +774,7 @@ describe('createKtxMcpServer', () => {
           sources_used: ['orders'],
           has_fan_out: true,
           fan_out_description: 'orders fans out across line_items',
+          window_notes: ['revenue_7d (7 days): the value on the last day that has data.'],
           execution: { mode: 'compile_only', reason: 'No execution adapter configured.' },
         },
       }),
@@ -797,7 +798,11 @@ describe('createKtxMcpServer', () => {
         headers: ['order_count'],
         rows: [],
         totalRows: 0,
-        notes: ['No execution adapter configured.', 'orders fans out across line_items'],
+        notes: [
+          'No execution adapter configured.',
+          'orders fans out across line_items',
+          'revenue_7d (7 days): the value on the last day that has data.',
+        ],
       },
     });
     const structured = (result as { structuredContent: Record<string, unknown> }).structuredContent;

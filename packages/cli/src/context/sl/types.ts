@@ -37,6 +37,9 @@ export interface SemanticLayerSource {
     filter?: string;
     segments?: string[];
     description?: string;
+    window?: string;
+    grain_to_date?: string;
+    time_column?: string;
   }>;
   segments?: Array<{
     name: string;

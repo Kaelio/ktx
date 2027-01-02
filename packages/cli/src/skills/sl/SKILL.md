@@ -157,6 +157,12 @@ measures:
 - `filter` (optional): SQL predicate applied as a WHERE clause specific to this measure.
 - `segments` (optional): names of segments defined on the same source. The engine AND-composes each segment's `expr` into this measure's effective filter.
 
+- `window` (optional): a rolling window such as `7 days` or `1 month`. The value for a day reads the rows of that day and the days before it in the window.
+- `grain_to_date` (optional): `week`, `month`, `quarter`, or `year`. The value for a day reads the rows since that period started, as for month to date. Use `window` or `grain_to_date`, not both.
+- `time_column` (optional): the `time` column of a `window` or `grain_to_date`. Needed if the source has several and no default one.
+
+Query a measure with a window by `day` for the daily series. By a longer grain such as `month`, it is the value on the last day of each period. Without a time dimension, it is the value on the last day with data, which the result returns in `<time_column>_as_of`. Filters on the time column choose the days to show, so don't widen them to cover the window.
+
 Use `safe_divide(num, den)` for ratio measures to avoid division by zero.
 
 ### Segments

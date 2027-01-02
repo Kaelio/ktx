@@ -28,7 +28,7 @@ A MetricFlow `semantic_model` maps to an SL source; MetricFlow `measures` map to
 | `{{ Metric('x', ...) }}` inside a `filter:` | **Standalone** source that first computes the referenced metric (e.g. a count per entity), then filters on it; never write the bare metric name | ktx cannot evaluate a metric inside a measure filter. The import skips the metric, and the metrics that use it, with a warning. |
 | `non_additive_dimension: { name, window_choice, window_groupings }` on a measure | **Standalone** source that keeps every row and adds a boolean flag per period you need — `is_last = day = MAX(day) OVER (PARTITION BY <window_groupings>)` for the latest overall, `is_last_in_month = day = MAX(day) OVER (PARTITION BY <window_groupings>, DATE_TRUNC('month', day))` for per month (use `MIN` when `window_choice` is `min`) — then one measure per period, filtered on its flag, whose description says which period to group by. One measure cannot serve day, week and month at once. | `window_choice` is required; dbt refuses the measure without it. Never write it as a plain measure: a daily balance would be added up once for every day. The import skips it and the metrics that use it. |
 | `agg: percentile` without a `percentile` | **Do not write** it, nor the metrics that use it | dbt refuses to run it. Never guess the median. The import skips it with a warning. |
-| `metrics: [{ type: cumulative, type_params: { window, grain_to_date } }]` | **Standalone** source that sums each trailing window on a day-by-dimension grid; reference the resulting column as a normal measure | ktx SL has no first-class cumulative primitive (spec Non-goals). |
+| `metrics: [{ type: cumulative, type_params: { window, grain_to_date } }]` | **Standalone** source that sums each trailing window on a day-by-dimension grid; reference the resulting column as a normal measure | The import doesn't use the `window:` and `grain_to_date:` fields of ktx measures yet. |
 | `offset_window:` or `offset_to_grain:` on an input of a derived metric | **Standalone** source with SQL that puts each period and the earlier one it is compared with on the same row | Never drop the offset: `(revenue - revenue) / revenue` is always 0. |
 | `metrics: [{ type: conversion }]` | **Flag for human** - do NOT write. Emit a wiki note describing the intended semantics. | No ktx equivalent in v1. |
 | Metric not mappable | Wiki page `<metric_name>-definition.md` with the full YAML body quoted | Capture the intent even if we can't emit SL. |
@@ -117,7 +117,7 @@ After every `sl_write_source`, call `sl_validate`. The warehouse will reject inv
 
 ## Cumulative metrics - sql-standalone fallback
 
-ktx SL has no first-class `window:` or `grain_to_date:` primitive in v1 (spec Non-goals). Translate a MetricFlow cumulative metric to a standalone SL source that sums each trailing window on a day-by-dimension grid, so the value is right per day and per dimension even when a dimension has no rows on a day:
+The import doesn't use the `window:` and `grain_to_date:` fields of ktx measures yet. Translate a MetricFlow cumulative metric to a standalone SL source that sums each trailing window on a day-by-dimension grid, so the value is right per day and per dimension even when a dimension has no rows on a day:
 
 ```yaml
 # MetricFlow input:

@@ -144,6 +144,26 @@ describe('composeOverlay', () => {
     expect(composed.measures[0].segments).toEqual(['byol']);
   });
 
+  it('keeps the window of a measure, also for the query engine', () => {
+    const measures = [
+      { name: 'labs_7d', expr: 'count(*)', window: '7 days', time_column: 'created_at' },
+      { name: 'labs_mtd', expr: 'count(*)', grain_to_date: 'month' },
+    ];
+    const composed = composeOverlay(baseTable, { name: 'fct_labs', measures });
+    expect(composed.measures).toEqual(measures);
+    expect(toResolvedWire(composed).measures).toEqual(measures);
+  });
+
+  it.each([
+    [{ window: '7' }, /must be like '7 days'/],
+    [{ window: '12 hours' }, /must be like '7 days'/],
+    [{ window: '7 days', grain_to_date: 'month' }, /mutually exclusive/],
+    [{ time_column: 'created_at' }, /needs a 'window' or 'grain_to_date'/],
+  ])('rejects the window fields %j', (fields, message) => {
+    const overlay = { name: 'fct_labs', measures: [{ name: 'labs', expr: 'count(*)', ...fields }] };
+    expect(() => composeOverlay(baseTable, overlay)).toThrow(message);
+  });
+
   it('leaves base segments unchanged when overlay does not specify segments', () => {
     const baseWithSegments: SemanticLayerSource = {
       ...baseTable,
