@@ -84,6 +84,15 @@ def column_ref(expr: str, dialect: str) -> tuple[str, str] | None:
     return (node.table, node.name) if isinstance(node, exp.Column) else None
 
 
+def is_column(node: exp.Expression, source: str, name: str) -> bool:
+    """Whether `node` is this column. A name without quotes can have any case."""
+    if not isinstance(node, exp.Column) or node.table not in ("", source):
+        return False
+    if node.this.args.get("quoted"):
+        return node.name == name
+    return node.name.lower() == name.lower()
+
+
 class TimeFilters:
     """The filters of a query that read the time column of a window."""
 
@@ -107,12 +116,7 @@ class TimeFilters:
                 self.days.append(f)
 
     def _is_time(self, node: exp.Expression) -> bool:
-        return (
-            isinstance(node, exp.Column)
-            and self._time is not None
-            and node.name == self._time[1]
-            and node.table in ("", self._time[0])
-        )
+        return self._time is not None and is_column(node, *self._time)
 
     def on_day(self, day: str) -> list[str]:
         """The time filters, applied to a day of the list."""

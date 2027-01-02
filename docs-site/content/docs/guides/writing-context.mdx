@@ -254,6 +254,10 @@ measures:
 | By `week`, `month`, `quarter`, or `year` | The value on the last day of each period. |
 | Without a time dimension | The value on the last day. The result has that day in a column such as `order_date_as_of`. |
 
+Give the time column a `granularity` for this. An expression such as
+`date_trunc('month', order_date)` as a dimension is an error, because it would
+split the rows of a window by their own month.
+
 The last day is the last one with rows in the table, before any filters other
 than those on the time column. A region without recent orders therefore doesn't
 show an old window as its current one.

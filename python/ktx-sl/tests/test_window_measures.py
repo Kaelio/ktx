@@ -188,6 +188,7 @@ def test_hidden_time_column_is_not_returned():
             {"2026-01-19": 70, "2026-01-20": 60},
         ),
         ([f"date({TIME}) = '2026-01-20'"], {"2026-01-20": 60}),
+        (["ORDERED_AT >= '2026-02-10'"], {"2026-02-10": 70}),
         ([f"'2026-02-09 00:00:00' <= {TIME}"], {"2026-02-09": 70, "2026-02-10": 70}),
         # No day after the last one with rows.
         (
@@ -315,14 +316,29 @@ def test_reads_only_the_rows_that_the_days_need():
             {"filters": [f"{TIME} > '2026-01-18' or orders.region = 'US'"]},
             "can't also read other columns",
         ),
-        ({"filters": ["orders.day >= '2026-01-18'"]}, "computed from the same column"),
-        ({"dimensions": ["orders.day"]}, "computed from the same column"),
+        ({"filters": ["orders.day >= '2026-01-18'"]}, "Use 'orders.ordered_at'."),
+        ({"dimensions": ["orders.day"]}, "with a granularity"),
+        ({"dimensions": [f"date_trunc('month', {TIME})"]}, "with a granularity"),
+        ({"dimensions": ["date_trunc('month', ORDERED_AT)"]}, "with a granularity"),
+        ({"dimensions": [f"cast({TIME} as date)"]}, "with a granularity"),
+        (
+            {
+                "dimensions": [
+                    {"field": f"cast({TIME} as date)", "granularity": "month"}
+                ]
+            },
+            "with a granularity",
+        ),
+        (
+            {"dimensions": [DAY, f"orders.region || extract(year from {TIME})"]},
+            "with a granularity",
+        ),
     ],
 )
 def test_rejects_what_can_not_choose_days(query, message):
     sources = _sources()
     sources["orders"]["columns"].append(
-        {"name": "day", "type": "string", "expr": "date(ordered_at)"}
+        {"name": "day", "type": "string", "expr": "date(ORDERED_AT)"}
     )
     engine = make_engine(sources)
     with pytest.raises(ValueError, match=message):

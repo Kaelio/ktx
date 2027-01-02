@@ -37,7 +37,7 @@ from semantic_layer.parser import (
     source_identifier,
     to_alias,
 )
-from semantic_layer.windows import TimeFilters, column_ref
+from semantic_layer.windows import TimeFilters, column_ref, is_column
 
 # DIALECT CONVENTION:
 #   User-authored measure `expr`, `filter`, and computed-column fragments must
@@ -333,10 +333,13 @@ class QueryPlanner:
             if group.window is None:
                 continue
             TimeFilters(where_filters, group.window.time_column, self.dialect)
+            on_time = self._time_dimensions(group.window, dimensions)
             self._reject_related_columns(
-                group.window.time_column, [d.field for d in dimensions] + where_filters
+                group.window.time_column,
+                [d.field for d in dimensions if d not in on_time],
+                where_filters,
             )
-            for d in self._time_dimensions(group.window, dimensions):
+            for d in on_time:
                 grain = d.granularity or ""
                 if grain not in _DAY_OR_LONGER and not grain.startswith("week_"):
                     names = ", ".join(m.name for m in group.measures)
@@ -346,30 +349,46 @@ class QueryPlanner:
                         f"whole day. Give {d.field} a granularity of day or longer."
                     )
 
-    def _reject_related_columns(self, time_column: str, exprs: list[str]) -> None:
-        """Reject a column computed from the same one as the time column of a window.
+    def _reject_related_columns(
+        self, time_column: str, dimensions: list[str], filters: list[str]
+    ) -> None:
+        """Reject what would split or leave out the rows of a window by their own time.
 
-        A filter on `order_day` would leave out rows of a window on `ordered_at`.
+        That is the time column inside an expression of a dimension, and any column
+        computed from the same one: a filter on `order_day` for a window on `ordered_at`.
         """
         source_name, column = column_ref(time_column, self.dialect) or ("", "")
         actual_name = self.graph.alias_map.get(source_name, source_name)
-        computed = {c.name: c.expr for c in self.sources[actual_name].columns if c.expr}
+        computed = {
+            c.name.lower(): c.expr
+            for c in self.sources[actual_name].columns
+            if c.expr is not None
+        }
 
         def _base(name: str) -> set[str]:
+            name = name.lower()
             if name not in computed:
                 return {name}
             tree = parse_predicate(computed[name], self.dialect)
-            return {name} | {c.name for c in tree.find_all(exp.Column)}
+            return {name} | {c.name.lower() for c in tree.find_all(exp.Column)}
 
-        for expr in exprs:
+        exprs = [(d, True) for d in dimensions] + [(f, False) for f in filters]
+        for expr, is_dimension in exprs:
             for node in parse_predicate(expr, self.dialect).find_all(exp.Column):
-                if node.table in ("", source_name) and node.name != column:
-                    if _base(node.name) & _base(column):
-                        raise ValueError(
-                            f"'{node.sql(self.dialect)}' can't be used with a measure "
-                            f"that has a window on '{time_column}', because both are "
-                            f"computed from the same column. Use '{time_column}'."
-                        )
+                if node.table not in ("", source_name):
+                    continue
+                is_time = is_column(node, source_name, column)
+                if is_time and not is_dimension:
+                    continue  # it chooses the days to show
+                if is_time or _base(node.name) & _base(column):
+                    advice = f"Use '{time_column}'"
+                    if is_dimension:
+                        advice += " with a granularity such as 'day' or 'month'"
+                    raise ValueError(
+                        f"'{expr}' can't be used with a measure that has a window on "
+                        f"'{time_column}', because it reads the time of each row in the "
+                        f"window instead of the day that is shown. {advice}."
+                    )
 
     def _time_dimensions(
         self, window: MeasureWindow, dimensions: list[QueryDimension]

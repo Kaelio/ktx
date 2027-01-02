@@ -161,7 +161,7 @@ measures:
 - `grain_to_date` (optional): `week`, `month`, `quarter`, or `year`. The value for a day reads the rows since that period started, as for month to date. Use `window` or `grain_to_date`, not both.
 - `time_column` (optional): the `time` column of a `window` or `grain_to_date`. Needed if the source has several and no default one.
 
-Query a measure with a window by `day` for the daily series. By a longer grain such as `month`, it is the value on the last day of each period. Without a time dimension, it is the value on the last day with data, which the result returns in `<time_column>_as_of`. Filters on the time column choose the days to show, so don't widen them to cover the window.
+Query a measure with a window by its time column with `granularity: day` for the daily series; an expression such as `date_trunc('month', ordered_at)` as a dimension is an error. By a longer grain such as `month`, it is the value on the last day of each period. Without a time dimension, it is the value on the last day with data, which the result returns in `<time_column>_as_of`. Filters on the time column choose the days to show, so don't widen them to cover the window.
 
 Use `safe_divide(num, den)` for ratio measures to avoid division by zero.
 
