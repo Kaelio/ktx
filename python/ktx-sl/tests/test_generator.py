@@ -2268,10 +2268,13 @@ def test_mysql_granularity_keeps_the_hour(make_engine_factory, granularity, expe
     "dialect,expected",
     [
         ("bigquery", "DATE_TRUNC(events.ts, WEEK(MONDAY))"),
-        ("tsql", "DATETRUNC(ISO_WEEK, events.ts)"),
+        # Snowflake TIMESTAMP_TZ and SQL Server DATETIMEOFFSET are cast offset-free
+        # first, so rows in one period share a period start (see _offset_free).
+        ("tsql", "DATETRUNC(ISO_WEEK, CAST(events.ts AS DATETIME2))"),
         (
             "snowflake",
-            "DATEADD(DAY, 1 - DAYOFWEEKISO(events.ts), DATE_TRUNC('DAY', events.ts))",
+            "DATEADD(DAY, 1 - DAYOFWEEKISO(CAST(events.ts AS TIMESTAMPNTZ)), "
+            "DATE_TRUNC('DAY', CAST(events.ts AS TIMESTAMPNTZ)))",
         ),
     ],
 )
