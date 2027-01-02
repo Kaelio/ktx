@@ -136,6 +136,7 @@ const sourceAdapterByDriver = new Map<string, string>([
   ['local_metabase', 'metabase'],
   ['looker', 'looker'],
   ['notion', 'notion'],
+  ['confluence', 'confluence'],
   ['gdrive', 'gdrive'],
   ['metricflow', 'metricflow'],
   ['dbt', 'dbt'],
