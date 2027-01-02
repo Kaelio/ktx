@@ -808,12 +808,13 @@ class SqlGenerator:
                     continue
                 cols.append(f"{result_alias}.{self._quote(m.name)}")
                 measure_source_map[m.name] = group.key
-                if not self._is_zero_without_rows(m):
+                if not self._is_zero_without_rows(m, plan):
                     unknown_without_rows.add(m.name)
 
         # Derived measures — wrap cross-fact refs in COALESCE: a fact without the group is NULL.
         # Process in order (topological) so that derived-of-derived gets inlined.
         derived_inline_map: dict[str, str] = {}  # measure_name → fully inlined expr
+        derived_facts: dict[str, set[tuple[str, MeasureWindow | None]]] = {}
         for m in plan.measures:
             if m.is_derived:
                 # Collect all fact sources used by this derived measure
@@ -821,10 +822,9 @@ class SqlGenerator:
                 for d in m.depends_on:
                     if d in measure_source_map:
                         dep_facts.add(measure_source_map[d])
-                    elif d in derived_inline_map:
-                        # Derived dep — inherit its fact references
-                        # (cross-fact if the inlined dep already spans facts)
-                        dep_facts.add(("__derived__", None))
+                    elif d in derived_facts:
+                        dep_facts |= derived_facts[d]
+                derived_facts[m.name] = dep_facts
                 use_coalesce = len(dep_facts) > 1
                 replacements = {}
                 for dep_name in m.depends_on:
@@ -858,11 +858,11 @@ class SqlGenerator:
             values[self._quote(m.name)] = value.sql(dialect=self.dialect)
         return values
 
-    def _is_zero_without_rows(self, m: ResolvedMeasure) -> bool:
+    def _is_zero_without_rows(self, m: ResolvedMeasure, plan: ResolvedPlan) -> bool:
         """Whether a group without rows means 0, as for a total but not an average."""
         if m.window and m.window.offset:
             return False
-        tree = parse_predicate(m.expr, self.dialect)
+        tree = parse_predicate(self._inline_measures(m, plan), self.dialect)
         is_ratio = any(
             outermost_aggregates(d.expression) for d in tree.find_all(exp.Div)
         )
@@ -871,6 +871,15 @@ class SqlGenerator:
             or call.name.lower().startswith(("sum", "count", "uniq"))
             for call in outermost_aggregates(tree)
         )
+
+    def _inline_measures(self, m: ResolvedMeasure, plan: ResolvedPlan) -> str:
+        """The expression of a measure, with those it uses written out."""
+        used = {
+            other.name: self._inline_measures(other, plan)
+            for other in plan.measures
+            if other.name in m.depends_on
+        }
+        return self._substitute_measure_refs(m.expr, used) if used else m.expr
 
     # ── Shared helpers ─────────────────────────────────────────────────
 
@@ -1638,7 +1647,7 @@ class SqlGenerator:
             )
             # With several facts, NULL from a fact without the group should
             # be treated as 0 so that filters like "count(x) = 0" work.
-            if fills_gaps and self._is_zero_without_rows(m):
+            if fills_gaps and self._is_zero_without_rows(m, plan):
                 values[m.name] = exp.Coalesce(
                     this=values[m.name], expressions=[exp.Literal.number(0)]
                 )
