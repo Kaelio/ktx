@@ -297,6 +297,15 @@ export function hoistLeadingCte(sql: string): { withPrefix: string; body: string
 export function stripTrailingSqlNoise(sql: string): string {
   let index = 0;
   let meaningfulEnd = 0;
+  let sawSemicolon = false;
+  // The gate does not read backtick names, so a `--` in one hides a following
+  // statement from it. Refuse that statement here.
+  const keep = (end: number): void => {
+    if (sawSemicolon) {
+      throw new KtxQueryError('Only one SQL statement can be executed.');
+    }
+    meaningfulEnd = end;
+  };
   while (index < sql.length) {
     if (sql.startsWith('--', index) || sql.startsWith('/*', index)) {
       index = skipQuotedOrComment(sql, index);
@@ -304,12 +313,14 @@ export function stripTrailingSqlNoise(sql: string): string {
     }
     const afterQuoted = skipQuotedCommentOrBacktick(sql, index);
     if (afterQuoted > index) {
-      meaningfulEnd = afterQuoted;
+      keep(afterQuoted);
       index = afterQuoted;
       continue;
     }
-    if (sql[index] !== ';' && !/\s/.test(sql[index] ?? '')) {
-      meaningfulEnd = index + 1;
+    if (sql[index] === ';') {
+      sawSemicolon = true;
+    } else if (!/\s/.test(sql[index] ?? '')) {
+      keep(index + 1);
     }
     index += 1;
   }

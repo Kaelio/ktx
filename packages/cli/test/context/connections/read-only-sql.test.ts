@@ -276,4 +276,11 @@ describe('stripTrailingSqlNoise', () => {
   it('treats a backtick that is never closed as an ordinary character', () => {
     expect(stripTrailingSqlNoise('select `a from t; -- done')).toBe('select `a from t');
   });
+
+  it('refuses a second statement hidden behind a backtick name', () => {
+    const sql = 'select `a--b` from t; select 1';
+    for (const maxRows of [10, undefined]) {
+      expect(() => limitSqlForExecution(sql, maxRows)).toThrow('Only one SQL statement can be executed.');
+    }
+  });
 });
