@@ -657,13 +657,14 @@ class SqlGenerator:
         """
         filters = TimeFilters(plan.where_filters, time_column, self.dialect)
         time = self._expand_computed_columns(time_column, sources)
+        local = self._offset_free(time)
         # Without rows, ClickHouse's own MAX is 1970-01-01.
         suffix = "OrNull" if self.dialect == "clickhouse" else ""
-        ends = [f"{self._time_trunc('day', f'MAX{suffix}({time})')} AS last_day"]
+        ends = [f"{self._time_trunc('day', f'MAX{suffix}({local})')} AS last_day"]
         conditions = filters.on_day("ktx_list.ktx_day")
         if not filters.has_start():
             ends.append(
-                f"{self._time_trunc('day', f'MIN{suffix}({time})')} AS first_day"
+                f"{self._time_trunc('day', f'MIN{suffix}({local})')} AS first_day"
             )
             conditions.insert(0, f"ktx_list.{row_day} >= ktx_list.first_day")
         if self.dialect == "clickhouse":
@@ -694,8 +695,12 @@ class SqlGenerator:
     ) -> list[str]:
         """The conditions on the rows of a window, besides having the right day."""
         filters = TimeFilters(plan.where_filters, window.time_column, self.dialect)
+        first = f"(SELECT MIN(ktx_row_day) FROM {days})"
+        if self.dialect in ("snowflake", "tsql"):
+            # Two UTC offsets can be up to 26 hours apart.
+            first = add_days(first, -2, self.dialect)
         return [
-            f"{window.time_column} >= (SELECT MIN(ktx_row_day) FROM {days})",
+            f"{window.time_column} >= {first}",
             *filters.near_rows(window),
             *filters.rows,
         ]
@@ -1418,6 +1423,16 @@ class SqlGenerator:
                 return f"WEEK({weekday.upper()})"
         return granularity.upper()
 
+    def _offset_free(self, expr: str) -> str:
+        """The local time without its UTC offset, which truncating would keep: rows of
+        one month with two offsets would be two months.
+        """
+        if self.dialect == "snowflake":
+            return f"CAST({expr} AS TIMESTAMP_NTZ)"
+        if self.dialect == "tsql":
+            return f"CAST({expr} AS DATETIME2)"
+        return expr
+
     def _time_trunc(self, granularity: str, field: str) -> str:
         """Generate dialect-appropriate time truncation expression."""
         g = granularity.lower()
@@ -1428,6 +1443,7 @@ class SqlGenerator:
             g.startswith("week_") and g[len("week_") :] in self._WEEKDAYS
         ):
             raise self._unsupported_grain(g)
+        field = self._offset_free(field)
         if self.dialect == "sqlite":
             return self._sqlite_time_trunc(g, field)
         if self.dialect == "bigquery":
