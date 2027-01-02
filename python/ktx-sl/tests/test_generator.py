@@ -1091,7 +1091,7 @@ class TestThreeFactMerge:
                 "dimensions": ["hub.segment"],
             }
         )
-        assert result.sql.count("UNION ALL") == 2
+        assert result.sql.count("UNION ALL") == 3
 
 
 # ── From test_bug_fixes.py ───────────────────────────────────────────

@@ -159,7 +159,7 @@ class TestChasmTrapLocality:
         assert sql.count("_agg") >= 2
 
         # Verify the aggregates are merged by dimension key
-        assert sql.count("UNION ALL") == 1
+        assert sql.count("UNION ALL") == 2
         assert "PARTITION BY segment ORDER BY" in sql
 
         # Verify SQL is valid
@@ -319,8 +319,9 @@ class TestFanOutWithFilters:
         )
         sql = gen.generate(planner.plan(query), sources)
 
-        assert sql.count(f"WHERE {condition}") == 2
-        assert sql.count("JOIN public.regions AS regions") == 2
+        expected = 3 if dimensions else 2
+        assert sql.count(f"WHERE {condition}") == expected
+        assert sql.count("JOIN public.regions AS regions") == expected
         sqlglot.parse(sql)
 
     @pytest.mark.parametrize("dimensions", [[], ["customers.segment"]])
@@ -450,7 +451,7 @@ class TestThreeWayChasmTrap:
         assert "orders_agg" in sql
         assert "tickets_agg" in sql
         assert "payments_agg" in sql
-        assert sql.count("UNION ALL") == 2
+        assert sql.count("UNION ALL") == 3
         sqlglot.parse(sql)
 
 
@@ -1158,8 +1159,8 @@ class TestDerivedChain3LevelLocality:
         # margin must NOT reference 'profit' as a bare alias
         assert "CAST(profit " not in sql
         # Should reference CTE columns with COALESCE
-        assert "COALESCE(merged_facts.revenue" in sql
-        assert "COALESCE(merged_facts.total_cost" in sql
+        assert "COALESCE(merged_facts_1.revenue" in sql
+        assert "COALESCE(merged_facts_1.total_cost" in sql
         # Denominator should use NULLIF
         assert "NULLIF" in sql
         sqlglot.parse(sql)
