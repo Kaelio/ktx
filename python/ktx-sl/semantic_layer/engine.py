@@ -179,7 +179,7 @@ class SemanticEngine:
     def _check_windows(self, report: ValidationReport) -> None:
         for source in self.sources.values():
             for measure in source.measures:
-                if not (measure.window or measure.grain_to_date):
+                if not measure.reads_other_days:
                     continue
                 try:
                     window_time_column(source, measure)

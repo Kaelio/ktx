@@ -159,9 +159,24 @@ measures:
 
 - `window` (optional): a rolling window such as `7 days` or `1 month`. The value for a day reads the rows of that day and the days before it in the window.
 - `grain_to_date` (optional): `week`, `month`, `quarter`, or `year`. The value for a day reads the rows since that period started, as for month to date. Use `window` or `grain_to_date`, not both.
-- `time_column` (optional): the `time` column of a `window` or `grain_to_date`. Needed if the source has several and no default one.
+- `offset` (optional): how much earlier the rows are, such as `1 month` or `52 weeks`, to compare a period with an earlier one. See below.
+- `time_column` (optional): the `time` column of a `window`, `grain_to_date` or `offset`. Needed if the source has several and no default one.
 
 Query a measure with a window by its time column with `granularity: day` for the daily series; an expression such as `date_trunc('month', ordered_at)` as a dimension is an error. By a longer grain such as `month`, it is the value on the last day of each period. Without a time dimension, it is the value on the last day with data, which the result returns in `<time_column>_as_of`. Filters on the time column choose the days to show, so don't widen them to cover the window.
+
+To compare with an earlier period, add a measure with an `offset` and use it in a formula:
+
+```yaml
+measures:
+  - {name: revenue, expr: sum(amount)}
+  - {name: revenue_last_month, expr: revenue, offset: 1 month}
+  - {name: revenue_growth, expr: revenue / revenue_last_month - 1}
+```
+
+- `expr` is an aggregate, another measure (also one with a `window` or `grain_to_date`), or a formula of measures. It can't be a measure that already has an `offset`.
+- Query it by its time column with a `granularity`. Each period gets the whole earlier one. By `month` or longer, use an offset in months, quarters or years. By `week`, use weeks. By `day`, any offset works.
+- The last period often isn't complete, and is still compared with the whole earlier one. For a fair comparison, put the offset on a `grain_to_date: month` measure. `<time_column>_as_of` in the result is the last day with data.
+- Filter on the time column for the periods to show, and don't add the earlier ones. The value is empty, and not 0, if there are no earlier rows.
 
 Use `safe_divide(num, den)` for ratio measures to avoid division by zero.
 

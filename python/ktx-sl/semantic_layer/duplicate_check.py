@@ -51,7 +51,7 @@ def validate_measure_duplicates(
                 # Unparseable expressions are left for the caller's normal
                 # validation to surface; don't block on parse failure here.
                 expr_node = None
-            window = (m.window, m.grain_to_date, m.time_column)
+            window = (m.window, m.grain_to_date, m.offset, m.time_column)
             parsed.append((m.name, expr_node, m.filter, frozenset(m.segments), window))
 
         for i, (name_a, expr_a, filter_a, segments_a, window_a) in enumerate(parsed):

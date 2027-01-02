@@ -11,6 +11,11 @@ const columnVisibilityValues = ['public', 'internal', 'hidden'] as const;
 const toDateGrainValues = ['week', 'month', 'quarter', 'year'] as const;
 const joinRelationshipValues = ['many_to_one', 'one_to_many', 'one_to_one'] as const;
 
+/** A number of days, weeks, months, quarters or years. */
+const timeSpan = z
+  .string()
+  .regex(/^\s*[1-9]\d{0,3}\s+(day|week|month|quarter|year)s?\s*$/i, "must be like '7 days' or '1 month'");
+
 const slMeasureDefinitionSchema = z
   .object({
     name: z.string().min(1),
@@ -20,18 +25,17 @@ const slMeasureDefinitionSchema = z
     description: z.string().optional(),
     // Each day reads the rows of the days up to it: a number of days, weeks, months,
     // quarters or years, or everything since the start of the week, month, quarter or year.
-    window: z
-      .string()
-      .regex(/^\s*[1-9]\d{0,3}\s+(day|week|month|quarter|year)s?\s*$/i, "must be like '7 days' or '1 month'")
-      .optional(),
+    window: timeSpan.optional(),
     grain_to_date: z.enum(toDateGrainValues).optional(),
+    // The value this much earlier, to compare a period with.
+    offset: timeSpan.optional(),
     time_column: z.string().min(1).optional(),
   })
   .refine((m) => !(m.window && m.grain_to_date), {
     message: "'window' and 'grain_to_date' are mutually exclusive",
   })
-  .refine((m) => !m.time_column || m.window || m.grain_to_date, {
-    message: "'time_column' needs a 'window' or 'grain_to_date'",
+  .refine((m) => !m.time_column || m.window || m.grain_to_date || m.offset, {
+    message: "'time_column' needs a 'window', 'grain_to_date' or 'offset'",
   });
 
 const segmentDefinitionSchema = z.object({

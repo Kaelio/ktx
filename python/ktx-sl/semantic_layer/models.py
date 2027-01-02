@@ -4,7 +4,14 @@ import re
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 
 # ── Source Definition Models ──────────────────────────────────────────
@@ -88,21 +95,59 @@ class JoinDeclaration(BaseModel):
 _WINDOW = re.compile(r"^([1-9]\d{0,3}) (day|week|month|quarter|year)s?$")
 
 
+def _time_span(value: str, field: str) -> str:
+    """A number of days, weeks, months, quarters or years, in one way of writing it."""
+    normalized = " ".join(value.lower().split())
+    if not _WINDOW.match(normalized):
+        raise ValueError(
+            f"{field} '{value}' must be a number of days, weeks, months, quarters "
+            f"or years, such as '7 days'"
+        )
+    return normalized
+
+
+def _label(count: int, unit: str) -> str:
+    return f"{count} {unit}{'' if count == 1 else 's'}"
+
+
+class Offset(BaseModel):
+    """How much earlier the rows of a measure are than the period that it is shown for."""
+
+    model_config = ConfigDict(frozen=True)
+
+    unit: str
+    count: int
+
+    @property
+    def label(self) -> str:
+        return _label(self.count, self.unit)
+
+
 class MeasureWindow(BaseModel):
-    """The days whose rows a measure reads for the day that it is shown for."""
+    """The days whose rows a measure reads for the day or period that it is shown for."""
 
     model_config = ConfigDict(frozen=True)
 
     time_column: str  # e.g. "orders.ordered_at"
-    unit: str
+    unit: str | None = None  # None reads the same days as a measure without a window
     count: int = 1
     to_date: bool = False  # from the start of the unit, instead of `count` units
+    offset: Offset | None = None
 
     @property
     def label(self) -> str:
-        if self.to_date:
-            return f"{self.unit} to date"
-        return f"{self.count} {self.unit}{'' if self.count == 1 else 's'}"
+        labels = []
+        if self.unit:
+            to_date = f"{self.unit} to date"
+            labels.append(to_date if self.to_date else _label(self.count, self.unit))
+        if self.offset:
+            labels.append(f"{self.offset.label} earlier")
+        return ", ".join(labels)
+
+    @property
+    def kind(self) -> str:
+        """What to call it in a message."""
+        return "a window" if self.unit else "an offset"
 
 
 class MeasureDefinition(BaseModel):
@@ -113,37 +158,39 @@ class MeasureDefinition(BaseModel):
     description: str | None = None
     window: str | None = None  # e.g. "7 days", the shown day and the 6 before it
     grain_to_date: Literal["week", "month", "quarter", "year"] | None = None
-    time_column: str | None = None  # of `window` or `grain_to_date`
+    offset: str | None = None  # e.g. "1 month", the value one month earlier
+    time_column: str | None = None  # of `window`, `grain_to_date` or `offset`
 
-    @field_validator("window")
+    @field_validator("window", "offset")
     @classmethod
-    def _validate_window(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        normalized = " ".join(value.lower().split())
-        if not _WINDOW.match(normalized):
-            raise ValueError(
-                f"window '{value}' must be a number of days, weeks, months, quarters "
-                f"or years, such as '7 days'"
-            )
-        return normalized
+    def _validate_time_span(cls, value: str | None, info: ValidationInfo) -> str | None:
+        return None if value is None else _time_span(value, info.field_name or "")
 
     @model_validator(mode="after")
     def _validate_window_fields(self) -> MeasureDefinition:
         if self.window and self.grain_to_date:
             raise ValueError("'window' and 'grain_to_date' are mutually exclusive")
-        if self.time_column and not (self.window or self.grain_to_date):
-            raise ValueError("'time_column' needs a 'window' or 'grain_to_date'")
+        if self.time_column and not self.reads_other_days:
+            raise ValueError(
+                "'time_column' needs a 'window', 'grain_to_date' or 'offset'"
+            )
         return self
 
+    @property
+    def reads_other_days(self) -> bool:
+        """Whether the rows come from other days than the ones that are shown."""
+        return bool(self.window or self.grain_to_date or self.offset)
+
     def window_on(self, time_column: str) -> MeasureWindow:
-        """The measure's window, given its qualified time column."""
+        """The measure's window and offset, given its qualified time column."""
+        fields: dict[str, Any] = {}
         if self.grain_to_date:
-            return MeasureWindow(
-                time_column=time_column, unit=self.grain_to_date, to_date=True
-            )
-        count, unit = _WINDOW.match(self.window or "").groups()  # type: ignore[union-attr]
-        return MeasureWindow(time_column=time_column, unit=unit, count=int(count))
+            fields = {"unit": self.grain_to_date, "to_date": True}
+        elif match := _WINDOW.match(self.window or ""):
+            fields = {"unit": match[2], "count": int(match[1])}
+        if match := _WINDOW.match(self.offset or ""):
+            fields["offset"] = Offset(unit=match[2], count=int(match[1]))
+        return MeasureWindow(time_column=time_column, **fields)
 
 
 class Segment(BaseModel):

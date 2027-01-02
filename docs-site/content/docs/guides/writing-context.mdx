@@ -185,7 +185,8 @@ for scanned tables.
 | Measure | `filter` | No | SQL predicate applied only to this measure. If it uses a source with several rows per row of this one, only aggregates that ignore repeated rows work, such as `count(distinct id)` or `max(amount)`. |
 | Measure | `window` | No | Rolling window such as `7 days`, in days, weeks, months, quarters, or years. See [Rolling windows and totals to date](#rolling-windows-and-totals-to-date). |
 | Measure | `grain_to_date` | No | `week`, `month`, `quarter`, or `year`, for a total since the start of that period. Can't be combined with `window`. |
-| Measure | `time_column` | No | The `time` column that `window` or `grain_to_date` uses. Required if the source has several and none is the default. |
+| Measure | `offset` | No | How much earlier the rows are, such as `1 month`. Takes the same units as `window`. See [Comparing with an earlier period](#comparing-with-an-earlier-period). |
+| Measure | `time_column` | No | The `time` column that `window`, `grain_to_date`, or `offset` uses. Required if the source has several and none is the default. |
 | Measure | `description` | Strongly recommended | Definition agents can cite and compare. |
 | Segment | `name` | Yes | Reusable filter name. |
 | Segment | `expr` | Yes | SQL predicate for the segment. |
@@ -271,6 +272,73 @@ tell a gap from the end of the data.
 `window` and `grain_to_date` use the source's `default_time_dimension`, else the
 column with `role: time`, else its only `time` column. Set `time_column` if none
 of these applies. One query can show up to 40,000 days.
+
+### Comparing with an earlier period
+
+`offset` gives a measure the value of an earlier period. Use it in a formula for
+growth:
+
+```yaml
+measures:
+  - name: revenue
+    expr: SUM(total_amount)
+  - name: revenue_last_month
+    expr: revenue
+    offset: 1 month
+    description: Revenue one month earlier.
+  - name: revenue_growth
+    expr: revenue / revenue_last_month - 1
+    description: Growth of revenue over the month before.
+```
+
+`expr` can be an aggregate, another measure, or a formula of measures. Measures
+with a `window` or `grain_to_date` work too. A measure that already has an
+`offset` can't get a second one.
+
+**What is compared**
+
+| Query | Value with `offset: 1 month` |
+|-------|-------|
+| By `month` or longer | The whole earlier period. January 29 to 31 count for February, so no day is lost. |
+| By `day` | The same date one month earlier, or the last day of a shorter month. March 29, 30, and 31 are all compared with February 28. |
+| By `week` | An error, because a month isn't a whole number of weeks. Use an offset in weeks, such as `52 weeks`. |
+| Without a time dimension | The days that the filters on the time column choose, one month earlier. Without such a filter it's an error, unless the measure has a window. |
+
+Offsets in days or weeks are an error by `month` or longer. By `week`, days have to
+be a multiple of 7.
+
+The value is empty, and not 0, if there are no earlier rows. A region with rows
+only in the earlier period is still shown, with a growth of -100%.
+
+**Periods that aren't complete**
+
+If the data ends on April 10, April has 10 days, but is still compared with all of
+March. The result has the last day with data in a column such as
+`order_date_as_of`. For a fair comparison, put the offset on a total to date:
+
+```yaml
+  - name: revenue_mtd
+    expr: SUM(total_amount)
+    grain_to_date: month
+  - name: revenue_mtd_last_month
+    expr: revenue_mtd
+    offset: 1 month
+```
+
+April 1 to 10 is then compared with March 1 to 10. A measure with a `window` or
+`grain_to_date` is moved as a whole:
+
+- By `month` or longer, the last day of a month is compared with the last day of
+  the earlier one: February 28 with January 31.
+- By `day`, it's the same date: February 28 with January 28. Month to date can
+  therefore differ between a query by month and the last day of a query by day.
+
+**Filters**
+
+Filters on the time column choose the periods to show. The earlier rows are read
+as well, so don't add them to the filter. If a filter cuts a period, the earlier
+one is cut at the same date. All other filters, and the measure's own `filter`,
+apply to the earlier rows.
 
 ## Joins and grain
 

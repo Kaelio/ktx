@@ -36,6 +36,8 @@ from semantic_layer.windows import (
     TimeFilters,
     add_days,
     column_ref,
+    earlier_day,
+    later_day,
     max_days,
     months_start,
 )
@@ -63,6 +65,9 @@ _BIGQUERY_QUANTILES = 1000
 # The most days that a query with a window can show, which is 109 years. The dates of
 # some databases don't reach much further.
 _DAYS = 40_000
+
+# The grains without a day or time, from the shortest.
+_PERIODS = ("week", "month", "quarter", "year")
 
 _NULL_IF_ANY_SIDE_IS = (
     *(exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod, exp.DPipe),
@@ -335,7 +340,11 @@ class SqlGenerator:
                     to_alias(f"{name}_rows"), assigned_aliases
                 )
                 shown = day_ctes[group.window.time_column]
-                body = self._build_window_days(group.window, shown)
+                grains = self._window_grains(plan, group.window.time_column)
+                if group.window.unit is None and "day" not in grains:
+                    body = self._build_earlier_days(group, plan, sources, shown)
+                else:
+                    body = self._build_window_days(group.window, shown, grains)
                 cte_parts.append(f"{days} AS (\n{body}\n)")
             cte_sql = self._build_agg_cte(group, plan, sources, cte_dim_keys, days)
             cte_parts.append(f"{alias} AS (\n{cte_sql}\n)")
@@ -440,6 +449,9 @@ class SqlGenerator:
 
         for m in group.measures:
             measure_expr = self._build_measure_expr(m, plan, sources)
+            if group.window and group.window.offset and not dim_keys:
+                # Nothing earlier to compare with isn't the same as 0.
+                measure_expr = f"CASE WHEN COUNT(*) > 0 THEN {measure_expr} END"
             select_cols.append(f"{measure_expr} AS {self._quote(m.name)}")
 
         parts.append("  SELECT\n    " + ",\n    ".join(select_cols))
@@ -516,16 +528,30 @@ class SqlGenerator:
         joined = " CROSS JOIN ".join(f"ktx_digits AS d{i}" for i in places)
         return f"(SELECT {number} AS n FROM {joined} WHERE {number} < {limit})"
 
-    def _build_window_days(self, window: MeasureWindow, shown: str) -> str:
+    def _build_window_days(
+        self, window: MeasureWindow, shown: str, grains: list[str]
+    ) -> str:
         """List the days whose rows a window reads, for each day to show.
 
         Rows then match by their day, which needs one pass over the table.
         """
+        from_ref = shown
+        if window.offset:
+            day = earlier_day(
+                f"{shown}.ktx_day",
+                window.offset,
+                self.dialect,
+                month_ends="day" not in grains,
+            )
+            periods = [f"{shown}.ktx_period_{i}" for i in range(1, len(grains) + 1)]
+            cols = ", ".join([*periods, f"{day} AS ktx_day"])
+            from_ref = f"(SELECT {cols} FROM {shown}) AS ktx_earlier"
+            shown = "ktx_earlier"
         row_day = add_days(f"{shown}.ktx_day", "-ktx_numbers.n", self.dialect)
         where = ""
-        if window.to_date or window.unit not in ("day", "week"):
+        if window.to_date or window.unit not in ("day", "week", None):
             start = (
-                self._time_trunc(window.unit, f"{shown}.ktx_day")
+                self._time_trunc(window.unit or "day", f"{shown}.ktx_day")
                 if window.to_date
                 else months_start(window, f"{shown}.ktx_day", self.dialect)
             )
@@ -533,8 +559,55 @@ class SqlGenerator:
         numbers = self._numbers_below(min(max_days(window), _DAYS))
         return (
             f"  SELECT {shown}.*, {row_day} AS ktx_row_day\n"
-            f"  FROM {shown}\n"
+            f"  FROM {from_ref}\n"
             f"  CROSS JOIN {numbers} AS ktx_numbers{where}"
+        )
+
+    def _build_earlier_days(
+        self,
+        group: MeasureGroup,
+        plan: ResolvedPlan,
+        sources: dict[str, SourceDefinition],
+        shown: str,
+    ) -> str:
+        """List all the days whose rows a period with an offset reads.
+
+        Each day moves to the day that its rows are shown for, and then to the period
+        of that day. So every row counts once, also if the months differ in length:
+        January 29 to 31 move to February 28.
+        """
+        window = group.window
+        assert window and window.offset
+        grains = self._window_grains(plan, window.time_column)
+        row_day, ends, conditions = self._list_days(
+            window.time_column, group.source_name, plan, sources, "ktx_row_day"
+        )
+        last_day = f"(SELECT MAX(ktx_day) FROM {shown})"
+        # Weeks and months never come together here, so the first one is the shortest.
+        for grain in sorted(grains, key=lambda g: _PERIODS.index(g.split("_")[0]))[:1]:
+            conditions.append(
+                f"{self._time_trunc(grain, 'ktx_list.ktx_day')} <= "
+                f"{self._time_trunc(grain, last_day)}"
+            )
+        if not grains:
+            conditions.append(f"ktx_list.ktx_day <= {last_day}")
+        cols = [
+            f"{self._time_trunc(grain, 'ktx_list.ktx_day')} AS ktx_period_{i}"
+            for i, grain in enumerate(grains, start=1)
+        ]
+        day = later_day("ktx_rows.ktx_row_day", window.offset, self.dialect)
+        return "\n".join(
+            [
+                "  SELECT " + ", ".join([*cols, "ktx_list.ktx_row_day"]),
+                "  FROM (",
+                f"    SELECT {day} AS ktx_day, ktx_rows.*",
+                f"    FROM (SELECT {row_day} AS ktx_row_day, ktx_ends.*",
+                f"      FROM ({ends}) AS ktx_ends",
+                f"      CROSS JOIN {self._numbers_below(_DAYS)} AS ktx_numbers",
+                "    ) AS ktx_rows",
+                "  ) AS ktx_list",
+                f"  WHERE {self._and_join(conditions)}",
+            ]
         )
 
     def _build_days(
@@ -545,30 +618,13 @@ class SqlGenerator:
         sources: dict[str, SourceDefinition],
     ) -> str:
         """Select the last day of each period to show, counting back from the last row."""
-        filters = TimeFilters(plan.where_filters, time_column, self.dialect)
-        time = self._expand_computed_columns(time_column, sources)
-        # Without rows, ClickHouse's own MAX is 1970-01-01.
-        suffix = "OrNull" if self.dialect == "clickhouse" else ""
-        ends = [f"{self._time_trunc('day', f'MAX{suffix}({time})')} AS last_day"]
-        conditions = filters.on_day("ktx_list.ktx_day")
-        if not filters.has_start():
-            ends.append(
-                f"{self._time_trunc('day', f'MIN{suffix}({time})')} AS first_day"
-            )
-            conditions.insert(0, "ktx_list.ktx_day >= ktx_list.first_day")
-        if self.dialect == "clickhouse":
-            # Counting back to before 1970 ends up in the future.
-            conditions.insert(0, "ktx_list.ktx_day <= ktx_list.last_day")
-        near = [self._expand_computed_columns(f, sources) for f in filters.near_days()]
-        where = f" WHERE {self._and_join(near)}" if near else ""
-        ends_sql = (
-            f"SELECT {', '.join(ends)} FROM {self._source_ref(source, sources)}{where}"
+        day, ends_sql, conditions = self._list_days(
+            time_column, source, plan, sources, "ktx_day"
         )
-        day = add_days("ktx_ends.last_day", "-ktx_numbers.n", self.dialect)
-
+        suffix = "OrNull" if self.dialect == "clickhouse" else ""
         periods = [
-            self._time_trunc(d.granularity or "day", "ktx_list.ktx_day")
-            for d in self._window_dimensions(plan, time_column)
+            self._time_trunc(grain, "ktx_list.ktx_day")
+            for grain in self._window_grains(plan, time_column)
         ]
         cols = [f"{p} AS ktx_period_{i}" for i, p in enumerate(periods, start=1)]
         cols.append(f"MAX{suffix}(ktx_list.ktx_day) AS ktx_day")
@@ -586,12 +642,52 @@ class SqlGenerator:
             parts.append(f"  GROUP BY {', '.join(periods)}")
         return "\n".join(parts)
 
+    def _list_days(
+        self,
+        time_column: str,
+        source: str,
+        plan: ResolvedPlan,
+        sources: dict[str, SourceDefinition],
+        row_day: str,
+    ) -> tuple[str, str, list[str]]:
+        """What lists the days between the first and the last row.
+
+        Returns a day of the list, the query for both ends, and the conditions: the
+        time filters for `ktx_day`, and the ends for the column `row_day`.
+        """
+        filters = TimeFilters(plan.where_filters, time_column, self.dialect)
+        time = self._expand_computed_columns(time_column, sources)
+        # Without rows, ClickHouse's own MAX is 1970-01-01.
+        suffix = "OrNull" if self.dialect == "clickhouse" else ""
+        ends = [f"{self._time_trunc('day', f'MAX{suffix}({time})')} AS last_day"]
+        conditions = filters.on_day("ktx_list.ktx_day")
+        if not filters.has_start():
+            ends.append(
+                f"{self._time_trunc('day', f'MIN{suffix}({time})')} AS first_day"
+            )
+            conditions.insert(0, f"ktx_list.{row_day} >= ktx_list.first_day")
+        if self.dialect == "clickhouse":
+            # Counting back to before 1970 ends up in the future.
+            conditions.insert(0, f"ktx_list.{row_day} <= ktx_list.last_day")
+        near = [self._expand_computed_columns(f, sources) for f in filters.near_days()]
+        where = f" WHERE {self._and_join(near)}" if near else ""
+        ends_sql = (
+            f"SELECT {', '.join(ends)} FROM {self._source_ref(source, sources)}{where}"
+        )
+        day = add_days("ktx_ends.last_day", "-ktx_numbers.n", self.dialect)
+        return day, ends_sql, conditions
+
     def _window_dimensions(
         self, plan: ResolvedPlan, time_column: str
     ) -> list[QueryDimension]:
         """The dimensions on the time column of a window, in the order of the query."""
         time = column_ref(time_column, self.dialect)
         return [d for d in plan.dimensions if column_ref(d.field, self.dialect) == time]
+
+    def _window_grains(self, plan: ResolvedPlan, time_column: str) -> list[str]:
+        """The periods that the days of a window are shown by."""
+        dimensions = self._window_dimensions(plan, time_column)
+        return [d.granularity or "day" for d in dimensions]
 
     def _window_conditions(
         self, window: MeasureWindow, plan: ResolvedPlan, days: str
@@ -749,6 +845,8 @@ class SqlGenerator:
     ) -> dict[str, str]:
         """What each measure is where no row is measured, such as 0 for a count."""
         values = {}
+        if group.window and group.window.offset:
+            return {self._quote(m.name): "NULL" for m in group.measures}
         for m in group.measures:
             expr = self._build_measure_expr(m, plan, sources)
             value = value_without_rows(parse_predicate(expr, self.dialect))
@@ -757,6 +855,8 @@ class SqlGenerator:
 
     def _is_zero_without_rows(self, m: ResolvedMeasure) -> bool:
         """Whether a group without rows means 0, as for a total but not an average."""
+        if m.window and m.window.offset:
+            return False
         tree = parse_predicate(m.expr, self.dialect)
         is_ratio = any(
             outermost_aggregates(d.expression) for d in tree.find_all(exp.Div)
