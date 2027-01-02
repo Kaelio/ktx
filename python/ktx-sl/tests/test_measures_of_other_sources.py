@@ -41,6 +41,7 @@ def _query(expr, dimensions=(), filters=(), measures=(), tickets=(), **extra):
         "tickets": _source(
             "tickets", ["customer_id", "cost", "day"], [SPENT, *tickets]
         ),
+        "items": _source("items", ["customer_id"], [("units", "count(id) * 100", {})]),
         "customers": _source("customers", ["region"], joins=()),
     }
     for name in ("orders", "tickets"):
@@ -56,6 +57,8 @@ def _query(expr, dimensions=(), filters=(), measures=(), tickets=(), **extra):
         create table customers (id, region);
         create table orders (id, customer_id, amount, day);
         create table tickets (id, customer_id, cost, day);
+        create table items (id, customer_id);
+        insert into items values (1, 2);
         insert into customers values (1, 7), (2, 8), (3, 9);
         insert into orders values
           (1, 1, 10.0, '2026-01-01'), (2, 1, 20.0, '2026-01-02'),
@@ -83,6 +86,12 @@ def _query(expr, dimensions=(), filters=(), measures=(), tickets=(), **extra):
         ("tickets.spent", 9),
         ("sum(tickets.cost)", 9),
         ("count(tickets.id)", 4),
+        ("count(*) - tickets.spent", -6),
+        ("tickets.spent / count(*)", 3),
+        ("count(1) - tickets.spent", -6),
+        ("sum(1) - tickets.spent", -6),
+        ("count(*) - sum(tickets.cost)", -6),
+        ("count(*) - tickets.spent - items.units", -106),
     ],
 )
 def test_total(expr, total):
@@ -95,6 +104,8 @@ def test_total(expr, total):
         ("revenue - tickets.spent", [(7, 27), (8, 3), (9, -4)]),
         ("revenue / tickets.spent", [(7, 10), (8, 2.5), (9, 0)]),
         ("sum(tickets.cost)", [(7, 3), (8, 2), (9, 4)]),
+        ("count(*) - tickets.spent", [(7, -1), (8, -1), (9, -4)]),
+        ("tickets.spent / count(*)", [(7, 1.5), (8, 2), (9, None)]),
     ],
 )
 def test_per_dimension_of_a_shared_source(expr, rows):
@@ -109,6 +120,12 @@ def test_measure_built_from_a_measure_of_two_sources():
 def test_measure_built_from_an_aggregate_of_another_source():
     spent = ("ticket_cost", "sum(tickets.cost)", {})
     assert _query("sum(amount) - ticket_cost", measures=[spent]) == [(26,)]
+
+
+def test_measure_built_from_aggregates_of_two_sources():
+    margin = ("margin", "sum(amount) - sum(tickets.cost)", {})
+    assert _query("sum(amount) + margin", measures=[margin]) == [(61,)]
+    assert _query("margin - count(*)", measures=[margin]) == [(23,)]
 
 
 def test_same_measure_name_in_both_sources():
@@ -160,6 +177,17 @@ def test_rejects_a_dimension_that_only_one_source_has():
 def test_rejects_a_measure_that_the_other_source_does_not_have():
     with pytest.raises(ValueError, match="'lost' does not exist in source 'tickets'"):
         _query("revenue - tickets.lost")
+
+
+@pytest.mark.parametrize("expr", ["revenue - lost.cost", "revenue - sum(lost.cost)"])
+def test_rejects_a_source_that_does_not_exist(expr):
+    with pytest.raises(ValueError, match="Source 'lost' in .* does not exist"):
+        _query(expr)
+
+
+def test_rows_joined_without_repeats_are_still_counted_together():
+    # Once for each order: 3 orders, and regions 7 + 7 + 8.
+    assert _query("count(*) - sum(customers.region)") == [(-19,)]
 
 
 def test_rejects_measures_that_need_each_other():

@@ -1364,17 +1364,27 @@ class QueryPlanner:
                 {c.table for c in agg.find_all(exp.Column) if c.table}
                 for agg in aggregates
             ]
-            if not self._needs_split(m, sources):
+            declared_on = (m.qualified_ref or "").removesuffix(f".{m.original_name}")
+            reads = sources
+            if (
+                declared_on
+                and not (m.filter or m.window)
+                and self._aggregates_repeated_rows(m.expr, declared_on)
+            ):
+                reads = [refs or {declared_on} for refs in sources]
+            if not self._needs_split(m, reads):
                 result.append(m)
                 continue
 
             known = set().union(*sources) | self._base_sources(m, by_name)
+            # `count(*)` in a predefined measure counts the source that declares it.
+            own = {declared_on} if declared_on else known
             parts = set(m.depends_on)
             for agg, refs in zip(aggregates, sources):
                 expr = agg.sql(dialect=self.dialect)
-                if not refs and len(known) != 1:
+                if not refs and len(own) != 1:
                     self._raise_sourceless_measure_error(expr, known)
-                source_name = min(refs or known)
+                source_name = min(refs or own)
                 name = base = self._auto_measure_name(expr)
                 number = 1
                 while name in taken and not (
@@ -1463,12 +1473,7 @@ class QueryPlanner:
             raise ValueError(
                 f"Measure '{m.original_name}' can't add {added} to '{dep}', {reason}"
             )
-        apart_aggregates = any(
-            column.table
-            and not self._joins_without_repeats(m.source_name, column.table)
-            for aggregate in aggregates
-            for column in aggregate.find_all(exp.Column)
-        )
+        apart_aggregates = self._aggregates_repeated_rows(expr, m.source_name)
         if aggregates and (apart or apart_aggregates) and not (m.filter or m.window):
             expr = self._qualify_predefined_expr(expr, m.source_name, depends_on)
         elif m.filter or m.window or aggregates:
@@ -1502,17 +1507,22 @@ class QueryPlanner:
             return source_name
         return self._row_source(refs)
 
+    def _aggregates_repeated_rows(self, expr: str, source_name: str) -> bool:
+        """Whether an aggregate reads a source that `source_name` can't join as is."""
+        return any(
+            column.table and not self._joins_without_repeats(source_name, column.table)
+            for aggregate in outermost_aggregates(parse_predicate(expr, self.dialect))
+            for column in aggregate.find_all(exp.Column)
+        )
+
     def _why_apart(self, ref: tuple[str, str], source_name: str) -> str | None:
         """Why a measure can't share the rows of a measure of `source_name`, if so."""
         needed = [ref]
         for needed_source, name in needed:  # grows while it is read
             mdef, deps = self._measure_and_deps(needed_source, name)
-            read = needed_source
-            if not deps and not mdef.reads_other_days:
-                expr = self._qualify_predefined_expr(mdef.expr, needed_source)
-                measure_filter = self._compose_measure_filter(mdef, needed_source)
-                read = self._aggregated_source(expr, measure_filter, needed_source)
-            if not (source_name == needed_source == read):
+            if needed_source != source_name or self._aggregates_repeated_rows(
+                mdef.expr, source_name
+            ):
                 return (
                     "which reads another source. Add it to the measures that "
                     "this one is built from instead."
@@ -2396,7 +2406,9 @@ class QueryPlanner:
             valid_cols[src.name] = {c.name for c in src.columns}
             valid_measure_names[src.name] = {m.name for m in src.measures}
 
-        def _check_refs(expr: str, allow_measures: bool) -> None:
+        def _check_refs(
+            expr: str, allow_measures: bool, joined: frozenset[str] = frozenset()
+        ) -> None:
             parsed = self.parser.parse(expr)
             for col_ref in parsed.column_refs:
                 parts = col_ref.split(".", 1)
@@ -2405,7 +2417,12 @@ class QueryPlanner:
                 source_name, col_name = parts
                 resolved = self.graph.alias_map.get(source_name, source_name)
                 if resolved not in valid_cols:
-                    continue  # unknown source — handled elsewhere
+                    if source_name not in joined:
+                        continue  # unknown source — handled elsewhere
+                    raise ValueError(
+                        f"Source '{source_name}' in '{expr}' does not exist. "
+                        f"Available: {', '.join(sorted(valid_cols))}"
+                    )
                 if allow_measures:
                     all_valid = valid_cols[resolved] | valid_measure_names.get(
                         resolved, set()
@@ -2427,7 +2444,9 @@ class QueryPlanner:
 
         # Measure/filter refs: columns + measure names allowed
         for m in measures:
-            _check_refs(m.expr, allow_measures=True)
+            # Without the tables of a subquery.
+            refs = frozenset(self.parser.extract_source_refs(m.expr))
+            _check_refs(m.expr, allow_measures=True, joined=refs)
         for f in filters:
             if f and f.strip():
                 _check_refs(f, allow_measures=True)
