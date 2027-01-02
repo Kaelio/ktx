@@ -792,7 +792,7 @@ metrics:
       expect(measures).toHaveLength(1);
     });
 
-    it('skips a metric whose inputs span models, with a warning naming the inputs and their sources', () => {
+    it('records a metric whose inputs span models as a cross-model skip naming inputs by modelRef', () => {
       const result = parseMetricflowFiles([
         {
           content: yaml`
@@ -847,9 +847,16 @@ metrics:
         },
       ]);
 
-      expect(result.warnings).toContain(
-        "Metric 'roas': inputs span multiple semantic models (orders.total_revenue, campaigns.total_spend), which ktx does not support; skipped. Query those inputs together to get the numbers.",
-      );
+      expect(result.crossModelSkips).toEqual([
+        {
+          name: 'roas',
+          inputs: [
+            { modelRef: 'orders', measure: 'total_revenue' },
+            { modelRef: 'campaigns', measure: 'total_spend' },
+          ],
+          filtered: false,
+        },
+      ]);
       // The cross-model metric is not materialized as a measure on either source.
       expect(result.semanticModels.flatMap((model) => model.measures).some((m) => m.name === 'roas')).toBe(false);
     });

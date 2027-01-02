@@ -2,7 +2,6 @@ import { parse as parseYaml } from 'yaml';
 import { noopLogger, type KtxLogger } from '../../../../context/core/config.js';
 import { dbtTableName } from '../../dbt-shared/refs.js';
 import { readMetricflowDefinitions } from './latest-spec.js';
-import { toKebabCaseMetricflowName } from './semantic-models.js';
 
 interface DimensionDefinition {
   name: string;
@@ -156,9 +155,21 @@ export interface ParsedSemanticModel {
   defaultTimeDimension: string | null;
 }
 
+/**
+ * A derived or ratio metric skipped because its inputs span semantic models. The parser records
+ * the inputs by `modelRef`; only the importer knows each model's final source name, so it writes
+ * the user-facing warning.
+ */
+interface CrossModelSkip {
+  name: string;
+  inputs: Array<{ modelRef: string; measure: string }>;
+  filtered: boolean;
+}
+
 export interface MetricFlowParseResult {
   semanticModels: ParsedSemanticModel[];
   relationships: ParsedMetricflowRelationship[];
+  crossModelSkips: CrossModelSkip[];
   warnings: string[];
 }
 
@@ -244,8 +255,9 @@ class MetricflowDeepParser {
     const scopes = this.buildFilterScopes(allMetrics, allRelationshipModels, allSemanticModels);
     const metrics = this.dropUnsupportedMetrics(allMetrics, skippedMeasures, scopes, warnings);
 
-    // Absorb simple metrics as labels on existing measures; skip cross-model metrics with a warning
-    this.resolveMetrics(metrics, measureToModel, allSemanticModels, scopes, warnings);
+    // Absorb simple metrics as labels on existing measures; record cross-model metrics as skips
+    const crossModelSkips: CrossModelSkip[] = [];
+    this.resolveMetrics(metrics, measureToModel, allSemanticModels, scopes, crossModelSkips, warnings);
     const relationships = this.deduplicateRelationships(this.extractRelationships(allRelationshipModels));
 
     this.logger.log(
@@ -255,6 +267,7 @@ class MetricflowDeepParser {
     return {
       semanticModels: allSemanticModels,
       relationships,
+      crossModelSkips,
       warnings,
     };
   }
@@ -682,6 +695,7 @@ class MetricflowDeepParser {
     measureToModel: Map<string, string>,
     models: ParsedSemanticModel[],
     scopes: Map<string, FilterScope>,
+    crossModelSkips: CrossModelSkip[],
     warnings: string[],
   ): void {
     const renamedMeasures = this.renameShadowedMeasures(metrics, measureToModel, models);
@@ -799,13 +813,13 @@ class MetricflowDeepParser {
         }
         handled.add(metric.name);
         progressed = true;
-        this.resolveDerivedMetric(metric, resolveInput, metricToModel, scopes, models, warnings);
+        this.resolveDerivedMetric(metric, resolveInput, metricToModel, scopes, models, crossModelSkips, warnings);
       }
     }
     // Anything left is part of a dependency cycle; resolve it anyway, and it will skip.
     for (const metric of derivedMetrics) {
       if (!handled.has(metric.name)) {
-        this.resolveDerivedMetric(metric, resolveInput, metricToModel, scopes, models, warnings);
+        this.resolveDerivedMetric(metric, resolveInput, metricToModel, scopes, models, crossModelSkips, warnings);
       }
     }
   }
@@ -816,6 +830,7 @@ class MetricflowDeepParser {
     metricToModel: Map<string, string>,
     scopes: Map<string, FilterScope>,
     models: ParsedSemanticModel[],
+    crossModelSkips: CrossModelSkip[],
     warnings: string[],
   ): void {
     const referencedMetrics = this.getReferencedMetrics(metric);
@@ -837,21 +852,16 @@ class MetricflowDeepParser {
 
     const ownerModels = new Set(inputs.map(({ model }) => model));
     if (ownerModels.size > 1) {
-      // Inputs span multiple semantic models. ktx SL has no cross-source measure, so skip with a
-      // warning naming each input's queryable source and measure.
-      const named = inputs
-        .map(({ model: ownerName, measure }) => {
-          const model = models.find((m) => m.name === ownerName);
-          const source = model ? toKebabCaseMetricflowName(model.modelRef) : ownerName;
-          return `${source}.${measure}`;
-        })
-        .join(', ');
-      // An input filter or the metric's own filter changes the numbers, so say to keep them.
-      const filtered = metric.filter || referencedMetrics.some((ref) => ref.filter);
-      const together = filtered ? 'Query those inputs together, with their filters,' : 'Query those inputs together';
-      warnings.push(
-        `Metric '${metric.name}': inputs span multiple semantic models (${named}), which ktx does not support; skipped. ${together} to get the numbers.`,
-      );
+      // Inputs span multiple semantic models. ktx SL has no cross-source measure, so skip it and
+      // record the inputs by modelRef; the importer names the real sources in the warning.
+      crossModelSkips.push({
+        name: metric.name,
+        inputs: inputs.map(({ model: ownerName, measure }) => ({
+          modelRef: models.find((m) => m.name === ownerName)?.modelRef ?? ownerName,
+          measure,
+        })),
+        filtered: Boolean(metric.filter) || referencedMetrics.some((ref) => ref.filter),
+      });
       return;
     }
 

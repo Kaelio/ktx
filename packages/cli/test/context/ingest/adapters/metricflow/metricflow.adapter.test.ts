@@ -38,6 +38,7 @@ function metricflowParseResult(): MetricFlowParseResult {
       },
     ],
     relationships: [],
+    crossModelSkips: [],
     warnings: ['parser warning'],
   };
 }

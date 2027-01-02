@@ -18,6 +18,7 @@ function parseResult(): MetricFlowParseResult {
       },
     ],
     relationships: [{ fromTable: 'orders', fromColumn: 'customer_id', toTable: 'customers', toColumn: 'id' }],
+    crossModelSkips: [],
     warnings: ['parser warning'],
   };
 }
@@ -76,6 +77,65 @@ describe('importMetricflowSemanticModels', () => {
       errors: [],
       touchedSources: [{ connectionId: 'warehouse-1', sourceName: 'orders' }],
     });
+  });
+
+  it('names cross-model skip inputs by their real source names, keeping underscores', async () => {
+    const scoped = {
+      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+      getManifestEntry: vi.fn().mockResolvedValue(null),
+      isManifestBacked: vi.fn().mockResolvedValue(false),
+      loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [] }),
+      loadSource: vi.fn().mockResolvedValue(null),
+      writeSource: vi.fn().mockResolvedValue({ warnings: [] }),
+    };
+    const semanticLayerService = {
+      forWorktree: vi.fn().mockReturnValue(scoped),
+      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+      getManifestEntry: vi.fn(),
+      isManifestBacked: vi.fn(),
+      loadAllSources: vi.fn(),
+      loadSource: vi.fn(),
+      writeSource: vi.fn(),
+    };
+
+    const model = (name: string, modelRef: string): MetricFlowParseResult['semanticModels'][number] => ({
+      name,
+      description: name,
+      modelRef,
+      dimensions: [],
+      measures: [],
+      entities: [],
+      defaultTimeDimension: null,
+    });
+
+    const result = await importMetricflowSemanticModels(
+      { semanticLayerService },
+      {
+        connectionId: 'warehouse-1',
+        parseResult: {
+          semanticModels: [model('fct_orders', 'fct_orders'), model('dim_campaigns', 'dim_campaigns')],
+          relationships: [],
+          crossModelSkips: [
+            {
+              name: 'roas',
+              inputs: [
+                { modelRef: 'fct_orders', measure: 'total_revenue' },
+                { modelRef: 'dim_campaigns', measure: 'total_spend' },
+              ],
+              filtered: true,
+            },
+          ],
+          warnings: [],
+        },
+        targetSchema: null,
+        hostTables: [],
+        workdir: '/tmp/session-worktree',
+      },
+    );
+
+    expect(result.warnings).toEqual([
+      "Metric 'roas': inputs span multiple semantic models (fct_orders.total_revenue, dim_campaigns.total_spend), which ktx does not support; skipped. Query those inputs together, with their filters, to get the numbers.",
+    ]);
   });
 
   it('updates count when an existing semantic model source exists', async () => {

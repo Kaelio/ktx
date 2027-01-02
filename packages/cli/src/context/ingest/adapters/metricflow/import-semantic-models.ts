@@ -92,6 +92,17 @@ export async function importMetricflowSemanticModels(
     modelContexts.push(context);
   }
 
+  // Cross-model metrics were skipped at parse time; name their inputs by the real source names.
+  for (const skip of input.parseResult.crossModelSkips) {
+    const named = skip.inputs
+      .map(({ modelRef, measure }) => `${sourceNameByModelRef.get(modelRef) ?? modelRef}.${measure}`)
+      .join(', ');
+    const together = skip.filtered ? 'Query those inputs together, with their filters,' : 'Query those inputs together';
+    warnings.push(
+      `Metric '${skip.name}': inputs span multiple semantic models (${named}), which ktx does not support; skipped. ${together} to get the numbers.`,
+    );
+  }
+
   const validRelationships = filterValidMetricflowRelationships(
     input.parseResult.relationships,
     availableColumnNamesByModelRef,

@@ -36,6 +36,7 @@ function simpleMeasureExpr(measure: ParsedSimpleMeasure): string {
   }
 }
 
+/** @internal */
 export function toKebabCaseMetricflowName(str: string): string {
   return str
     .toLowerCase()
