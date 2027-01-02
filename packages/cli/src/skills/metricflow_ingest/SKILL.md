@@ -25,9 +25,10 @@ A MetricFlow `semantic_model` maps to an SL source; MetricFlow `measures` map to
 | `metrics: [{ type: ratio, type_params: { numerator, denominator } }]` | Same as derived; `expr: "numerator / NULLIF(denominator, 0)"` if no explicit expr | Safe-division by default. |
 | `filter:` on an input (`numerator: { name, filter }`, `metrics: [{ name, filter }]`) | **Extra measure** `<metric>__<numerator\|denominator\|alias>` with `expr: <input measure>` and `filter:`; the metric's `expr:` uses it | Without it, a filtered share reads 100%. The import already writes these; keep them. |
 | `filter:` on a derived or ratio metric | `filter:` on the derived measure | It applies to every input. |
-| `non_additive_dimension: { name, window_choice, window_groupings }` on a measure | **Standalone** source with SQL that keeps only the rows at the `min` or `max` (`window_choice`, `min` if omitted) of that dimension, for each combination of `window_groupings` | Never write it as a plain measure: a daily balance would be added up once for every day. The import skips it and the metrics that use it. |
+| `{{ Metric('x', ...) }}` inside a `filter:` | **Standalone** source that first computes the referenced metric (e.g. a count per entity), then filters on it; never write the bare metric name | ktx cannot evaluate a metric inside a measure filter. The import skips the metric, and the metrics that use it, with a warning. |
+| `non_additive_dimension: { name, window_choice, window_groupings }` on a measure | **Standalone** source that keeps every row and adds a boolean flag per period you need — `is_last = day = MAX(day) OVER (PARTITION BY <window_groupings>)` for the latest overall, `is_last_in_month = day = MAX(day) OVER (PARTITION BY <window_groupings>, DATE_TRUNC('month', day))` for per month (use `MIN` when `window_choice` is `min`) — then one measure per period, filtered on its flag, whose description says which period to group by. One measure cannot serve day, week and month at once. | `window_choice` is required; dbt refuses the measure without it. Never write it as a plain measure: a daily balance would be added up once for every day. The import skips it and the metrics that use it. |
 | `agg: percentile` without a `percentile` | **Do not write** it, nor the metrics that use it | dbt refuses to run it. Never guess the median. The import skips it with a warning. |
-| `metrics: [{ type: cumulative, type_params: { window, grain_to_date } }]` | **Standalone** source with a window-function SQL; reference the resulting column as a normal measure | ktx SL has no first-class cumulative primitive (spec Non-goals). |
+| `metrics: [{ type: cumulative, type_params: { window, grain_to_date } }]` | **Standalone** source that sums each trailing window on a day-by-dimension grid; reference the resulting column as a normal measure | ktx SL has no first-class cumulative primitive (spec Non-goals). |
 | `offset_window:` or `offset_to_grain:` on an input of a derived metric | **Standalone** source with SQL that puts each period and the earlier one it is compared with on the same row | Never drop the offset: `(revenue - revenue) / revenue` is always 0. |
 | `metrics: [{ type: conversion }]` | **Flag for human** - do NOT write. Emit a wiki note describing the intended semantics. | No ktx equivalent in v1. |
 | Metric not mappable | Wiki page `<metric_name>-definition.md` with the full YAML body quoted | Capture the intent even if we can't emit SL. |
@@ -116,7 +117,7 @@ After every `sl_write_source`, call `sl_validate`. The warehouse will reject inv
 
 ## Cumulative metrics - sql-standalone fallback
 
-ktx SL has no first-class `window:` or `grain_to_date:` primitive in v1 (spec Non-goals). Translate a MetricFlow cumulative metric to a standalone SL source with a window-function SQL:
+ktx SL has no first-class `window:` or `grain_to_date:` primitive in v1 (spec Non-goals). Translate a MetricFlow cumulative metric to a standalone SL source that sums each trailing window on a day-by-dimension grid, so the value is right per day and per dimension even when a dimension has no rows on a day:
 
 ```yaml
 # MetricFlow input:
@@ -133,19 +134,23 @@ metrics:
 name: cum_revenue_7d
 source_type: sql
 sql: |
-  SELECT
-    ordered_at,
-    SUM(amount) OVER (ORDER BY ordered_at RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND CURRENT ROW) AS cum_revenue_7d,
-    order_id
-  FROM analytics.orders
-grain: [order_id]
+  SELECT d.day AS day, r.region AS region, SUM(o.amount) AS cum_revenue_7d
+  FROM (SELECT DISTINCT CAST(ordered_at AS DATE) AS day FROM analytics.orders) d
+  CROSS JOIN (SELECT DISTINCT region FROM analytics.orders) r
+  LEFT JOIN analytics.orders o
+    ON (o.region = r.region OR (o.region IS NULL AND r.region IS NULL))
+   AND CAST(o.ordered_at AS DATE) BETWEEN d.day - INTERVAL '6' DAY AND d.day
+  GROUP BY d.day, r.region
+grain: [day, region]
 columns:
-  - {name: ordered_at, type: time, role: time}
+  - {name: day, type: time, role: time}
+  - {name: region, type: string}
   - {name: cum_revenue_7d, type: number}
-  - {name: order_id, type: string}
 measures:
-  - {name: cum_revenue_7d, expr: "max(cum_revenue_7d)"}
+  - {name: cum_revenue_7d, expr: "sum(cum_revenue_7d)"}
 ```
+
+A `7 days` window is the current day plus the 6 before it, so the join spans `INTERVAL '6' DAY`, not 7. The day-by-dimension grid keeps a dimension value with no rows on a day from dropping out of its window. Always group a query by `day` or filter it to one day: summing across days counts the same orders in every window they fall into. Days with no orders in any dimension are missing unless the day list comes from a calendar table. Match a dimension's NULLs in the join (`o.region = r.region OR (o.region IS NULL AND r.region IS NULL)`), or rows with a null value drop out. The source answers correctly only along the dimensions in its grid (here `region`) and its `day` grain.
 
 Pick the time column based on the semantic_model's `defaults.agg_time_dimension` (e.g. `ordered_at`). If the MetricFlow config omits it, probe the base table for time-typed columns and choose the most obvious. After writing the standalone SQL source, call `emit_unmapped_fallback` with `rawPath` set to the MetricFlow file path, `reason: "cumulative_metric_unsupported"`, and `fallback: "sql_standalone"`.
 
