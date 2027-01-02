@@ -2,7 +2,7 @@ import type { SemanticLayerService } from '../../../../context/sl/semantic-layer
 import type { SemanticLayerSource } from '../../../../context/sl/types.js';
 import { addTouchedSlSource, createTouchedSlSources, listTouchedSlSources, type TouchedSlSource } from '../../../../context/tools/touched-sl-sources.js';
 import { findScannedTable } from '../../scanned-table.js';
-import type { MetricFlowParseResult } from './deep-parse.js';
+import { type CrossModelMetric, crossModelInput, type MetricFlowParseResult } from './deep-parse.js';
 import {
   buildMetricflowJoinsForModel,
   buildMetricflowSemanticModelSource,
@@ -27,7 +27,13 @@ export interface MetricFlowImportResult {
 
 type MetricflowSemanticLayerWriter = Pick<
   SemanticLayerService,
-  'findManifestEntryByTableRef' | 'getManifestEntry' | 'isManifestBacked' | 'loadAllSources' | 'loadSource' | 'writeSource'
+  | 'findManifestEntryByTableRef'
+  | 'getManifestEntry'
+  | 'isManifestBacked'
+  | 'loadAllSources'
+  | 'loadSource'
+  | 'manifestQuoterFor'
+  | 'writeSource'
 >;
 
 type MetricflowSemanticLayerService = MetricflowSemanticLayerWriter & {
@@ -65,14 +71,12 @@ export async function importMetricflowSemanticModels(
   let sourcesUpdated = 0;
   let sourcesSkipped = 0;
 
-  const preexistingSourceNames = new Set(
-    (await semanticLayerService.loadAllSources(input.connectionId)).sources.map((source) => source.name),
-  );
+  const preexistingSources = (await semanticLayerService.loadAllSources(input.connectionId)).sources;
+  const preexistingSourceNames = new Set(preexistingSources.map((source) => source.name));
   const modelContexts: MetricflowSemanticModelImportContext[] = [];
   const sourceNameByModelRef = new Map<string, string>();
   const sourceNameByManifestName = new Map<string, string>();
   const availableColumnNamesByModelRef = new Map<string, Set<string>>();
-  const skippedMeasures = new Set<string>();
 
   for (const semanticModel of input.parseResult.semanticModels) {
     const matchedTable = findMatchingMetricflowTable(semanticModel.modelRef, input.hostTables, input.targetSchema);
@@ -88,7 +92,6 @@ export async function importMetricflowSemanticModels(
       ? useScannedTimeColumns(semanticModel, manifestSource.columns)
       : { model: semanticModel, skipped: new Map<string, string>() };
     for (const [name, reason] of skipped) {
-      skippedMeasures.add(name);
       // The parser adds measures with double underscores, which are part of another metric.
       if (!name.includes('__')) {
         warnings.push(`Metric '${name}': ${reason}, skipped`);
@@ -104,26 +107,32 @@ export async function importMetricflowSemanticModels(
     modelContexts.push(context);
   }
 
-  // Cross-model metrics were skipped at parse time; name their inputs by the real source names.
-  for (const skip of input.parseResult.crossModelSkips) {
-    const missing = skip.inputs.find(({ measure }) => skippedMeasures.has(measure));
-    if (missing) {
-      warnings.push(`Metric '${skip.name}': it uses '${missing.measure}', which is not supported, skipped`);
-      continue;
-    }
-    const named = skip.inputs
-      .map(({ modelRef, measure }) => `${sourceNameByModelRef.get(modelRef) ?? modelRef}.${measure}`)
-      .join(', ');
-    const together = skip.filtered ? 'Query those inputs together, with their filters,' : 'Query those inputs together';
-    warnings.push(
-      `Metric '${skip.name}': inputs span multiple semantic models (${named}), which ktx does not support; skipped. ${together} to get the numbers.`,
-    );
-  }
-
   const validRelationships = filterValidMetricflowRelationships(
     input.parseResult.relationships,
     availableColumnNamesByModelRef,
   );
+  if (input.parseResult.crossModelMetrics.length > 0) {
+    const joins = [
+      ...preexistingSources.flatMap((source) =>
+        source.joins.map((join) => [source.name, join.to].map((name) => sourceNameByManifestName.get(name) ?? name)),
+      ),
+      ...modelContexts.flatMap((context) =>
+        buildMetricflowJoinsForModel(context.model, validRelationships, sourceNameByModelRef).map((join) => [
+          context.sourceName,
+          join.to,
+        ]),
+      ),
+    ];
+    warnings.push(
+      ...addCrossModelMetrics({
+        metrics: input.parseResult.crossModelMetrics,
+        contexts: modelContexts,
+        joins,
+        quoter: await semanticLayerService.manifestQuoterFor(input.connectionId),
+      }),
+    );
+  }
+
   const availableTargetModelRefs = new Set(
     modelContexts
       .filter(
@@ -204,6 +213,90 @@ export async function importMetricflowSemanticModels(
     errors,
     touchedSources: listTouchedSlSources(touched),
   };
+}
+
+/**
+ * Add the metrics whose inputs span semantic models to the model of their first input. An input of
+ * another model goes by `source.measure`. Without joins between the sources, ktx can't query them
+ * together, so such a metric is left out, like one with an input that is. Returns the warnings.
+ */
+function addCrossModelMetrics({
+  metrics,
+  contexts,
+  joins,
+  quoter,
+}: {
+  metrics: CrossModelMetric[];
+  contexts: MetricflowSemanticModelImportContext[];
+  joins: string[][];
+  quoter: Awaited<ReturnType<SemanticLayerService['manifestQuoterFor']>>;
+}): string[] {
+  const warnings: string[] = [];
+  const skipped = new Set<string>();
+  const contextFor = (model: string) => contexts.find((context) => context.model.name === model);
+  const quote = (name: string) => (/^\w+$/.test(name) ? name : (quoter?.quote(name) ?? name));
+
+  for (const metric of metrics) {
+    const inputs = metric.inputs.flatMap(({ model, measure }) => {
+      const context = contextFor(model);
+      return context ? [{ context, measure }] : [];
+    });
+    const [owner] = inputs;
+    const skippedInput = metric.inputs.find(({ measure }) => skipped.has(measure))?.measure;
+    let reason: string | undefined;
+    if (skippedInput) {
+      reason = `it uses '${skippedInput}', which is not supported`;
+    } else if (!owner || !areConnected(new Set(inputs.map(({ context }) => context.sourceName)), joins)) {
+      const names = inputs.map(({ context, measure }) => `${context.sourceName}.${measure}`).join(', ');
+      reason = `its inputs are in sources that no join connects (${names})`;
+    }
+
+    if (reason || !owner) {
+      skipped.add(metric.name);
+      warnings.push(`Metric '${metric.name}': ${reason}, skipped`);
+      for (const { model, measure } of metric.ownMeasures) {
+        const context = contextFor(model);
+        if (context) {
+          context.model = { ...context.model, measures: context.model.measures.filter(({ name }) => name !== measure) };
+        }
+      }
+      continue;
+    }
+
+    const names = new Map(
+      inputs.map(({ context, measure }, i) => [
+        crossModelInput(i),
+        context === owner.context ? measure : `${quote(context.sourceName)}.${measure}`,
+      ]),
+    );
+    const { model } = owner.context;
+    owner.context.model = {
+      ...model,
+      measures: [
+        ...model.measures.filter(({ name }) => name !== metric.name),
+        {
+          type: 'derived',
+          name: metric.name,
+          expr: metric.expr.replace(/\w+/g, (word) => names.get(word) ?? word),
+          description: metric.description,
+        },
+      ],
+    };
+  }
+  return warnings;
+}
+
+/** Whether joins lead from each source to each other one. */
+function areConnected(sources: Set<string>, joins: string[][]): boolean {
+  const reached = new Set([...sources].slice(0, 1));
+  for (const name of reached) { // grows while it is read
+    for (const join of joins) {
+      if (join.includes(name)) {
+        join.forEach((end) => reached.add(end));
+      }
+    }
+  }
+  return [...sources].every((name) => reached.has(name));
 }
 
 /** A table that shares its name with one in another schema has a source with another name than the table. */

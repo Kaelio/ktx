@@ -110,7 +110,7 @@ function isMetricFlowParseResult(value: unknown): value is MetricFlowParseResult
   return (
     Array.isArray(candidate.semanticModels) &&
     Array.isArray(candidate.relationships) &&
-    Array.isArray(candidate.crossModelSkips) &&
+    Array.isArray(candidate.crossModelMetrics) &&
     Array.isArray(candidate.warnings)
   );
 }

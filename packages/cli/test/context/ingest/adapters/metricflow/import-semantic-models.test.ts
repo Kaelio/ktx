@@ -4,6 +4,9 @@ import {
   type MetricFlowParseResult,
 } from '../../../../../src/context/ingest/adapters/metricflow/deep-parse.js';
 import { importMetricflowSemanticModels } from '../../../../../src/context/ingest/adapters/metricflow/import-semantic-models.js';
+import { manifestIdentifierQuoterForConnectionType } from '../../../../../src/context/sl/semantic-layer.service.js';
+
+const yaml = String.raw;
 
 const DBT_SYSTEM_EMAIL = ['system@kae', 'lio.dev'].join('');
 
@@ -21,7 +24,7 @@ function parseResult(): MetricFlowParseResult {
       },
     ],
     relationships: [{ fromTable: 'orders', fromColumn: 'customer_id', toTable: 'customers', toColumn: 'id' }],
-    crossModelSkips: [],
+    crossModelMetrics: [],
     warnings: ['parser warning'],
   };
 }
@@ -30,6 +33,7 @@ describe('importMetricflowSemanticModels', () => {
   it('writes semantic models through a worktree-scoped semantic layer service and returns touched sources', async () => {
     const scoped = {
       findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+      manifestQuoterFor: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn().mockResolvedValue(null),
       isManifestBacked: vi.fn().mockResolvedValue(false),
       loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [] }),
@@ -39,6 +43,7 @@ describe('importMetricflowSemanticModels', () => {
     const semanticLayerService = {
       forWorktree: vi.fn().mockReturnValue(scoped),
       findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+      manifestQuoterFor: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn(),
       isManifestBacked: vi.fn(),
       loadAllSources: vi.fn(),
@@ -82,68 +87,177 @@ describe('importMetricflowSemanticModels', () => {
     });
   });
 
-  it('names cross-model skip inputs by their real source names, keeping underscores', async () => {
-    const scoped = {
-      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
-      getManifestEntry: vi.fn().mockResolvedValue(null),
-      isManifestBacked: vi.fn().mockResolvedValue(false),
-      loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [] }),
-      loadSource: vi.fn().mockResolvedValue(null),
-      writeSource: vi.fn().mockResolvedValue({ warnings: [] }),
+  describe('metrics across semantic models', () => {
+    const SCANNED: Record<string, string[]> = {
+      customers: ['customer_id', 'region'],
+      fct_orders: ['order_id', 'customer_id', 'ordered_at', 'amount', 'channel'],
+      'Support Tickets': ['ticket_id', 'customer_id', 'opened_at', 'cost'],
+      fct_visits: ['visit_id', 'pages'],
     };
-    const semanticLayerService = {
-      forWorktree: vi.fn().mockReturnValue(scoped),
-      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
-      getManifestEntry: vi.fn(),
-      isManifestBacked: vi.fn(),
-      loadAllSources: vi.fn(),
-      loadSource: vi.fn(),
-      writeSource: vi.fn(),
-    };
+    const MODELS = yaml`
+semantic_models:
+  - name: customers
+    model: ref('customers')
+    entities: [{ name: customer, type: primary, expr: customer_id }]
+    dimensions: [{ name: region, type: categorical }]
+  - name: orders
+    model: ref('fct_orders')
+    defaults: { agg_time_dimension: ordered_at }
+    entities: [{ name: customer, type: foreign, expr: customer_id }]
+    dimensions: [{ name: channel, type: categorical }, { name: ordered_at, type: time }]
+    measures: [{ name: revenue, agg: sum, expr: amount }, { name: order_count, agg: count, expr: order_id }]
+  - name: tickets
+    model: support_tickets
+    defaults: { agg_time_dimension: opened_at }
+    entities: [{ name: customer, type: foreign, expr: customer_id }]
+    dimensions: [{ name: opened_at, type: time }]
+    measures: [{ name: support_cost, agg: sum, expr: cost }]
+  - name: visits
+    model: ref('fct_visits')
+    entities: [{ name: visit, type: primary, expr: visit_id }]
+    measures: [{ name: pages, agg: sum, expr: pages }]
+metrics:
+  - { name: revenue, type: simple, type_params: { measure: revenue } }
+  - { name: order_count, type: simple, type_params: { measure: order_count } }
+  - { name: support_cost, type: simple, type_params: { measure: support_cost } }
+  - { name: pages, type: simple, type_params: { measure: pages } }
+`;
 
-    const model = (name: string, modelRef: string): MetricFlowParseResult['semanticModels'][number] => ({
-      name,
-      description: name,
-      modelRef,
-      dimensions: [],
-      measures: [],
-      entities: [],
-      defaultTimeDimension: null,
+    async function importMetrics(metrics: string) {
+      const manifest = Object.entries(SCANNED).map(([name, columns]) => ({
+        name,
+        grain: [columns[0]],
+        columns: columns.map((column) => ({ name: column, type: column.endsWith('_at') ? 'time' : 'string' })),
+        joins: [],
+        measures: [],
+      }));
+      const named = (name: string) => manifest.find((source) => source.name === name) ?? null;
+      const semanticLayerService = {
+        forWorktree: vi.fn(),
+        findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+        manifestQuoterFor: vi.fn().mockResolvedValue(manifestIdentifierQuoterForConnectionType('POSTGRES')),
+        getManifestEntry: vi.fn().mockImplementation(async (_connectionId, name) => named(name)),
+        isManifestBacked: vi.fn().mockImplementation(async (_connectionId, name) => named(name) !== null),
+        loadAllSources: vi.fn().mockResolvedValue({ sources: manifest, loadErrors: [] }),
+        loadSource: vi.fn().mockResolvedValue(null),
+        writeSource: vi.fn().mockResolvedValue({ warnings: [] }),
+      };
+      const { warnings, errors } = await importMetricflowSemanticModels(
+        { semanticLayerService },
+        {
+          connectionId: 'warehouse-1',
+          parseResult: parseMetricflowFiles([{ path: 'shop.yml', content: `${MODELS}${metrics}` }]),
+          hostTables: Object.keys(SCANNED).map((name) => ({ id: name, name, catalog: null, db: null, columns: [] })),
+        },
+      );
+      expect(errors).toEqual([]);
+      const measures = Object.fromEntries(
+        semanticLayerService.writeSource.mock.calls.flatMap(([, source]) =>
+          source.measures.map((measure: { name: string; expr: string; filter?: string }) => [
+            `${source.name}.${measure.name}`,
+            measure.filter ? [measure.expr, measure.filter] : measure.expr,
+          ]),
+        ),
+      );
+      return { warnings, measures };
+    }
+
+    it('writes the metric to the source of its first input', async () => {
+      const { warnings, measures } = await importMetrics(`
+  - { name: twice, type: derived, type_params: { expr: margin * 2, metrics: [margin] } }
+  - name: margin
+    type: derived
+    type_params: { expr: revenue - cost, metrics: [revenue, { name: support_cost, alias: cost }] }
+  - { name: cost_per_order, type: ratio, type_params: { numerator: support_cost, denominator: order_count } }
+`);
+      expect(warnings).toEqual([]);
+      expect(measures).toMatchObject({
+        'fct_orders.margin': 'revenue - support_tickets.support_cost',
+        'fct_orders.twice': 'margin * 2',
+        'support_tickets.cost_per_order': 'support_cost / NULLIF(fct_orders.order_count, 0)',
+      });
     });
 
-    const result = await importMetricflowSemanticModels(
-      { semanticLayerService },
-      {
-        connectionId: 'warehouse-1',
-        parseResult: {
-          semanticModels: [model('fct_orders', 'fct_orders'), model('dim_campaigns', 'dim_campaigns')],
-          relationships: [],
-          crossModelSkips: [
-            {
-              name: 'roas',
-              inputs: [
-                { modelRef: 'fct_orders', measure: 'total_revenue' },
-                { modelRef: 'dim_campaigns', measure: 'total_spend' },
-              ],
-              filtered: true,
-            },
-          ],
-          warnings: [],
-        },
-        targetSchema: null,
-        hostTables: [],
-        workdir: '/tmp/session-worktree',
-      },
-    );
+    it('filters the inputs, each with the columns of its own model', async () => {
+      const { warnings, measures } = await importMetrics(`
+  - name: app_margin
+    type: derived
+    filter: "{{ Dimension('customer__region') }} = 'EU' AND {{ TimeDimension('metric_time', 'day') }} >= '2026-01-01'"
+    type_params:
+      expr: revenue - support_cost
+      metrics: [{ name: revenue, filter: "{{ Dimension('order__channel') }} = 'app'" }, support_cost]
+`);
+      expect(warnings).toEqual([]);
+      const since = (column: string) => `region = 'EU' AND DATE_TRUNC('day', ${column}) >= '2026-01-01'`;
+      expect(measures).toMatchObject({
+        'fct_orders.app_margin': 'app_margin__revenue - support_tickets.app_margin__support_cost',
+        'fct_orders.app_margin__revenue': ['revenue', `channel = 'app' AND ${since('ordered_at')}`],
+        'support_tickets.app_margin__support_cost': ['support_cost', since('opened_at')],
+      });
+    });
 
-    expect(result.warnings).toEqual([
-      "Metric 'roas': inputs span multiple semantic models (fct_orders.total_revenue, dim_campaigns.total_spend), which ktx does not support; skipped. Query those inputs together, with their filters, to get the numbers.",
-    ]);
+    it('skips a metric if no join connects its sources, and the ones that use it', async () => {
+      const { warnings, measures } = await importMetrics(`
+  - name: pages_per_order
+    type: ratio
+    type_params: { numerator: { name: pages, filter: "{{ Dimension('visit__pages') }} > 1" }, denominator: order_count }
+  - { name: twice, type: derived, type_params: { expr: pages_per_order * 2, metrics: [pages_per_order] } }
+`);
+      expect(warnings).toEqual([
+        "Metric 'pages_per_order': its inputs are in sources that no join connects " +
+          '(fct_visits.pages_per_order__numerator, fct_orders.order_count), skipped',
+        "Metric 'twice': it uses 'pages_per_order', which is not supported, skipped",
+      ]);
+      expect(Object.keys(measures)).toEqual([
+        'fct_orders.revenue',
+        'fct_orders.order_count',
+        'support_tickets.support_cost',
+        'fct_visits.pages',
+      ]);
+    });
+
+    it('skips a filter or time offset on a metric across models', async () => {
+      const { warnings } = await importMetrics(`
+  - { name: margin, type: derived, type_params: { expr: revenue - support_cost, metrics: [revenue, support_cost] } }
+  - name: eu_margin
+    type: derived
+    filter: "{{ Dimension('customer__region') }} = 'EU'"
+    type_params: { expr: margin, metrics: [margin] }
+  - name: last_margin
+    type: derived
+    type_params: { expr: last, metrics: [{ name: margin, alias: last, offset_window: 1 month }] }
+`);
+      expect(warnings).toEqual([
+        "Metric 'last_margin': its time dimension is not known, skipped",
+        "Metric 'eu_margin': a filter on 'margin', whose inputs span semantic models, is not supported, skipped",
+      ]);
+    });
+
+    it('skips a time window or offset next to an input of another model', async () => {
+      const { warnings, measures } = await importMetrics(`
+  - name: revenue_7d
+    type: cumulative
+    type_params: { measure: revenue, cumulative_type_params: { window: 7 days } }
+  - { name: margin_7d, type: derived, type_params: { expr: revenue_7d - support_cost, metrics: [revenue_7d, support_cost] } }
+  - name: growth_less_cost
+    type: derived
+    type_params:
+      expr: last - support_cost
+      metrics: [{ name: revenue, alias: last, offset_window: 1 month }, support_cost]
+`);
+      expect(warnings).toEqual(
+        ['margin_7d', 'growth_less_cost'].map((name) =>
+          expect.stringMatching(`'${name}': '.*' with a time window or offset next to an input of another semantic model`),
+        ),
+      );
+      expect(Object.keys(measures).filter((name) => /margin|growth/.test(name))).toEqual([]);
+    });
   });
 
   it('updates count when an existing semantic model source exists', async () => {
     const scoped = {
       findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+      manifestQuoterFor: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn().mockResolvedValue(null),
       isManifestBacked: vi.fn().mockResolvedValue(false),
       loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [] }),
@@ -155,6 +269,7 @@ describe('importMetricflowSemanticModels', () => {
     const semanticLayerService = {
       forWorktree: vi.fn().mockReturnValue(scoped),
       findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+      manifestQuoterFor: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn(),
       isManifestBacked: vi.fn(),
       loadAllSources: vi.fn(),
@@ -184,6 +299,7 @@ describe('importMetricflowSemanticModels', () => {
   ])('for a model on b.main.orders, writes to $writtenTo when $scanned was scanned', async ({ scanned, writtenTo }) => {
     const source = { name: 'b_main_orders', table: scanned, grain: ['id'], columns: [], joins: [], measures: [] };
     const service = {
+      manifestQuoterFor: vi.fn().mockResolvedValue(null),
       findManifestEntryByTableRef: vi.fn(async (_connectionId: string, ref: string) =>
         scanned === ref || scanned.endsWith(`.${ref}`) ? source : null,
       ),
@@ -211,6 +327,7 @@ describe('importMetricflowSemanticModels', () => {
   it('writes to the renamed source of a table that shares its name with another schema', async () => {
     const crmOrders = { name: 'crm_orders', table: 'crm.orders', grain: ['id'], columns: [], joins: [], measures: [] };
     const service = {
+      manifestQuoterFor: vi.fn().mockResolvedValue(null),
       findManifestEntryByTableRef: vi.fn(async (_connectionId: string, ref: string) =>
         ref === 'crm.orders' ? crmOrders : null,
       ),
@@ -240,6 +357,7 @@ describe('importMetricflowSemanticModels', () => {
   it('keeps domain write failures structured and continues processing', async () => {
     const scoped = {
       findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+      manifestQuoterFor: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn().mockResolvedValue(null),
       isManifestBacked: vi.fn().mockResolvedValue(false),
       loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [] }),
@@ -249,6 +367,7 @@ describe('importMetricflowSemanticModels', () => {
     const semanticLayerService = {
       forWorktree: vi.fn().mockReturnValue(scoped),
       findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+      manifestQuoterFor: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn(),
       isManifestBacked: vi.fn(),
       loadAllSources: vi.fn(),
@@ -287,6 +406,7 @@ describe('importMetricflowSemanticModels', () => {
     const written: Array<{ name: string; table?: string; columns?: unknown[]; joins?: unknown[] }> = [];
     const scoped = {
       findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+      manifestQuoterFor: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn().mockImplementation(async (_connectionId: string, sourceName: string) => {
         return sourceName === 'orders' ? manifestOrders : null;
       }),
@@ -303,6 +423,7 @@ describe('importMetricflowSemanticModels', () => {
     const semanticLayerService = {
       forWorktree: vi.fn().mockReturnValue(scoped),
       findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+      manifestQuoterFor: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn(),
       isManifestBacked: vi.fn(),
       loadAllSources: vi.fn(),
@@ -393,6 +514,7 @@ metrics:
       const semanticLayerService = {
         forWorktree: vi.fn(),
         findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+        manifestQuoterFor: vi.fn().mockResolvedValue(null),
         getManifestEntry: vi.fn().mockResolvedValue(manifest),
         isManifestBacked: vi.fn().mockImplementation(async (_connectionId, name) => name === 'orders'),
         loadAllSources: vi.fn().mockResolvedValue({ sources: [manifest], loadErrors: [] }),
@@ -425,7 +547,7 @@ metrics:
         { name: 'total_last_month__earlier', time_column: 'ORDERED_AT', offset: '1 month' },
       ]);
       expect(measures.map(({ name }) => name)).toEqual(expect.arrayContaining(['eu_share', 'share']));
-      expect(warnings).toEqual([expect.stringContaining("Metric 'revenue_per_visit': inputs span multiple semantic models")]);
+      expect(warnings).toEqual([expect.stringContaining("Metric 'revenue_per_visit': 'revenue_7d' with a time window or offset")]);
     });
 
     it.each([
@@ -436,11 +558,11 @@ metrics:
 
       expect(measures.map(({ name }) => name)).toEqual(['total', 'shipped_total', 'shipped_7d']);
       expect(warnings).toEqual([
+        expect.stringContaining("Metric 'revenue_per_visit': 'revenue_7d' with a time window or offset"),
         `Metric 'revenue_7d': its time column 'ordered_at' ${problem}, skipped`,
         `Metric 'eu_share': its time column 'ordered_at' ${problem}, skipped`,
         `Metric 'total_last_month': its time column 'ordered_at' ${problem}, skipped`,
         `Metric 'share': its time column 'ordered_at' ${problem}, skipped`,
-        "Metric 'revenue_per_visit': it uses 'revenue_7d', which is not supported, skipped",
       ]);
     });
   });
@@ -448,6 +570,7 @@ metrics:
   it('drops joins whose keys are absent from manifest-backed source columns', async () => {
     const scoped = {
       findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+      manifestQuoterFor: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn().mockResolvedValue({
         name: 'orders',
         table: 'analytics.orders',
@@ -466,6 +589,7 @@ metrics:
     const semanticLayerService = {
       forWorktree: vi.fn().mockReturnValue(scoped),
       findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+      manifestQuoterFor: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn(),
       isManifestBacked: vi.fn(),
       loadAllSources: vi.fn(),
@@ -502,6 +626,7 @@ metrics:
     const written: Array<{ name: string; joins?: unknown[] }> = [];
     const scoped = {
       findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+      manifestQuoterFor: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn().mockResolvedValue(null),
       isManifestBacked: vi.fn().mockResolvedValue(false),
       loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [] }),
@@ -521,6 +646,7 @@ metrics:
     const semanticLayerService = {
       forWorktree: vi.fn().mockReturnValue(scoped),
       findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+      manifestQuoterFor: vi.fn().mockResolvedValue(null),
       getManifestEntry: vi.fn(),
       isManifestBacked: vi.fn(),
       loadAllSources: vi.fn(),
