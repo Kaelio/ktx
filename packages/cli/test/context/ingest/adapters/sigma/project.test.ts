@@ -357,7 +357,7 @@ describe('sources from Sigma in the semantic layer', () => {
     const result = await projectSigmaDataModels({ ...makeCtx(stagedDir, vi.fn()), semanticLayerService: service }, service);
     const { sources, loadErrors } = await service.loadAllSources('warehouse-main');
     expect(loadErrors).toEqual([]);
-    return { result, source: sources.find((s) => s.name === 'orders_model') };
+    return { result, source: sources.find((s) => s.name.startsWith('orders_model')) };
   }
 
   it('takes the names, types and grain of the scanned table', async () => {
@@ -490,5 +490,204 @@ describe('sources from Sigma in the semantic layer', () => {
     const { result, source } = await importColumns([{ id: 'a1', formula: 'Sum([Price])', name: 'Sales' }]);
     expect(source).toBeUndefined();
     expect(result.warnings).toEqual([expect.stringContaining('it shows no columns of DB.SALES.ORDERS')]);
+  });
+
+  describe('joins', () => {
+    const TRIP_COLUMNS = ['ID', 'START_STATION_ID', 'END_STATION_ID', 'CITY', 'ZONE'];
+    const SCANNED_BIKES = `tables:
+  TRIP:
+    table: FUN.BIKES.TRIP
+    columns:
+      - { name: ID, type: number, pk: true }
+      - { name: START_STATION_ID, type: number }
+      - { name: END_STATION_ID, type: number }
+      - { name: CITY, type: string }
+      - { name: ZONE, type: number }
+  STATIONS:
+    table: FUN.BIKES.STATIONS
+    columns:
+      - { name: ID, type: number, pk: true }
+      - { name: NAME, type: string }
+  ZONES:
+    table: FUN.BIKES.ZONES
+    columns:
+      - { name: CITY, type: string, pk: true }
+      - { name: ZONE, type: number, pk: true }
+  EVENTS:
+    table: FUN.BIKES.EVENTS
+    columns:
+      - { name: STATION_ID, type: number }
+      - { name: KIND, type: string }
+`;
+
+    const column = (table: string, name: string, extra = {}) => ({
+      id: `inode-${table}/${name}`,
+      formula: `[${table}/${name}]`,
+      ...extra,
+    });
+    const element = (table: string, columns: unknown[], relationships?: unknown[], extra = {}) => ({
+      id: table,
+      kind: 'table',
+      source: { kind: 'warehouse-table', connectionId: 'c', path: ['FUN', 'BIKES', table] },
+      columns,
+      relationships,
+      ...extra,
+    });
+    const relationship = (name: string, target: string, keys: Array<[string, string]>) => ({
+      id: name,
+      name,
+      targetElementId: target,
+      keys: keys.map(([from, to]) => ({ sourceColumnId: `inode-TRIP/${from}`, targetColumnId: `inode-${target}/${to}` })),
+    });
+    const trip = (...relationships: unknown[]) =>
+      element('TRIP', TRIP_COLUMNS.map((name) => column('TRIP', name)), relationships);
+    const stations = element('STATIONS', [column('STATIONS', 'ID'), column('STATIONS', 'NAME')]);
+    const toStart = relationship('Start Station', 'STATIONS', [['START_STATION_ID', 'ID']]);
+
+    async function importElements(...elements: unknown[]) {
+      const stagedDir = join(tempDir, 'staged');
+      await writeFile(join(stagedDir, 'data-models', 'dm-1.json'), makeStagedModel('dm-1', 'Bikes', makeSpec(elements)));
+      const result = await projectSigmaDataModels(
+        { ...makeCtx(stagedDir, vi.fn()), semanticLayerService: service },
+        service,
+      );
+      const { sources, loadErrors } = await service.loadAllSources('warehouse-main');
+      expect(loadErrors).toEqual([]);
+      const named = (name: string) => sources.find((source) => source.name === name);
+      return { errors: result.errors, warnings: result.warnings, trip: named('bikes_trip'), stations: named('bikes_stations'), named };
+    }
+
+    it('turns a relationship into a join from the element that has it', async () => {
+      await addScan(SCANNED_BIKES);
+      const { errors, warnings, ...sources } = await importElements(trip(toStart), stations);
+      expect([...errors, ...warnings]).toEqual([]);
+      expect(sources.stations?.joins).toEqual([]);
+      expect(sources.trip?.joins).toEqual([
+        { to: 'bikes_stations', on: 'bikes_trip.START_STATION_ID = bikes_stations.ID', relationship: 'many_to_one' },
+      ]);
+    });
+
+    it('finds a target that comes first', async () => {
+      await addScan(SCANNED_BIKES);
+      const { trip: source } = await importElements(stations, trip(toStart));
+      expect(source?.joins).toHaveLength(1);
+    });
+
+    it('keeps two relationships to one table apart', async () => {
+      await addScan(SCANNED_BIKES);
+      const toEnd = relationship('End Station', 'STATIONS', [['END_STATION_ID', 'ID']]);
+      const { trip: source } = await importElements(trip(toStart, toEnd), stations);
+      expect(source?.joins).toEqual([
+        {
+          to: 'bikes_stations',
+          alias: 'bikes_trip_start_station',
+          on: 'bikes_trip.START_STATION_ID = bikes_trip_start_station.ID',
+          relationship: 'many_to_one',
+        },
+        {
+          to: 'bikes_stations',
+          alias: 'bikes_trip_end_station',
+          on: 'bikes_trip.END_STATION_ID = bikes_trip_end_station.ID',
+          relationship: 'many_to_one',
+        },
+      ]);
+    });
+
+    it('gives every source and alias of a data model its own name', async () => {
+      await addScan(SCANNED_BIKES);
+      const station = (name: string) => ({ ...stations, id: name, name });
+      const toStation = (name: string, target: string) => ({
+        ...relationship(name, 'STATIONS', [['START_STATION_ID', 'ID']]),
+        targetElementId: target,
+      });
+      const { named, trip: source } = await importElements(
+        trip(toStation('Start', 'STATIONS'), toStation('A B', 'STATIONS')),
+        { ...trip(toStation('B', 'STATIONS'), toStation('C', 'STATIONS')), id: 'TRIP A', name: 'trip a' },
+        stations,
+        station('trip start'),
+      );
+      expect(named('bikes_trip_start')?.table).toBe('FUN.BIKES.STATIONS');
+      expect(source?.joins.map((join) => join.alias)).toEqual(['bikes_trip_start_2', 'bikes_trip_a_b']);
+      expect(named('bikes_trip_a')?.joins.map((join) => join.alias)).toEqual(['bikes_trip_a_b_2', 'bikes_trip_a_c']);
+    });
+
+    it('imports the other tables if one fails', async () => {
+      await addScan(SCANNED_BIKES);
+      const findTable = service.findManifestEntryByTableRef.bind(service);
+      vi.spyOn(service, 'findManifestEntryByTableRef').mockImplementation(async (connectionId, ref) => {
+        if (ref.endsWith('STATIONS')) throw new Error('unreadable scan');
+        return findTable(connectionId, ref);
+      });
+      const { errors, warnings, ...sources } = await importElements(trip(toStart), stations);
+      expect(errors).toEqual(['Failed to import "Bikes" / "STATIONS": unreadable scan']);
+      expect(warnings).toEqual([expect.stringContaining("its target isn't imported")]);
+      expect(sources.trip?.joins).toEqual([]);
+      expect(sources.stations).toBeUndefined();
+    });
+
+    it('joins a table to itself under another name', async () => {
+      await addScan(SCANNED_BIKES);
+      const { trip: source } = await importElements(trip(relationship('Return', 'TRIP', [['END_STATION_ID', 'ID']])));
+      expect(source?.joins).toMatchObject([
+        { to: 'bikes_trip', alias: 'bikes_trip_return', on: 'bikes_trip.END_STATION_ID = bikes_trip_return.ID' },
+      ]);
+    });
+
+    it('makes one join of several keys', async () => {
+      await addScan(SCANNED_BIKES);
+      const keys: Array<[string, string]> = [
+        ['CITY', 'CITY'],
+        ['ZONE', 'ZONE'],
+      ];
+      const zones = element('ZONES', [column('ZONES', 'CITY'), column('ZONES', 'ZONE')]);
+      const { trip: source } = await importElements(trip(relationship('Zone', 'ZONES', keys)), zones);
+      expect(source?.joins.map((join) => join.on)).toEqual([
+        'bikes_trip.CITY = bikes_zones.CITY AND bikes_trip.ZONE = bikes_zones.ZONE',
+      ]);
+    });
+
+    it('reads the warehouse column of a key that Sigma hides or renames', async () => {
+      await addScan(SCANNED_BIKES);
+      const { trip: source, stations: target } = await importElements(
+        element('TRIP', [column('TRIP', 'ID'), column('TRIP', 'START_STATION_ID', { hidden: true })], [toStart]),
+        element('STATIONS', [column('STATIONS', 'ID', { name: 'Station Key' }), column('STATIONS', 'NAME')]),
+      );
+      expect(source?.joins[0]?.on).toBe('bikes_trip.START_STATION_ID = bikes_stations.station_key');
+      expect(source?.columns).toContainEqual({ name: 'START_STATION_ID', type: 'number', visibility: 'hidden' });
+      expect(target?.columns).toContainEqual({ name: 'station_key', type: 'number', expr: '"ID"' });
+      expect(target?.grain).toEqual(['station_key']);
+    });
+
+    const events = element('EVENTS', [column('EVENTS', 'STATION_ID'), column('EVENTS', 'KIND')]);
+    const zonesByCity = relationship('Zone', 'ZONES', [['CITY', 'CITY']]);
+    it.each([
+      ['part of the key', [trip(zonesByCity), element('ZONES', [column('ZONES', 'CITY')])], 'CITY isn\'t the primary key'],
+      [
+        'a table without a primary key',
+        [trip(relationship('Event', 'EVENTS', [['START_STATION_ID', 'STATION_ID']])), events],
+        "STATION_ID isn't the primary key of FUN.BIKES.EVENTS",
+      ],
+      ['a hidden table', [trip(toStart), { ...stations, hidden: true }], "its target isn't imported"],
+      [
+        'a calculated column',
+        [
+          trip({ ...toStart, keys: [{ sourceColumnId: 'calc', targetColumnId: 'inode-STATIONS/ID' }] }),
+          stations,
+        ],
+        "compares a column that isn't a column of the warehouse table",
+      ],
+      ['missing keys', [trip({ name: 'Start Station', targetElementId: 'STATIONS' }), stations], 'keys are missing'],
+    ])('leaves out a join on %s with a warning', async (_, elements, warning) => {
+      await addScan(SCANNED_BIKES);
+      const { warnings, trip: source } = await importElements(...elements);
+      expect(source?.joins).toEqual([]);
+      expect(warnings).toEqual([expect.stringContaining(warning)]);
+    });
+
+    it('leaves out a join if the target is not scanned', async () => {
+      const { warnings, trip: source } = await importElements(trip(toStart), stations);
+      expect(source?.joins).toEqual([]);
+      expect(warnings).toEqual([expect.stringContaining("FUN.BIKES.STATIONS isn't scanned")]);
+    });
   });
 });

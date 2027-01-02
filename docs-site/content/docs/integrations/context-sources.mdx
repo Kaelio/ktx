@@ -530,7 +530,9 @@ connections:
 - Context ingest (`ktx ingest sigma-main`) fetches from the Sigma API directly
 - Ingest is incremental: items whose `updatedAt` timestamp is unchanged since the last run are skipped
 - Models backed by CSV uploads or unsupported connector subtypes cannot have their spec exported; these are skipped with a warning (a Sigma API limitation)
-- Joins are not projected from Sigma data models in this release; `joins: []` is always written by the projection step. Lookup relationships visible in data model specs are captured as wiki knowledge instead.
+- A relationship between two imported tables becomes a `many_to_one` join, from the table that has the relationship. It's left out with a warning if the target isn't scanned, or if its keys aren't the primary key in the scan, because the join could repeat rows then
+- Two relationships to the same table get an `alias` each, made of the source and the relationship: `bikes_trip_start_station`
+- `Lookup()` formulas don't become joins. They are captured as wiki knowledge
 
 ---
 

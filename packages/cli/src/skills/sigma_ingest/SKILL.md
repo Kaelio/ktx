@@ -141,7 +141,7 @@ SL source, `tables:` frontmatter, `sl_refs`, or `emit_unmapped_fallback`:
 
 `project()` writes an SL source for a warehouse-table element **only when** the element's `source.connectionId` has an entry in `connectionMappings`. When no mapping exists, no SL source is written and the element is wiki-only.
 
-To determine whether an SL source exists: check whether `connectionMappings[element.source.connectionId]` resolves. If it does, use `sl_discover` to find the source by its slugified name (`<dataModelName>_<elementName>`), then:
+To determine whether an SL source exists: check whether `connectionMappings[element.source.connectionId]` resolves. If it does, use `sl_discover` to find the source by its slugified name (`<dataModelName>_<elementName>`, with the table name if the element has no name), then:
 
 - Read the existing SL source with `sl_read_source` to understand what columns and measures are captured. A column renamed in Sigma has the new name, with the warehouse column as its `expr`. Calculated columns, such as `[Price] - [Cost]` or `Sum([Price])`, aren't in the source: describe what they mean in the wiki.
 - Write a wiki candidate about the business domain if the element name, column descriptions, or data model description reveals durable knowledge not already in the wiki.
@@ -151,7 +151,11 @@ If `connectionMappings` has no entry for the element's `source.connectionId`, tr
 
 ### Joins within a data model
 
-Joins are not projected in v1; `joins: []` is always written by `project()`. `Lookup()` formulas may be described in wiki prose instead.
+`project()` turns each of an element's `relationships` into a `many_to_one` join to the source of its target. Two relationships to the same table have an `alias` each, such as `bikes_trip_start_station`.
+
+A join is left out with a warning if its target isn't imported or scanned, if it compares a calculated column, or if the target's keys aren't its primary key in the scan. Don't add such a join by hand unless `sql_execution` shows that the target has one row per key: `SELECT <keys> FROM <target> GROUP BY <keys> HAVING COUNT(*) > 1 LIMIT 1` returns nothing.
+
+`Lookup()` formulas don't become joins. Describe them in wiki prose instead.
 
 ### Non-warehouse elements (`source.kind === "table"`)
 
