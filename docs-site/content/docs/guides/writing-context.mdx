@@ -219,6 +219,30 @@ measures:
 Prefer one canonical measure plus wiki synonyms. Put competing definitions in a
 linked wiki page.
 
+### Measures from two sources
+
+A measure can use the measures of another source. Write them as
+`source.measure`:
+
+```yaml
+# orders.yaml
+measures:
+  - name: revenue
+    expr: SUM(total_amount)
+  - name: margin
+    expr: revenue - tickets.support_cost
+    description: Revenue minus the cost of support tickets.
+```
+
+Each source is added up on its own before the results are combined, so an order
+isn't counted once per ticket.
+
+- Group and filter by columns that both sources can reach without repeating rows,
+  such as the columns of `customers` if both join to it. Other columns are an
+  error.
+- Such a measure can't have a `filter`, `segments`, `window`, `grain_to_date`, or
+  `offset`. Put them on the measures it is built from.
+
 ### Rolling windows and totals to date
 
 `window` and `grain_to_date` make a measure read more days than the one it is

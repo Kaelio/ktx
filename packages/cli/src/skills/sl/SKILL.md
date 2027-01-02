@@ -178,6 +178,8 @@ measures:
 - The last period often isn't complete, and is still compared with the whole earlier one. For a fair comparison, put the offset on a `grain_to_date: month` measure. `<time_column>_as_of` in the result is the last day with data.
 - Filter on the time column for the periods to show, and don't add the earlier ones. The value is empty, and not 0, if there are no earlier rows.
 
+A measure can use measures of another source as `source.measure`, such as `{name: margin, expr: revenue - tickets.support_cost}` on orders. Each source is added up on its own, so rows aren't repeated. Group and filter it by columns that both sources can reach, such as those of a `customers` source that both join to. Put `filter`, `segments`, `window`, `grain_to_date` and `offset` on the measures it is built from, not on the measure itself.
+
 Use `safe_divide(num, den)` for ratio measures to avoid division by zero.
 
 ### Segments
