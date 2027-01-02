@@ -281,7 +281,6 @@ metrics:
 
     const result = parse(content);
     expect(result.semanticModels[0].measures.map((measure) => measure.name)).toEqual(['order_count']);
-    expect(result.crossModelMetrics).toEqual([]);
     expect(result.warnings).toEqual([]);
     const project = await parseMetricFlowStagedDir(stagedDir);
     expect(project.semanticModels[0].measureNames).toEqual(['order_count']);

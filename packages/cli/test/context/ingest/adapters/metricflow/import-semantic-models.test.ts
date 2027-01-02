@@ -17,18 +17,8 @@ function parseResult(): MetricFlowParseResult {
         defaultTimeDimension: null,
       },
     ],
-    crossModelMetrics: [
-      {
-        name: 'global_revenue',
-        label: null,
-        description: 'Revenue everywhere',
-        type: 'derived',
-        expr: 'sum(revenue)',
-        dependsOn: [{ metricName: 'orders' }],
-        filter: null,
-      },
-    ],
     relationships: [{ fromTable: 'orders', fromColumn: 'customer_id', toTable: 'customers', toColumn: 'id' }],
+    crossModelSkips: [],
     warnings: ['parser warning'],
   };
 }
@@ -68,7 +58,7 @@ describe('importMetricflowSemanticModels', () => {
     );
 
     expect(semanticLayerService.forWorktree).toHaveBeenCalledWith('/tmp/session-worktree');
-    expect(scoped.writeSource).toHaveBeenCalledTimes(2);
+    expect(scoped.writeSource).toHaveBeenCalledTimes(1);
     expect(scoped.writeSource).toHaveBeenNthCalledWith(
       1,
       'warehouse-1',
@@ -78,28 +68,74 @@ describe('importMetricflowSemanticModels', () => {
       'dbt MetricFlow sync: create source orders',
       { skipValidation: true },
     );
-    expect(scoped.writeSource).toHaveBeenNthCalledWith(
-      2,
-      'warehouse-1',
-      expect.objectContaining({ name: 'global-revenue' }),
-      'dbt MetricFlow',
-      DBT_SYSTEM_EMAIL,
-      'dbt MetricFlow sync: create cross-model source global-revenue',
-      { skipValidation: true },
-    );
     expect(result).toEqual({
       sourcesCreated: 1,
       sourcesUpdated: 0,
       sourcesSkipped: 0,
-      crossModelSourcesCreated: 1,
       relationshipsImported: 0,
       warnings: ['parser warning'],
       errors: [],
-      touchedSources: [
-        { connectionId: 'warehouse-1', sourceName: 'global-revenue' },
-        { connectionId: 'warehouse-1', sourceName: 'orders' },
-      ],
+      touchedSources: [{ connectionId: 'warehouse-1', sourceName: 'orders' }],
     });
+  });
+
+  it('names cross-model skip inputs by their real source names, keeping underscores', async () => {
+    const scoped = {
+      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+      getManifestEntry: vi.fn().mockResolvedValue(null),
+      isManifestBacked: vi.fn().mockResolvedValue(false),
+      loadAllSources: vi.fn().mockResolvedValue({ sources: [], loadErrors: [] }),
+      loadSource: vi.fn().mockResolvedValue(null),
+      writeSource: vi.fn().mockResolvedValue({ warnings: [] }),
+    };
+    const semanticLayerService = {
+      forWorktree: vi.fn().mockReturnValue(scoped),
+      findManifestEntryByTableRef: vi.fn().mockResolvedValue(null),
+      getManifestEntry: vi.fn(),
+      isManifestBacked: vi.fn(),
+      loadAllSources: vi.fn(),
+      loadSource: vi.fn(),
+      writeSource: vi.fn(),
+    };
+
+    const model = (name: string, modelRef: string): MetricFlowParseResult['semanticModels'][number] => ({
+      name,
+      description: name,
+      modelRef,
+      dimensions: [],
+      measures: [],
+      entities: [],
+      defaultTimeDimension: null,
+    });
+
+    const result = await importMetricflowSemanticModels(
+      { semanticLayerService },
+      {
+        connectionId: 'warehouse-1',
+        parseResult: {
+          semanticModels: [model('fct_orders', 'fct_orders'), model('dim_campaigns', 'dim_campaigns')],
+          relationships: [],
+          crossModelSkips: [
+            {
+              name: 'roas',
+              inputs: [
+                { modelRef: 'fct_orders', measure: 'total_revenue' },
+                { modelRef: 'dim_campaigns', measure: 'total_spend' },
+              ],
+              filtered: true,
+            },
+          ],
+          warnings: [],
+        },
+        targetSchema: null,
+        hostTables: [],
+        workdir: '/tmp/session-worktree',
+      },
+    );
+
+    expect(result.warnings).toEqual([
+      "Metric 'roas': inputs span multiple semantic models (fct_orders.total_revenue, dim_campaigns.total_spend), which ktx does not support; skipped. Query those inputs together, with their filters, to get the numbers.",
+    ]);
   });
 
   it('updates count when an existing semantic model source exists', async () => {
@@ -127,7 +163,7 @@ describe('importMetricflowSemanticModels', () => {
       { semanticLayerService },
       {
         connectionId: 'warehouse-1',
-        parseResult: { ...parseResult(), crossModelMetrics: [], relationships: [] },
+        parseResult: { ...parseResult(), relationships: [] },
         targetSchema: null,
         hostTables: [],
         workdir: '/tmp/session-worktree',
@@ -136,7 +172,6 @@ describe('importMetricflowSemanticModels', () => {
 
     expect(result.sourcesCreated).toBe(0);
     expect(result.sourcesUpdated).toBe(1);
-    expect(result.crossModelSourcesCreated).toBe(0);
   });
 
   it.each([
@@ -160,7 +195,7 @@ describe('importMetricflowSemanticModels', () => {
       { semanticLayerService: { ...service, forWorktree: () => service } },
       {
         connectionId: 'warehouse-1',
-        parseResult: { ...parseResult(), crossModelMetrics: [], relationships: [] },
+        parseResult: { ...parseResult(), relationships: [] },
         targetSchema: 'main',
         hostTables: [{ id: 'b-orders', name: 'orders', catalog: 'b', db: 'main', columns: [] }],
         workdir: '/tmp/session-worktree',
@@ -187,7 +222,7 @@ describe('importMetricflowSemanticModels', () => {
       { semanticLayerService: { ...service, forWorktree: () => service } },
       {
         connectionId: 'warehouse-1',
-        parseResult: { ...parseResult(), crossModelMetrics: [], relationships: [] },
+        parseResult: { ...parseResult(), relationships: [] },
         targetSchema: 'crm',
         hostTables: ['ops', 'crm'].map((db) => ({ id: `${db}-orders`, name: 'orders', catalog: null, db, columns: [] })),
         workdir: '/tmp/session-worktree',
@@ -229,10 +264,8 @@ describe('importMetricflowSemanticModels', () => {
       },
     );
 
-    expect(result.sourcesSkipped).toBe(1);
-    expect(result.crossModelSourcesCreated).toBe(1);
     expect(result.errors).toEqual(["Failed to import semantic model 'orders': cannot write orders"]);
-    expect(result.touchedSources).toEqual([{ connectionId: 'warehouse-1', sourceName: 'global-revenue' }]);
+    expect(result.touchedSources).toEqual([]);
   });
 
   it('writes manifest-backed semantic models as overlays', async () => {
@@ -292,7 +325,6 @@ describe('importMetricflowSemanticModels', () => {
               defaultTimeDimension: null,
             },
           ],
-          crossModelMetrics: [],
         },
         targetSchema: null,
         hostTables: [
@@ -355,7 +387,7 @@ describe('importMetricflowSemanticModels', () => {
       { semanticLayerService },
       {
         connectionId: 'warehouse-1',
-        parseResult: { ...parseResult(), crossModelMetrics: [] },
+        parseResult: { ...parseResult() },
         targetSchema: null,
         hostTables: [
           { id: 'orders-table', name: 'orders', catalog: null, db: null, columns: [{ id: 'c1', name: 'id' }] },
@@ -424,7 +456,6 @@ describe('importMetricflowSemanticModels', () => {
               defaultTimeDimension: null,
             },
           ],
-          crossModelMetrics: [],
         },
         targetSchema: null,
         hostTables: [

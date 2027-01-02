@@ -37,8 +37,8 @@ function metricflowParseResult(): MetricFlowParseResult {
         defaultTimeDimension: null,
       },
     ],
-    crossModelMetrics: [],
     relationships: [],
+    crossModelSkips: [],
     warnings: ['parser warning'],
   };
 }
@@ -120,7 +120,6 @@ describe('MetricflowSourceAdapter', () => {
 
     expect(chunk.parseArtifacts).toMatchObject({
       semanticModels: [{ name: 'orders', modelRef: 'orders' }],
-      crossModelMetrics: [],
       relationships: [],
       warnings: [],
     });
