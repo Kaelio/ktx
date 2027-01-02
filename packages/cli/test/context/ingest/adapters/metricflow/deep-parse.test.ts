@@ -1710,6 +1710,30 @@ ${growth(input)}`);
         expect(result.warnings).toEqual([`Metric 'growth': ${reason}, skipped`]);
       });
 
+      // dbt applies the filter of a simple metric to the days that it shows, and not to the earlier rows.
+      it.each([
+        ['metric', (filter: string) => `${filter}, type_params: { measure: order_total }`],
+        ['measure input', (filter: string) => `type_params: { measure: { name: order_total, ${filter} } }`],
+      ])('skips one on a simple metric with a time filter on its %s', (_place, settings) => {
+        const template = "{{ TimeDimension('metric_time', 'day') }}";
+        const result = parseMetrics(`
+  - { name: late, type: simple, ${settings(`filter: "${template} >= '2026-01-10'"`)} }
+  - { name: late_aov, type: ratio, type_params: { numerator: late, denominator: order_count } }
+  - { name: aov_earlier, type: derived, type_params: { expr: x, metrics: [{ name: late_aov, alias: x, offset_window: 1 month }] } }
+${growth('name: late, offset_window: 1 month')}`);
+
+        expect(result.warnings).toEqual([
+          `Metric 'growth': \`${template}\` in its filter chooses the days to show, which is not supported, skipped`,
+        ]);
+        // The earlier rows of a formula are filtered, as in dbt.
+        expect(result.semanticModels[0].measures.slice(8)).toMatchObject([
+          { name: 'late', filter: "DATE_TRUNC('day', created) >= '2026-01-10'" },
+          { name: 'late_aov' },
+          { name: 'aov_earlier__x', expr: 'late_aov', window: earlier },
+          { name: 'aov_earlier' },
+        ]);
+      });
+
       it('skips one with a filter on the time of the metric', () => {
         const filter = `filter: "{{ Dimension('order__ordered_at') }} > '2026-02-01'",`;
         expect(parseMetrics(growth('name: revenue, offset_window: 1 month', filter)).warnings).toEqual([

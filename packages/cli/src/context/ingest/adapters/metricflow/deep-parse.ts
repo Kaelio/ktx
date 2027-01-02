@@ -775,10 +775,17 @@ class MetricflowDeepParser {
         ? times(used.name)
         : this.getReferencedMetrics(used).flatMap((ref) => inputTimes(ref, [...path, used]));
     };
-    const measure = metric.type_params.measure;
+    const ownFilters = ({ filter, type_params: { measure } }: MetricFlowMetric) => [
+      filter,
+      typeof measure === 'object' ? measure.filter : undefined,
+    ];
     const filtered = [
-      { times: windowTimes(metric), filters: [metric.filter, typeof measure === 'object' ? measure.filter : undefined] },
-      ...this.getReferencedMetrics(metric).map((ref) => ({ times: inputTimes(ref), filters: [ref.filter] })),
+      { times: windowTimes(metric), filters: ownFilters(metric) },
+      ...this.getReferencedMetrics(metric).map((ref) => {
+        // With an offset, dbt also moves the filter of a simple metric to the days that are shown.
+        const input = ref.offset_window ? metricsByName.get(ref.name) : undefined;
+        return { times: inputTimes(ref), filters: [ref.filter, ...(input?.type === 'simple' ? ownFilters(input) : [])] };
+      }),
     ];
     for (const { times, filters } of filtered) {
       for (const clause of filters.flatMap((filter) => this.normalizeFilter(filter))) {
