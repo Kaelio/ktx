@@ -32,7 +32,7 @@ describe('LookmlSourceAdapter validation sidecars', () => {
     await mkdir(join(originRoot, 'views'), { recursive: true });
     await writeFile(
       join(originRoot, 'b2b.model.lkml'),
-      'connection: "wrong_connection"\ninclude: "views/*.view.lkml"\nexplore: orders {}\n',
+      'connection: "wrong_connection"\ninclude: "/views/*.view"\nexplore: orders {}\n',
       'utf-8',
     );
     await writeFile(
@@ -63,8 +63,10 @@ describe('LookmlSourceAdapter validation sidecars', () => {
     await expect(adapter.readFetchReport(stagedDir)).resolves.toMatchObject({ status: 'partial' });
 
     const chunks = await adapter.chunk(stagedDir);
+    expect(chunks.workUnits).toHaveLength(1);
     expect(chunks.workUnits[0]).toMatchObject({
       unitKey: 'lookml-b2b',
+      rawFiles: ['b2b.model.lkml', 'views/orders.view.lkml'],
       slDisallowed: true,
       slDisallowedReason: 'lookml_connection_mismatch',
     });

@@ -1,10 +1,11 @@
+import { posix } from 'node:path';
 import { minimatch } from 'minimatch';
-import type { ParsedLookmlProject } from './parse.js';
+import { LKML_EXT_RE, type ParsedLookmlProject } from './parse.js';
 
 export interface LookmlGraph {
   /** For each model name, every view path that model's `include:` directives resolve to. NOT filtered by ownership. */
   viewsIncludedByModel: Map<string, string[]>;
-  /** For each view path, the owning model name (lexicographically-first includer). Absent when no model includes it. */
+  /** For each view path, the owning model name: the first includer by name, mismatched models last. Absent when no model includes it. */
   ownerByViewPath: Map<string, string>;
   /** For each view path, every model name that included it (not only the owner). */
   includersByViewPath: Map<string, string[]>;
@@ -17,14 +18,20 @@ export interface LookmlGraph {
 }
 
 /**
- * Resolve a single include pattern (relative to stagedDir, may be a glob) against the
- * project's full file list. Returns the subset of `allPaths` that match.
- *
- * LookML `include:` uses a file-relative pattern with `*` matching one path segment and
- * `**` matching multiple. `minimatch` gives us exactly this.
+ * Resolve one `include:` of `fromPath` to the staged files it matches. `/x` starts at the
+ * project root, `x` at the including file's folder, and `.lkml`/`.lookml` can be left out.
+ * `//project/x` names a file of another project, which is never staged.
  */
-function resolveIncludePattern(pattern: string, allPaths: string[]): string[] {
-  return allPaths.filter((p) => minimatch(p, pattern, { nocase: false })).sort();
+function resolveIncludePattern(include: string, fromPath: string, allPaths: string[]): string[] {
+  if (include.startsWith('//')) {
+    return [];
+  }
+  const pattern = include.startsWith('/')
+    ? posix.normalize(include).slice(1)
+    : posix.join(posix.dirname(fromPath), include);
+  return allPaths
+    .filter((path) => minimatch(path, pattern) || minimatch(path.replace(LKML_EXT_RE, ''), pattern))
+    .sort();
 }
 
 function transitiveAncestors(
@@ -47,19 +54,26 @@ function transitiveAncestors(
   return [...out].sort();
 }
 
-export function buildLookmlGraph(project: ParsedLookmlProject): LookmlGraph {
+export function buildLookmlGraph(
+  project: ParsedLookmlProject,
+  mismatchedModelNames: ReadonlySet<string> = new Set(),
+): LookmlGraph {
   const viewsIncludedByModel = new Map<string, string[]>();
   const ownerByViewPath = new Map<string, string>();
   const includersByViewPath = new Map<string, string[]>();
 
-  // Iterate models in lexicographic-name order so the first-includer-wins rule produces
-  // deterministic ownership.
-  const sortedModels = [...project.models].sort((a, b) => a.name.localeCompare(b.name));
+  // First includer wins. Mismatched models come last: their work units may not write
+  // semantic-layer sources, so they own only views that no other model includes.
+  const sortedModels = [...project.models].sort(
+    (a, b) =>
+      Number(mismatchedModelNames.has(a.name)) - Number(mismatchedModelNames.has(b.name)) ||
+      a.name.localeCompare(b.name),
+  );
 
   for (const model of sortedModels) {
     const includedPaths = new Set<string>();
     for (const pattern of model.includes) {
-      for (const match of resolveIncludePattern(pattern, project.allPaths)) {
+      for (const match of resolveIncludePattern(pattern, model.path, project.allPaths)) {
         includedPaths.add(match);
       }
     }

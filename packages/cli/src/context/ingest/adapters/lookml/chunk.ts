@@ -32,7 +32,7 @@ function lookmlSlDisallowedNotes(modelName: string, existingNotes: string): stri
  *                               Emit a single EvictionUnit for diffSet.deleted.
  */
 export function chunkLookmlProject(project: ParsedLookmlProject, opts: ChunkOptions = {}): ChunkResult {
-  const graph = buildLookmlGraph(project);
+  const graph = buildLookmlGraph(project, opts.mismatchedModelNames);
   const firstRunUnits = emitFirstRunWorkUnits(project, graph, opts);
   if (!opts.diffSet) {
     return { workUnits: firstRunUnits };
@@ -58,7 +58,7 @@ function emitFirstRunWorkUnits(project: ParsedLookmlProject, graph: LookmlGraph,
     );
     // Views the model includes and which this model ALSO owns (first-includer-wins).
     const ownedViewPaths = includedViewPaths.filter((p) => graph.ownerByViewPath.get(p) === model.name);
-    // Views the model includes but that another lexicographically-earlier model owns.
+    // Views the model includes but that another model owns.
     // These land in dependencyPaths so this WU's agent can READ them, but the "canonical
     // write" for those views happens in the owner's WU.
     const nonOwnedDepViewPaths = includedViewPaths.filter((p) => graph.ownerByViewPath.get(p) !== model.name).sort();

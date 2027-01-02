@@ -39,7 +39,7 @@ export interface ParsedLookmlProject {
   allPaths: string[];
 }
 
-const LKML_EXT_RE = /\.(lkml|lookml)$/i;
+export const LKML_EXT_RE = /\.(lkml|lookml)$/i;
 const MODEL_FILE_RE = /\.model\.(lkml|lookml)$/i;
 const VIEW_FILE_RE = /\.view\.(lkml|lookml)$/i;
 const DASHBOARD_FILE_RE = /\.dashboard\.(lkml|lookml)$/i;
