@@ -157,6 +157,12 @@ A join is left out with a warning if its target isn't imported or scanned, if it
 
 `Lookup()` formulas don't become joins. Describe them in wiki prose instead.
 
+### Metrics
+
+`project()` turns each of an element's `metrics` into a measure of its source, such as `Sum([Price]) / [Metrics/Orders]` into `sum(price) / orders`. The name and description come from Sigma.
+
+A metric is left out with a warning if it uses an unsupported function, a control or a column of another table. All metrics of an element with `filters` are left out, because the source has all rows of the table. Describe what a missing metric means in the wiki, with its formula.
+
 ### Non-warehouse elements (`source.kind === "table"`)
 
 These reference another element by `elementId` — they are derived views layered on top of a warehouse-table element. They have no warehouse path of their own. Do not attempt SL writes for these elements. They may produce wiki candidates if their column names or descriptions reveal business semantics not captured by the underlying warehouse-table element.

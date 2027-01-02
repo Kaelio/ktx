@@ -492,6 +492,145 @@ describe('sources from Sigma in the semantic layer', () => {
     expect(result.warnings).toEqual([expect.stringContaining('it shows no columns of DB.SALES.ORDERS')]);
   });
 
+  describe('metrics', () => {
+    const SCANNED_SALES = `tables:
+  ORDERS:
+    table: DB.SALES.ORDERS
+    columns:
+      - { name: ORDER_ID, type: number, pk: true }
+      - { name: PRICE, type: number }
+      - { name: COST, type: number }
+      - { name: QUANTITY, type: number }
+      - { name: STATE, type: string }
+      - { name: PAID, type: boolean }
+`;
+    const COLUMNS = [
+      { id: inode('ORDER_ID'), formula: '[ORDERS/Order Id]' },
+      { id: inode('PRICE'), formula: '[ORDERS/Price]', name: 'List Price' },
+      { id: inode('COST'), formula: '[ORDERS/Cost]', hidden: true },
+      { id: inode('QUANTITY'), formula: '[ORDERS/Quantity]' },
+      { id: inode('STATE'), formula: '[ORDERS/State]' },
+      { id: inode('PAID'), formula: '[ORDERS/Paid]' },
+      { id: 'c1', formula: '([List Price] - [Cost]) * [Quantity]', name: 'Profit' },
+      { id: 'c2', formula: '[Quantity] / [ORDERS/Order Id]', name: 'Share' },
+      { id: 'c3', formula: 'If([Quantity] > 5, "big", "small")', name: 'Size' },
+      { id: 'c4', formula: 'Sum([Quantity])', name: 'Total' },
+    ];
+
+    async function importMetrics(metrics: unknown, extra = {}, scan = SCANNED_SALES) {
+      if (scan) await addScan(scan);
+      const stagedDir = join(tempDir, 'staged');
+      const source = { kind: 'warehouse-table', connectionId: 'c', path: ['DB', 'SALES', 'ORDERS'] };
+      const spec = makeSpec([{ id: 'e1', kind: 'table', name: 'Orders', source, columns: COLUMNS, metrics, ...extra }]);
+      await writeFile(join(stagedDir, 'data-models', 'dm-1.json'), makeStagedModel('dm-1', 'Shop', spec));
+      const { warnings } = await projectSigmaDataModels(
+        { ...makeCtx(stagedDir, vi.fn()), semanticLayerService: service },
+        service,
+      );
+      const { sources, loadErrors } = await service.loadAllSources('warehouse-main');
+      expect(loadErrors).toEqual([]);
+      return { warnings, source: sources.find((candidate) => candidate.name === 'shop_orders') };
+    }
+
+    it.each([
+      ['Sum([List Price])', 'sum(list_price)'],
+      ['sum([ORDERS/Price])', 'sum(list_price)'],
+      ['Count()', 'count(*)'],
+      ['Count([Quantity])', 'count(QUANTITY)'],
+      // Sigma's counts leave out empty text.
+      ['CountDistinct([state])', "count(distinct NULLIF(STATE, ''))"],
+      ['Median([Cost])', 'median(COST)'],
+      ['SumIf([Cost], [Paid])', 'sum(COST)', 'PAID'],
+      ['CountIf([State] = "TX" or [State] = "CA", Not [Paid])', 'count(*)', "(STATE = 'TX' OR STATE = 'CA') AND NOT PAID"],
+      ['CountIf(In([State], "TX", "CA"))', 'count(*)', "STATE IN ('TX', 'CA')"],
+      ['CountDistinctIf([Order Id], IsNotNull([Cost]))', 'count(distinct ORDER_ID)', 'COST IS NOT NULL'],
+      ['Sum([Profit])', 'sum((list_price - COST) * QUANTITY)'],
+      // A database could round this down, or stop at a zero.
+      ['Sum([Share])', 'sum(QUANTITY * 1.0 / NULLIF(ORDER_ID, 0))'],
+      ['MaxIf([Cost] / 2, [Size] = "big")', 'max(COST * 1.0 / 2)', "CASE WHEN QUANTITY > 5 THEN 'big' ELSE 'small' END = 'big'"],
+      ['Sum(Zn([Cost]))', 'sum(COALESCE(COST, 0))'],
+      ['SumIf([Cost], [Paid]) / (Sum([Cost]) + 1) * 100', 'sum(CASE WHEN PAID THEN COST END) / (sum(COST) + 1) * 100'],
+      ['CountIf([Paid]) - -Count()', 'count(CASE WHEN PAID THEN 1 END) - -count(*)'],
+      ['If(Count() >= 10, Avg([Cost]))', 'CASE WHEN count(*) >= 10 THEN avg(COST) END'],
+    ])('turns %s into a measure', async (formula, expr, filter?: string) => {
+      const { source, warnings } = await importMetrics([{ id: 'm1', name: 'Metric', formula, description: 'What it means' }]);
+      expect(warnings).toEqual([]);
+      expect(source?.measures).toEqual([
+        { name: 'metric', expr, ...(filter ? { filter } : {}), description: 'What it means' },
+      ]);
+    });
+
+    it('uses the measure of another metric, also one that comes later', async () => {
+      const { source } = await importMetrics([
+        { id: 'm1', name: 'Price per Order', formula: '[Metrics/2026 Sales] / [orders]' },
+        { id: 'm2', name: '2026 Sales', formula: 'Sum([List Price])' },
+        { id: 'm3', name: 'Orders', formula: 'Count()' },
+        { id: 'm4', name: 'Orders!', formula: 'Count([Order Id])' },
+      ]);
+      expect(source?.measures).toEqual([
+        { name: 'price_per_order', expr: 'metric_2026_sales / orders' },
+        { name: 'metric_2026_sales', expr: 'sum(list_price)' },
+        { name: 'orders', expr: 'count(*)' },
+        { name: 'orders_2', expr: 'count(ORDER_ID)' },
+      ]);
+    });
+
+    it('keeps a column that Sigma hides if a measure reads it', async () => {
+      const metric = { id: 'm1', name: 'Profit', formula: 'Sum([Profit])' };
+      const hidden = { name: 'COST', type: 'number', visibility: 'hidden' };
+      expect((await importMetrics([metric])).source?.columns).toContainEqual(hidden);
+      expect((await importMetrics([])).source?.columns).not.toContainEqual(hidden);
+    });
+
+    it('counts values without empty text if the type of the column is not known', async () => {
+      const { source } = await importMetrics([{ id: 'm1', name: 'States', formula: 'CountDistinct([State])' }], {}, '');
+      expect(source?.measures[0]?.expr).toBe("count(distinct CASE WHEN CAST(STATE AS VARCHAR) != '' THEN STATE END)");
+    });
+
+    it.each([
+      ['RunningTotal([Cost])', "RunningTotal() isn't supported"],
+      ['[List Price]', "it doesn't aggregate its rows"],
+      ['Sum([Cost]) / [Quantity]', 'it combines an aggregate with the values of single rows'],
+      ['Sum(Avg([Cost]))', 'Sum() contains another aggregate'],
+      ['Max([Total])', 'the calculated column [Total] aggregates rows itself'],
+      ['Sum([CUSTOMERS/Age])', "[CUSTOMERS/Age] isn't a column or metric of the table"],
+      ['CountIf([State] = Null)', 'it compares a value with Null'],
+      ['CountIf([State] = "O\'Fallon")', `the ' in "O'Fallon" isn't supported`],
+      ['Max([State] & "x")', `the "&" in "Max([State] & "x")" isn't supported`],
+      ['Sum([Cost]', '"Sum([Cost]" has no ) where one is expected'],
+      ['Sum([Cost]) +', '"Sum([Cost]) +" is incomplete'],
+      ['[Metrics/Metric] + 1', 'it refers to itself'],
+      ['[Metrics/Broken] / Count()', 'the metric "Broken" that it uses is left out'],
+      [undefined, undefined],
+    ])('leaves out %s with a warning', async (formula, reason) => {
+      const { source, warnings } = await importMetrics([
+        { id: 'm1', name: 'Metric', formula },
+        { id: 'm2', name: 'Broken', formula: 'Rank([Cost])' },
+        { id: 'm3', name: 'Orders', formula: 'Count()' },
+      ]);
+      expect(source?.measures.map(({ name }) => name)).toEqual(['orders']);
+      expect(warnings[0]).toBe(
+        reason
+          ? `"Shop" / "Orders": left out the metric "Metric", because ${reason}.`
+          : '"Shop" / "Orders": left out metric 1, because it has no formula.',
+      );
+      expect(warnings).toHaveLength(2);
+    });
+
+    it.each([
+      [{ state: 'disabled' }, 1],
+      [{ state: 'enabled' }, 0],
+      [{}, 0],
+    ])('leaves out the metrics of a filtered table, %j', async (state, count) => {
+      const filters = [{ id: 'f1', columnId: inode('STATE'), kind: 'list', mode: 'include', values: ['TX'], ...state }];
+      const { source, warnings } = await importMetrics([{ id: 'm1', name: 'Orders', formula: 'Count()' }], { filters });
+      expect(source?.measures).toHaveLength(count);
+      expect(warnings).toEqual(
+        count ? [] : ['"Shop" / "Orders": left out its metrics, because the table has a filter in Sigma.'],
+      );
+    });
+  });
+
   describe('joins', () => {
     const TRIP_COLUMNS = ['ID', 'START_STATION_ID', 'END_STATION_ID', 'CITY', 'ZONE'];
     const SCANNED_BIKES = `tables:
