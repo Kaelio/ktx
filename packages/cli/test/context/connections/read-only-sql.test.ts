@@ -361,3 +361,45 @@ describe('comment syntax by driver', () => {
     expect(wrap('select 1 as x #a', 'clickhouse')).toBe(wrapped('select 1 as x #a'));
   });
 });
+
+describe('dollar-quoted, triple-quoted and escape strings', () => {
+  const wrap = (sql: string, driver?: string) => limitSqlForExecution(sql, 10, driver);
+  const wrapped = (body: string) => `select * from (${body}) as ktx_query_result limit 10`;
+  const unchanged = (body: string, driver: string) => expect(wrap(`${body};`, driver)).toBe(wrapped(body));
+
+  it.each(['postgres', 'POSTGRESQL', 'duckdb', 'clickhouse', 'snowflake'])('reads $$ strings on %s', (driver) => {
+    unchanged("select $$it's; -- ) $$ as s", driver);
+    expect(wrap('with x as (select $$)$$ as a) select * from x', driver)).toContain('select $$)$$ as a');
+    expect(() => wrap("select $$'$$; drop table t", driver)).toThrow('Only one SQL statement can be executed.');
+  });
+
+  it.each(['postgres', 'duckdb', 'clickhouse'])('reads tagged dollar strings on %s', (driver) => {
+    unchanged("select $t$it's; $$ --$t$ as s", driver);
+  });
+
+  it('leaves dollar signs in names and parameters alone', () => {
+    unchanged('select a$b$c from t', 'postgres');
+    unchanged('select $1, $2 from t', 'postgres');
+    expect(() => wrap('select a$$; drop table t; --$$', 'postgres')).toThrow('Only one SQL statement');
+    expect(() => wrap('select $$ as s; drop table t', 'postgres')).toThrow('Only one SQL statement');
+    expect(() => wrap("select $t$'$t$; drop table t; -- '", 'snowflake')).not.toThrow();
+  });
+
+  it('reads triple-quoted and raw strings on BigQuery', () => {
+    for (const body of [
+      "select '\'\'it's; --'\'\' as s",
+      'select """say "hi"; #""" as s',
+      "select r'\'\'a\\'b; c'\'\' as s",
+    ]) {
+      unchanged(body, 'bigquery');
+    }
+    expect(() => wrap("select '\'\'a'\'\'; drop table t", 'bigquery')).toThrow('Only one SQL statement');
+  });
+
+  it.each(['postgres', 'duckdb'])("reads E'...' strings on %s", (driver) => {
+    unchanged("select E'it\\'s; x' as s", driver);
+    unchanged("select e'it\\'s; x' as s", driver);
+    unchanged("select type'C:\\' from t", driver);
+    expect(() => wrap("select E'a\\\\'; drop table t", driver)).toThrow('Only one SQL statement');
+  });
+});

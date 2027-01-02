@@ -577,7 +577,7 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
 
   async executeReadOnly(input: KtxPostgresReadOnlyQueryInput, _ctx: KtxScanContext): Promise<KtxQueryResult> {
     this.assertConnection(input.connectionId);
-    const limitedSql = limitSqlForExecution(assertReadOnlySql(input.sql), input.maxRows);
+    const limitedSql = limitSqlForExecution(assertReadOnlySql(input.sql, this.driver), input.maxRows, this.driver);
     const prepared = Array.isArray(input.params)
       ? { sql: limitedSql, params: input.params }
       : preparePostgresReadOnlyQuery(limitedSql, input.params);
@@ -906,7 +906,7 @@ export class KtxPostgresScanConnector implements KtxScanConnector {
     const pool = await this.getPool();
     const client = await pool.connect();
     try {
-      const result = await client.query(assertReadOnlySql(sql), Array.isArray(params) ? params : undefined);
+      const result = await client.query(assertReadOnlySql(sql, this.driver), Array.isArray(params) ? params : undefined);
       return {
         headers: (result.fields ?? []).map((field) => field.name),
         headerTypes: (result.fields ?? []).map((field) => PG_OID_TYPE_MAP[field.dataTypeID] ?? `oid:${field.dataTypeID}`),

@@ -223,7 +223,7 @@ export class KtxDuckDbScanConnector implements KtxScanConnector {
 
   async executeReadOnly(input: KtxReadOnlyQueryInput, _ctx: KtxScanContext): Promise<KtxQueryResult> {
     this.assertConnection(input.connectionId);
-    const result = await this.query(limitSqlForExecution(input.sql, input.maxRows));
+    const result = await this.query(limitSqlForExecution(input.sql, input.maxRows, this.driver));
     return { ...result, rowCount: result.rows.length };
   }
 
@@ -309,7 +309,7 @@ export class KtxDuckDbScanConnector implements KtxScanConnector {
 
   private async query(sql: string): Promise<Omit<KtxQueryResult, 'rowCount'>> {
     const connection = await this.db();
-    const reader = await connection.runAndReadAll(assertReadOnlySql(sql)).catch((error: unknown) => {
+    const reader = await connection.runAndReadAll(assertReadOnlySql(sql, this.driver)).catch((error: unknown) => {
       if (error instanceof Error && isDuckDbRejectedQuery(error)) {
         throw new KtxQueryError(error.message, { cause: error });
       }

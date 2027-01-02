@@ -10,15 +10,27 @@ interface SqlSyntax {
   lineComments: readonly string[];
   /** MySQL reads `--` as a comment only before a space or control character, so `5--1` is 6. */
   dashCommentNeedsSpace?: boolean;
+  /** `$$...$$` strings, and with `tagged` also `$tag$...$tag$`. */
+  dollarQuotes?: 'untagged' | 'tagged';
+  /** `\'\'\'...\'\'\'` and `"""..."""` strings. */
+  tripleQuotes?: boolean;
+  /** `E'...'` strings, in which `\` escapes the next character. */
+  escapeStrings?: boolean;
 }
 
 const STANDARD_SYNTAX: SqlSyntax = { backslashQuotes: '', lineComments: ['--'] };
 
+const POSTGRES_SYNTAX: SqlSyntax = { ...STANDARD_SYNTAX, dollarQuotes: 'tagged', escapeStrings: true };
+
 const DRIVER_SYNTAX: Record<string, SqlSyntax> = {
-  bigquery: { backslashQuotes: `'"\``, lineComments: ['--', '#'] },
-  clickhouse: { backslashQuotes: `'"\``, lineComments: ['--', '# ', '#!'] },
+  bigquery: { backslashQuotes: `'"\``, lineComments: ['--', '#'], tripleQuotes: true },
+  clickhouse: { backslashQuotes: `'"\``, lineComments: ['--', '# ', '#!'], dollarQuotes: 'tagged' },
+  duckdb: POSTGRES_SYNTAX,
   mysql: { backslashQuotes: `'"`, lineComments: ['--', '#'], dashCommentNeedsSpace: true },
-  snowflake: { backslashQuotes: `'`, lineComments: ['--', '//'] },
+  postgres: POSTGRES_SYNTAX,
+  // The connection-type spelling, as in KtxConnectionInfo.connectionType.
+  postgresql: POSTGRES_SYNTAX,
+  snowflake: { backslashQuotes: `'`, lineComments: ['--', '//'], dollarQuotes: 'untagged' },
 };
 
 function syntaxFor(driver: string | undefined): SqlSyntax {
@@ -77,31 +89,62 @@ function stripLeadingParentheses(sql: string, syntax: SqlSyntax): string {
   return rest;
 }
 
+// A `$` inside a name, as in `a$b$c`, opens nothing.
+const NAME_CHARACTER = /[\p{L}\p{N}_$]/u;
+const TAGGED_DOLLAR_QUOTE = /\$(?:[\p{L}_][\p{L}\p{N}_]*)?\$/uy;
+
+// Returns the index after the dollar-quoted string starting at `index`, or
+// `index` unchanged when there is none. One that is never closed is ordinary
+// text, so a `;` after it is still seen.
+function skipDollarQuoted(sql: string, index: number, syntax: SqlSyntax): number {
+  if (!syntax.dollarQuotes || sql[index] !== '$' || NAME_CHARACTER.test(sql[index - 1] ?? '')) {
+    return index;
+  }
+  TAGGED_DOLLAR_QUOTE.lastIndex = index;
+  const delimiter = TAGGED_DOLLAR_QUOTE.exec(sql)?.[0];
+  if (!delimiter || (syntax.dollarQuotes === 'untagged' && delimiter !== '$$')) {
+    return index;
+  }
+  const end = sql.indexOf(delimiter, index + delimiter.length);
+  return end === -1 ? index : end + delimiter.length;
+}
+
+// `E'...'`, where the E is not the end of a longer name.
+function isEscapeString(sql: string, quoteIndex: number): boolean {
+  return /e/i.test(sql[quoteIndex - 1] ?? '') && !NAME_CHARACTER.test(sql[quoteIndex - 2] ?? '');
+}
+
 // Lexes past one string literal, quoted identifier, or comment starting at
-// `index`, using standard-SQL rules ('' and "" escapes; no dollar quoting) plus
-// the driver's `syntax`. Returns the index after the token, or `index` unchanged
+// `index`, using standard-SQL rules ('' and "" escapes) plus the driver's
+// `syntax`. Returns the index after the token, or `index` unchanged
 // when no quoted/comment token starts there.
 function skipQuotedOrComment(sql: string, index: number, syntax: SqlSyntax): number {
   const quote = sql[index];
   if (quote === "'" || quote === '"') {
-    let i = index + 1;
+    const escapes =
+      syntax.backslashQuotes.includes(quote) ||
+      (syntax.escapeStrings === true && quote === "'" && isEscapeString(sql, index));
+    const triple = syntax.tripleQuotes === true && sql.startsWith(quote.repeat(3), index);
+    const closer = triple ? quote.repeat(3) : quote;
+    let i = index + closer.length;
     while (i < sql.length) {
-      if (sql[i] === '\\' && syntax.backslashQuotes.includes(quote)) {
+      if (sql[i] === '\\' && escapes) {
         i += 2;
         continue;
       }
-      if (sql[i] === quote) {
-        if (sql[i + 1] === quote) {
+      if (sql.startsWith(closer, i)) {
+        if (!triple && sql[i + 1] === quote) {
           i += 2;
           continue;
         }
-        return i + 1;
+        return i + closer.length;
       }
       i += 1;
     }
     return sql.length;
   }
-  return skipComment(sql, index, syntax);
+  const afterDollar = skipDollarQuoted(sql, index, syntax);
+  return afterDollar > index ? afterDollar : skipComment(sql, index, syntax);
 }
 
 // Backstop against statement smuggling (`select 1; drop table x`): reject any
