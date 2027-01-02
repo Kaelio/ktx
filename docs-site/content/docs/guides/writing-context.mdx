@@ -183,6 +183,9 @@ for scanned tables.
 | Measure | `name` | Yes | Queryable metric name. |
 | Measure | `expr` | Yes | SQL aggregation expression at the source grain. |
 | Measure | `filter` | No | SQL predicate applied only to this measure. If it uses a source with several rows per row of this one, only aggregates that ignore repeated rows work, such as `count(distinct id)` or `max(amount)`. |
+| Measure | `window` | No | Rolling window such as `7 days`, in days, weeks, months, quarters, or years. See [Rolling windows and totals to date](#rolling-windows-and-totals-to-date). |
+| Measure | `grain_to_date` | No | `week`, `month`, `quarter`, or `year`, for a total since the start of that period. Can't be combined with `window`. |
+| Measure | `time_column` | No | The `time` column that `window` or `grain_to_date` uses. Required if the source has several and none is the default. |
 | Measure | `description` | Strongly recommended | Definition agents can cite and compare. |
 | Segment | `name` | Yes | Reusable filter name. |
 | Segment | `expr` | Yes | SQL predicate for the segment. |
@@ -214,6 +217,60 @@ measures:
 
 Prefer one canonical measure plus wiki synonyms. Put competing definitions in a
 linked wiki page.
+
+### Rolling windows and totals to date
+
+`window` and `grain_to_date` make a measure read more days than the one it is
+shown for:
+
+```yaml
+measures:
+  - name: revenue_7d
+    expr: SUM(total_amount)
+    window: 7 days
+    description: Revenue of a day and the 6 days before it.
+  - name: revenue_mtd
+    expr: SUM(total_amount)
+    grain_to_date: month
+    description: Revenue since the start of the month.
+```
+
+**What a window covers**
+
+- `window` takes a number of days, weeks, months, quarters, or years. It ends
+  on the day that is shown, and includes it.
+- `1 month` starts on the day after the same date one month earlier. If that
+  month is too short, its last day counts as that date: on March 31 the window
+  starts on March 1, and on February 28 it starts on January 29.
+- Every aggregate works, including distinct counts, averages, and medians. They
+  are calculated from the rows in the window.
+- The first days in the table have a shorter window.
+
+**Which days a query shows**
+
+| Query | Value |
+|-------|-------|
+| By `day` | One value per day, including days without rows. A day is left out if its whole window is empty. |
+| By `week`, `month`, `quarter`, or `year` | The value on the last day of each period. |
+| Without a time dimension | The value on the last day. The result has that day in a column such as `order_date_as_of`. |
+
+Give the time column a `granularity` for this. An expression such as
+`date_trunc('month', order_date)` as a dimension is an error, because it would
+split the rows of a window by their own month.
+
+The last day is the last one with rows in the table, before any filters other
+than those on the time column. A region without recent orders therefore doesn't
+show an old window as its current one.
+
+Filters on the time column choose the days to show. The window still reads the
+rows before them, so the first day has a full window. These filters are compared
+with whole days, and they can't be combined with another column in one condition.
+If a filter ends on days without rows, **ktx** looks up to 31 days further to
+tell a gap from the end of the data.
+
+`window` and `grain_to_date` use the source's `default_time_dimension`, else the
+column with `role: time`, else its only `time` column. Set `time_column` if none
+of these applies. One query can show up to 40,000 days.
 
 ## Joins and grain
 

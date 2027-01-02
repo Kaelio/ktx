@@ -11,7 +11,7 @@ from semantic_layer.models import (
     ValidationReport,
 )
 from semantic_layer.parser import NameQuoter
-from semantic_layer.planner import QueryPlanner
+from semantic_layer.planner import QueryPlanner, window_time_column
 from semantic_layer.sql_table_extractor import (
     extract_projected_columns,
     extract_table_refs,
@@ -71,6 +71,7 @@ class SemanticEngine:
         self._check_orphan_join_targets(report)
         self._check_invalid_grain(report)
         self._check_join_columns(report)
+        self._check_windows(report)
         self._check_sql_join_coverage(report, recently_touched=recently_touched)
         self._check_disconnected_components(report, recently_touched=recently_touched)
         return report
@@ -174,6 +175,16 @@ class SemanticEngine:
                             "a display value and the target column is an identifier "
                             "grain. Project the matching key column or omit this join."
                         )
+
+    def _check_windows(self, report: ValidationReport) -> None:
+        for source in self.sources.values():
+            for measure in source.measures:
+                if not (measure.window or measure.grain_to_date):
+                    continue
+                try:
+                    window_time_column(source, measure)
+                except ValueError as error:
+                    report.errors.append(str(error))
 
     @staticmethod
     def _looks_like_display_value_to_identifier(

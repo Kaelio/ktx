@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from enum import Enum
 from typing import Any, Literal
 
@@ -84,12 +85,65 @@ class JoinDeclaration(BaseModel):
     alias: str | None = None
 
 
+_WINDOW = re.compile(r"^([1-9]\d{0,3}) (day|week|month|quarter|year)s?$")
+
+
+class MeasureWindow(BaseModel):
+    """The days whose rows a measure reads for the day that it is shown for."""
+
+    model_config = ConfigDict(frozen=True)
+
+    time_column: str  # e.g. "orders.ordered_at"
+    unit: str
+    count: int = 1
+    to_date: bool = False  # from the start of the unit, instead of `count` units
+
+    @property
+    def label(self) -> str:
+        if self.to_date:
+            return f"{self.unit} to date"
+        return f"{self.count} {self.unit}{'' if self.count == 1 else 's'}"
+
+
 class MeasureDefinition(BaseModel):
     name: str
     expr: str  # e.g. "sum(amount)"
     filter: str | None = None  # e.g. "status != 'refunded'"
     segments: list[str] = []  # bare segment names defined on the measure's own source
     description: str | None = None
+    window: str | None = None  # e.g. "7 days", the shown day and the 6 before it
+    grain_to_date: Literal["week", "month", "quarter", "year"] | None = None
+    time_column: str | None = None  # of `window` or `grain_to_date`
+
+    @field_validator("window")
+    @classmethod
+    def _validate_window(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = " ".join(value.lower().split())
+        if not _WINDOW.match(normalized):
+            raise ValueError(
+                f"window '{value}' must be a number of days, weeks, months, quarters "
+                f"or years, such as '7 days'"
+            )
+        return normalized
+
+    @model_validator(mode="after")
+    def _validate_window_fields(self) -> MeasureDefinition:
+        if self.window and self.grain_to_date:
+            raise ValueError("'window' and 'grain_to_date' are mutually exclusive")
+        if self.time_column and not (self.window or self.grain_to_date):
+            raise ValueError("'time_column' needs a 'window' or 'grain_to_date'")
+        return self
+
+    def window_on(self, time_column: str) -> MeasureWindow:
+        """The measure's window, given its qualified time column."""
+        if self.grain_to_date:
+            return MeasureWindow(
+                time_column=time_column, unit=self.grain_to_date, to_date=True
+            )
+        count, unit = _WINDOW.match(self.window or "").groups()  # type: ignore[union-attr]
+        return MeasureWindow(time_column=time_column, unit=unit, count=int(count))
 
 
 class Segment(BaseModel):
@@ -215,6 +269,7 @@ class ResolvedMeasure(BaseModel):
     is_derived: bool = False
     depends_on: list[str] = []  # names of other measures this depends on
     description: str | None = None
+    window: MeasureWindow | None = None
 
 
 class ResolvedJoin(BaseModel):
@@ -231,6 +286,12 @@ class MeasureGroup(BaseModel):
     measures: list[ResolvedMeasure]
     # the paths from this source to every other source of the query
     joins: list[ResolvedJoin] = []
+    window: MeasureWindow | None = None
+
+    @property
+    def key(self) -> tuple[str, MeasureWindow | None]:
+        """What tells the groups of a query apart."""
+        return self.source_name, self.window
 
 
 class OrderByClause(BaseModel):
@@ -270,6 +331,10 @@ class ResolvedPlan(BaseModel):
     order_by: list[OrderByClause] = []
     limit: int | None = None
     include_empty: bool = True
+    # result columns with the day that windows end on, by time column
+    as_of_columns: dict[str, str] = {}
+    # what a reader of the result should know about the windows
+    window_notes: list[str] = []
 
 
 class QueryResult(BaseModel):

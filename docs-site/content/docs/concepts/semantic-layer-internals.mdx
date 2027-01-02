@@ -325,6 +325,14 @@ group with an empty segment. Filter on the segment to leave them out.
 The result is the same analyst answer, computed with the join shape an
 analyst would have written by hand.
 
+A measure with a `window` or `grain_to_date` gets a CTE of its own in the same
+way, because it reads other rows than a plain measure of the same source. The
+generator lists the days to show, lists the days in the window of each, and joins
+the rows to them by day before grouping. The value therefore follows the
+dimensions of the query. Filters on the time column apply to the days to show.
+**ktx** also turns them into a wider condition on the rows, so a partitioned table
+isn't read in full.
+
 ## Where the context comes from
 
 The planner is only as good as the YAML it reads. **ktx** builds and

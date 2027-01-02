@@ -11,9 +11,11 @@ from sqlglot.errors import ParseError, TokenError
 
 from semantic_layer.graph import RELATIONSHIP_INVERSE, JoinGraph
 from semantic_layer.models import (
+    ColumnRole,
     ColumnVisibility,
     MeasureDefinition,
     MeasureGroup,
+    MeasureWindow,
     OrderByClause,
     Provenance,
     QueryDimension,
@@ -35,6 +37,7 @@ from semantic_layer.parser import (
     source_identifier,
     to_alias,
 )
+from semantic_layer.windows import TimeFilters, column_ref, is_column
 
 # DIALECT CONVENTION:
 #   User-authored measure `expr`, `filter`, and computed-column fragments must
@@ -78,6 +81,30 @@ def _is_condition(node: exp.Expression) -> bool:
             return True
         node = node.parent
     return False
+
+
+_DAY_OR_LONGER = frozenset({"day", "week", "month", "quarter", "year"})
+
+
+def window_time_column(source: SourceDefinition, mdef: MeasureDefinition) -> str:
+    """The column that says which day a row belongs to, for a measure with a window."""
+    times = [c.name for c in source.columns if c.type == "time"]
+    default = source.default_time_dimension and source.default_time_dimension.dbt
+    column = mdef.time_column or (default if default in times else None)
+    if column is None:
+        main = [c.name for c in source.columns if c.role == ColumnRole.TIME]
+        candidates = main or times
+        column = candidates[0] if len(candidates) == 1 else None
+    if column not in times:
+        listed = ", ".join(times) or "(none)"
+        raise ValueError(
+            f"Measure '{mdef.name}' on source '{source.name}' has a window, so "
+            f"'time_column' must name one of its time columns: {listed}."
+            if column is None
+            else f"Measure '{mdef.name}' on source '{source.name}' has the time_column "
+            f"'{column}', which is not one of its time columns: {listed}."
+        )
+    return column
 
 
 class QueryPlanner:
@@ -161,6 +188,16 @@ class QueryPlanner:
             self._detect_fan_out(grouped, dimensions, where_filters)
         )
 
+        if any(m.window for m in measures):
+            measure_groups = self._split_by_window(
+                measure_groups
+                or [
+                    MeasureGroup(source_name=source, measures=own)
+                    for source, own in self._by_source(grouped).items()
+                ]
+            )
+            self._check_window_query(measure_groups, dimensions, where_filters)
+
         shared = [d.field for d in dimensions] + where_filters
         empty_groups = None
 
@@ -229,6 +266,11 @@ class QueryPlanner:
 
         # 10. Build resolved columns
         columns = self._build_columns(measures, dimensions)
+        as_of_columns = self._as_of_columns(measures, dimensions, columns)
+        columns += [
+            ResolvedColumn(name=name, provenance=Provenance.DIMENSION)
+            for name in as_of_columns.values()
+        ]
 
         # 11. Build join path descriptions
         join_paths = [f"{j.on} ({j.relationship})" for j in joins]
@@ -263,7 +305,150 @@ class QueryPlanner:
             order_by=order_by_clauses,
             limit=query.limit,
             include_empty=query.include_empty,
+            as_of_columns=as_of_columns,
+            window_notes=self._window_notes(measures, dimensions, as_of_columns),
         )
+
+    @staticmethod
+    def _split_by_window(groups: list[MeasureGroup]) -> list[MeasureGroup]:
+        """Give each window of a source its own group, because it reads other rows."""
+        return [
+            MeasureGroup(
+                source_name=group.source_name,
+                measures=[m for m in group.measures if m.window == window],
+                window=window,
+            )
+            for group in groups
+            for window in dict.fromkeys(m.window for m in group.measures)
+        ]
+
+    def _check_window_query(
+        self,
+        groups: list[MeasureGroup],
+        dimensions: list[QueryDimension],
+        where_filters: list[str],
+    ) -> None:
+        """Reject dimensions and filters that can't tell which days to show."""
+        for group in groups:
+            if group.window is None:
+                continue
+            TimeFilters(where_filters, group.window.time_column, self.dialect)
+            on_time = self._time_dimensions(group.window, dimensions)
+            self._reject_related_columns(
+                group.window.time_column,
+                [d.field for d in dimensions if d not in on_time],
+                where_filters,
+            )
+            for d in on_time:
+                grain = d.granularity or ""
+                if grain not in _DAY_OR_LONGER and not grain.startswith("week_"):
+                    names = ", ".join(m.name for m in group.measures)
+                    raise ValueError(
+                        f"{names} can't be split by {d.field}"
+                        f"{f' by {grain}' if grain else ''}, because a window ends on a "
+                        f"whole day. Give {d.field} a granularity of day or longer."
+                    )
+
+    def _reject_related_columns(
+        self, time_column: str, dimensions: list[str], filters: list[str]
+    ) -> None:
+        """Reject what would split or leave out the rows of a window by their own time.
+
+        That is the time column inside an expression of a dimension, and any column
+        computed from the same one: a filter on `order_day` for a window on `ordered_at`.
+        """
+        source_name, column = column_ref(time_column, self.dialect) or ("", "")
+        actual_name = self.graph.alias_map.get(source_name, source_name)
+        computed = {
+            c.name.lower(): c.expr
+            for c in self.sources[actual_name].columns
+            if c.expr is not None
+        }
+
+        def _base(name: str) -> set[str]:
+            name = name.lower()
+            if name not in computed:
+                return {name}
+            tree = parse_predicate(computed[name], self.dialect)
+            return {name} | {c.name.lower() for c in tree.find_all(exp.Column)}
+
+        exprs = [(d, True) for d in dimensions] + [(f, False) for f in filters]
+        for expr, is_dimension in exprs:
+            for node in parse_predicate(expr, self.dialect).find_all(exp.Column):
+                if node.table not in ("", source_name):
+                    continue
+                is_time = is_column(node, source_name, column)
+                if is_time and not is_dimension:
+                    continue  # it chooses the days to show
+                if is_time or _base(node.name) & _base(column):
+                    advice = f"Use '{time_column}'"
+                    if is_dimension:
+                        advice += " with a granularity such as 'day' or 'month'"
+                    raise ValueError(
+                        f"'{expr}' can't be used with a measure that has a window on "
+                        f"'{time_column}', because it reads the time of each row in the "
+                        f"window instead of the day that is shown. {advice}."
+                    )
+
+    def _time_dimensions(
+        self, window: MeasureWindow, dimensions: list[QueryDimension]
+    ) -> list[QueryDimension]:
+        """The dimensions on the time column of a window."""
+        time = column_ref(window.time_column, self.dialect)
+        return [d for d in dimensions if column_ref(d.field, self.dialect) == time]
+
+    def _as_of_columns(
+        self,
+        measures: list[ResolvedMeasure],
+        dimensions: list[QueryDimension],
+        columns: list[ResolvedColumn],
+    ) -> dict[str, str]:
+        """Name a result column for the day that windows end on, if no dimension tells."""
+        taken = {c.name for c in columns}
+        result: dict[str, str] = {}
+        for window in dict.fromkeys(m.window for m in measures if m.window):
+            time_column = window.time_column
+            if time_column in result or self._time_dimensions(window, dimensions):
+                continue
+            source, column = column_ref(time_column, self.dialect) or ("", "")
+            if not self._is_declared_visible(
+                self.graph.alias_map.get(source, source), column
+            ):
+                continue
+            name = to_alias(f"{column}_as_of")
+            if name in taken:
+                name = to_alias(f"{source}_{column}_as_of")
+            while name in taken:
+                name = f"{name}_1"
+            taken.add(name)
+            result[time_column] = name
+        return result
+
+    def _window_notes(
+        self,
+        measures: list[ResolvedMeasure],
+        dimensions: list[QueryDimension],
+        as_of_columns: dict[str, str],
+    ) -> list[str]:
+        """Say which day the values of windows are for, unless they are shown by day."""
+        notes = []
+        for window in dict.fromkeys(m.window for m in measures if m.window):
+            grains = {d.granularity for d in self._time_dimensions(window, dimensions)}
+            if "day" in grains:
+                continue
+            names = ", ".join(m.name for m in measures if m.window == window)
+            if grains:
+                day = f"of each {' and '.join(sorted(map(str, grains)))} that has data"
+            elif name := as_of_columns.get(window.time_column):
+                day = f"that has data, which is in {name}"
+            else:
+                day = "that has data"
+            notes.append(
+                f"{names} ({window.label}): the value on the last day {day}. Filters "
+                f"on {window.time_column} choose the days to show; the window can "
+                f"start before them."
+            )
+        return notes
 
     def _resolve_dimensions(self, dims: list[str | dict]) -> list[QueryDimension]:
         result = []
@@ -408,7 +593,9 @@ class QueryPlanner:
             aggregate_key(parse_predicate(m.expr, self.dialect), self.dialect)
             for m in base
         ]
-        known = {key for key, m in zip(keys, base) if m.filter is None}
+        known = {
+            key for key, m in zip(keys, base) if m.filter is None and m.window is None
+        }
         taken = {m.name for m in measures}
         result: list[ResolvedMeasure] = []
         for f in having_filters:
@@ -975,12 +1162,16 @@ class QueryPlanner:
         The source name tells most of them apart. `a * b` and `a + b` on one source
         get the same generated name, so the second one also gets a number.
         """
-        distinct = {(m.name, m.expr, m.filter) for m in measures}
-        name_counts = Counter(name for name, _, _ in distinct)
+        distinct = {(m.name, m.expr, m.filter, m.window) for m in measures}
+        name_counts = Counter(name for name, *_ in distinct)
         colliding = {name for name, count in name_counts.items() if count > 1}
         if not colliding:
             return measures
-        used = {m.name: (m.expr, m.filter) for m in measures if m.name not in colliding}
+        used = {
+            m.name: (m.expr, m.filter, m.window)
+            for m in measures
+            if m.name not in colliding
+        }
         result = []
         for m in measures:
             if m.name in colliding:
@@ -989,7 +1180,8 @@ class QueryPlanner:
                     base = self._qualified_measure_name(m.source_name, m.name)
                 name, number = base, 1
                 # The same measure requested twice stays one column.
-                while used.setdefault(name, (m.expr, m.filter)) != (m.expr, m.filter):
+                key = (m.expr, m.filter, m.window)
+                while used.setdefault(name, key) != key:
                     number += 1
                     name = f"{base}_{number}"
                 m = m.model_copy(update={"name": name})
@@ -1030,6 +1222,7 @@ class QueryPlanner:
                 while name in taken and not (
                     name in by_name
                     and by_name[name].filter == m.filter
+                    and by_name[name].window is None
                     and by_name[name].source_name == source_name
                     and parse_predicate(by_name[name].expr, self.dialect) == agg
                 ):
@@ -1087,7 +1280,8 @@ class QueryPlanner:
         """Make a pre-defined measure read the other measures that it uses.
 
         It is derived from their results, unless it needs the rows behind them: for
-        its own filter, or for an aggregate next to them as in `sum(x) / total`.
+        its own filter or window, or for an aggregate next to them as in
+        `sum(x) / total`. Measures with a window can't share their rows.
         """
         if m.provenance != Provenance.VERIFIED or not m.original_name:
             return m
@@ -1097,7 +1291,17 @@ class QueryPlanner:
         dep_names = {dep: names[m.source_name, dep] for dep in deps}
         depends_on = sorted(dep_names.values())
         expr = self._rename_measure_refs(mdef.expr, dep_names)
-        if m.filter or outermost_aggregates(parse_predicate(expr, self.dialect)):
+        windowed = [name for name in deps if self._reads_window(m.source_name, name)]
+        if windowed and (m.filter or m.window):
+            raise ValueError(
+                f"Measure '{m.original_name}' can't add a "
+                f"{'window' if m.window else 'filter'} to '{windowed[0]}', which has a "
+                f"window of its own. Define it from the aggregate instead."
+            )
+        aggregates = outermost_aggregates(parse_predicate(expr, self.dialect))
+        if windowed and aggregates:
+            expr = self._qualify_predefined_expr(expr, m.source_name, depends_on)
+        elif m.filter or m.window or aggregates:
             expr = self._qualify_predefined_expr(expr, m.source_name, depends_on)
             return m.model_copy(update={"expr": expr, "depends_on": depends_on})
         return m.model_copy(
@@ -1108,6 +1312,16 @@ class QueryPlanner:
                 "depends_on": depends_on,
             }
         )
+
+    def _reads_window(self, source_name: str, measure_name: str) -> bool:
+        """Whether a predefined measure has a window, or is built from one that has."""
+        needed = [measure_name]
+        for name in needed:  # grows while it is read
+            mdef, deps = self._measure_and_deps(source_name, name)
+            if mdef.window or mdef.grain_to_date:
+                return True
+            needed.extend(d for d in deps if d not in needed)
+        return False
 
     def _rename_measure_refs(self, expr: str, names: dict[str, str]) -> str:
         """Replace bare measure names in an expression."""
@@ -1151,7 +1365,18 @@ class QueryPlanner:
             filter=self._compose_measure_filter(mdef, source_name),
             provenance=Provenance.VERIFIED,
             description=mdef.description,
+            window=self._resolve_window(mdef, source_name),
         )
+
+    def _resolve_window(
+        self, mdef: MeasureDefinition, source_name: str
+    ) -> MeasureWindow | None:
+        if not (mdef.window or mdef.grain_to_date):
+            return None
+        source = self.sources[self.graph.alias_map.get(source_name, source_name)]
+        column = window_time_column(source, mdef)
+        table = quote_name(source_name, self.dialect)
+        return mdef.window_on(f"{table}.{quote_name(column, self.dialect)}")
 
     def _resolve_measure_expr(
         self,

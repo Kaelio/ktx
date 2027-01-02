@@ -39,7 +39,9 @@ def validate_measure_duplicates(
         if len(source.measures) < 2:
             continue
 
-        parsed: list[tuple[str, exp.Expression | None, str | None, frozenset[str]]] = []
+        parsed: list[
+            tuple[str, exp.Expression | None, str | None, frozenset[str], tuple]
+        ] = []
         for m in source.measures:
             try:
                 quoted = quote_reserved_identifiers(m.expr, dialect)
@@ -49,12 +51,13 @@ def validate_measure_duplicates(
                 # Unparseable expressions are left for the caller's normal
                 # validation to surface; don't block on parse failure here.
                 expr_node = None
-            parsed.append((m.name, expr_node, m.filter, frozenset(m.segments)))
+            window = (m.window, m.grain_to_date, m.time_column)
+            parsed.append((m.name, expr_node, m.filter, frozenset(m.segments), window))
 
-        for i, (name_a, expr_a, filter_a, segments_a) in enumerate(parsed):
+        for i, (name_a, expr_a, filter_a, segments_a, window_a) in enumerate(parsed):
             if expr_a is None:
                 continue
-            for name_b, expr_b, filter_b, segments_b in parsed[i + 1 :]:
+            for name_b, expr_b, filter_b, segments_b, window_b in parsed[i + 1 :]:
                 if expr_b is None:
                     continue
                 if not _expressions_equivalent(expr_a, expr_b):
@@ -64,6 +67,10 @@ def validate_measure_duplicates(
                 # sharing an expr but applying different segments are by design
                 # distinct and must not be flagged.
                 if segments_a != segments_b:
+                    continue
+
+                # Revenue of the last 7 days is not revenue.
+                if window_a != window_b:
                     continue
 
                 fa = (filter_a or "").strip()

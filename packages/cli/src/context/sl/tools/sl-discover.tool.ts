@@ -324,7 +324,11 @@ Use this to understand what data is available before querying through the semant
     );
 
     if (s.measures.length > 0) {
-      parts.push(`Measures: ${s.measures.map((m) => `\`${m.name}\` (${m.expr})`).join(', ')}`);
+      const measures = s.measures.map((m) => {
+        const window = m.window ?? (m.grain_to_date && `${m.grain_to_date} to date`);
+        return `\`${m.name}\` (${m.expr}${window ? `, ${window}` : ''})`;
+      });
+      parts.push(`Measures: ${measures.join(', ')}`);
     }
 
     if (s.joins.length > 0) {

@@ -8,15 +8,31 @@ import { tableUsageOutputSchema } from '../ingest/adapters/historic-sql/skill-sc
 const columnTypeValues = ['string', 'number', 'time', 'boolean'] as const;
 const columnRoleValues = ['time', 'default'] as const;
 const columnVisibilityValues = ['public', 'internal', 'hidden'] as const;
+const toDateGrainValues = ['week', 'month', 'quarter', 'year'] as const;
 const joinRelationshipValues = ['many_to_one', 'one_to_many', 'one_to_one'] as const;
 
-const slMeasureDefinitionSchema = z.object({
-  name: z.string().min(1),
-  expr: z.string().min(1),
-  filter: z.string().optional(),
-  segments: z.array(z.string().min(1)).optional(),
-  description: z.string().optional(),
-});
+const slMeasureDefinitionSchema = z
+  .object({
+    name: z.string().min(1),
+    expr: z.string().min(1),
+    filter: z.string().optional(),
+    segments: z.array(z.string().min(1)).optional(),
+    description: z.string().optional(),
+    // Each day reads the rows of the days up to it: a number of days, weeks, months,
+    // quarters or years, or everything since the start of the week, month, quarter or year.
+    window: z
+      .string()
+      .regex(/^\s*[1-9]\d{0,3}\s+(day|week|month|quarter|year)s?\s*$/i, "must be like '7 days' or '1 month'")
+      .optional(),
+    grain_to_date: z.enum(toDateGrainValues).optional(),
+    time_column: z.string().min(1).optional(),
+  })
+  .refine((m) => !(m.window && m.grain_to_date), {
+    message: "'window' and 'grain_to_date' are mutually exclusive",
+  })
+  .refine((m) => !m.time_column || m.window || m.grain_to_date, {
+    message: "'time_column' needs a 'window' or 'grain_to_date'",
+  });
 
 const segmentDefinitionSchema = z.object({
   name: z.string().min(1),
